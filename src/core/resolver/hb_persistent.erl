@@ -12,6 +12,7 @@
 -export([start_monitor/0, start_monitor/1, stop_monitor/1]).
 -export([find_or_register/3, unregister_notify/4, await/4, await/5, notify/4]).
 -export([group/3, start_worker/3, start_worker/2, forward_work/2, forward_work/3]).
+-export([outside_worker/1]).
 
 %% How many times `find_or_register/3' retries a lost registration race.
 -define(REGISTER_ATTEMPTS, 8).
@@ -323,6 +324,20 @@ send_response(Listener, GroupName, Req, Res) ->
     ),
     Listener ! {resolved, self(), GroupName, Req, Res}.
 
+%% @doc The options for work a worker starts on behalf of ANOTHER process: a
+%% delivery it makes, the scheduler server that delivery starts, and that
+%% server's follower. `start_worker' sets `is-worker' and `allow-infinite' in
+%% a worker's options and the process worker turns `process-workers' and
+%% caching off (`dev_process_worker:server_opts/1'). Inherited by another
+%% process they say "you are a worker and workers are off", so its computes
+%% never reach its own worker and run inline from the newest snapshot: an
+%% order-book vault reached through its pairs' deliveries executed 74 slots
+%% for every slot it advanced. Each of those keys goes back to the node's.
+outside_worker(Opts) ->
+    Keys = [<<"is-worker">>, <<"allow-infinite">>, <<"process-workers">>, <<"cache-control">>],
+    Node = hb_http_server:get_opts(Opts),
+    maps:merge(maps:without(Keys, Opts), maps:with(Keys, Node)).
+
 %% @doc Start a worker process that will keep a message in memory for
 %% future executions.
 
@@ -563,6 +578,26 @@ test_device(Base) ->
                 end
             end
     }.
+
+%% A worker's options, handed to another process, come back with the node's
+%% worker settings: not a worker, workers on, the node's caching.
+outside_worker_restores_node_settings_test() ->
+    Ref = {outside_worker_test, make_ref()},
+    persistent_term:put({hb_http_server, node_msg, Ref},
+        #{ <<"process-workers">> => true, <<"http-server">> => Ref }),
+    try
+        Worker = #{ <<"http-server">> => Ref, <<"is-worker">> => true,
+            <<"allow-infinite">> => true, <<"process-workers">> => false,
+            <<"cache-control">> => [<<"no-store">>], <<"keep">> => 1 },
+        Out = outside_worker(Worker),
+        ?assertEqual(true, hb_opts:get(<<"process-workers">>, false, Out)),
+        ?assertEqual(false, hb_opts:get(<<"is-worker">>, false, Out)),
+        ?assertNot(maps:is_key(<<"cache-control">>, Out)),
+        ?assertNot(maps:is_key(<<"allow-infinite">>, Out)),
+        ?assertEqual(1, maps:get(<<"keep">>, Out))
+    after
+        persistent_term:erase({hb_http_server, node_msg, Ref})
+    end.
 
 spawn_test_client(Base, Req) ->
     spawn_test_client(Base, Req, #{}).

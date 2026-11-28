@@ -424,8 +424,10 @@ table_size(Name) ->
 
 %%% The deliverer.
 
+%% A deliverer is started from inside its process's worker, so it starts
+%% from the worker's options: hand on the node's (`hb_persistent:outside_worker/1').
 deliverer_opts(Opts) ->
-    Opts#{
+    (hb_persistent:outside_worker(Opts))#{
         <<"await-inprogress">> => false,
         <<"hashpath">> => ignore,
         <<"spawn-worker">> => false

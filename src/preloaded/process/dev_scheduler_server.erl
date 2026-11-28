@@ -523,8 +523,10 @@ follow(Proc, Opts) ->
 %% computed in the follower from the newest stored snapshot, replaying every
 %% slot since: a lab process reached only by deliveries executed 35,436
 %% slots for 201 after a restart; a Paralith lobby, ~70 a second.
+%% Nor a WORKER's options: a server started by another process's deliverer
+%% may carry them (`hb_persistent:outside_worker/1').
 follower_opts(Opts) ->
-    Opts#{ <<"spawn-worker">> => true, <<"hashpath">> => ignore,
+    (hb_persistent:outside_worker(Opts))#{ <<"spawn-worker">> => true, <<"hashpath">> => ignore,
         <<"await-inprogress">> => <<"named">>,
         % It discards the state: the worker answers it with the slot alone
         % (`dev_process_worker:answer/3').
