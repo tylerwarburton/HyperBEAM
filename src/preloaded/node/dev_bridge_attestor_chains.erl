@@ -52,18 +52,22 @@ post_json(Url, Body, Opts) ->
 
 %%% Base ----------------------------------------------------------------------
 
-%% @doc The newest FINALIZED block number, through evm-rpc's passthrough.
-%% Base's own finality is the scan horizon: a block that can still be
-%% reorganised is never read, so no confirmation count is configured.
+%% @doc The newest SAFE block number, through evm-rpc's passthrough: the
+%% newest Base block whose batch is posted to Ethereum. It trails the head by
+%% 14-70 s, against ~20 min for `finalized'. Dropping a deposit below it takes
+%% an Ethereum reorg AND the Base batcher re-posting without it, so a
+%% depositor alone cannot. One rule for every amount; no confirmation count.
 base_head(Cfg, Opts) ->
-    Req = #{ <<"rpc-method">> => <<"eth_getBlockByNumber">>,
-        <<"rpc-params">> => <<"[\"finalized\",false]">> },
-    case evm_rpc(<<"rpc">>, Cfg, Req, Opts) of
-        {ok, #{ <<"body">> := Body }} when is_binary(Body) -> finalized_number(Body);
+    case evm_rpc(<<"rpc">>, Cfg, base_head_req(), Opts) of
+        {ok, #{ <<"body">> := Body }} when is_binary(Body) -> block_number(Body);
         Other -> {error, {base_head, Other}}
     end.
 
-finalized_number(Body) ->
+base_head_req() ->
+    #{ <<"rpc-method">> => <<"eth_getBlockByNumber">>,
+        <<"rpc-params">> => <<"[\"safe\",false]">> }.
+
+block_number(Body) ->
     case catch hb_json:decode(Body) of
         #{ <<"number">> := <<"0x", Hex/binary>> } -> {ok, binary_to_integer(Hex, 16)};
         Other -> {error, {base_head, Other}}
@@ -258,10 +262,13 @@ deposit_bytes(Nonce, Amount, Ao) ->
     <<(discriminator(<<"DepositEvent">>))/binary, Nonce:64/little, (binary:copy(<<1>>, 32))/binary,
       (binary:copy(<<2>>, 32))/binary, Amount:64/little, (byte_size(Ao)):32/little, Ao/binary>>.
 
-finalized_number_test() ->
-    ?assertEqual({ok, 26}, finalized_number(<<"{\"number\":\"0x1a\",\"hash\":\"0x00\"}">>)),
-    %% No finalized block yet (the RPC's null result): no horizon, nothing scanned.
-    ?assertMatch({error, {base_head, _}}, finalized_number(<<"null">>)).
+base_head_safe_test() ->
+    %% The horizon is Base's `safe' head: not `latest', not `finalized'.
+    ?assertEqual(#{ <<"rpc-method">> => <<"eth_getBlockByNumber">>,
+        <<"rpc-params">> => <<"[\"safe\",false]">> }, base_head_req()),
+    ?assertEqual({ok, 26}, block_number(<<"{\"number\":\"0x1a\",\"hash\":\"0x00\"}">>)),
+    %% No safe block yet (the RPC's null result): no horizon, nothing scanned.
+    ?assertMatch({error, {base_head, _}}, block_number(<<"null">>)).
 
 anchor_events_test() ->
     Ao = <<"abcdefghijklmnopqrstuvwxyzABCDEFGHIJ0123-_Z">>,
