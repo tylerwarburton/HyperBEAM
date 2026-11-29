@@ -1600,6 +1600,23 @@ path_exists([Key | Rest], Msg, Opts) ->
 
 %%% Tests
 
+%% @doc A signed outbox (a map carrying its own `commitments') yields only its
+%% messages: `commitments' is the map's signature, not an entry to deliver.
+%% Kept, delivery recorded a `no_target' receipt under that key and a push of
+%% the slot answered HTTP 500 (public-hb, 2026-11-29).
+outbox_entries_skip_commitments_test() ->
+    Msg = #{ <<"target">> => <<"t">>, <<"action">> => <<"Credit-Notice">> },
+    Signed = #{ <<"1">> => Msg,
+        <<"commitments">> => #{ <<"id">> => #{ <<"commitment-device">> => <<"httpsig@1.0">> } } },
+    Entries = outbox_entries(#{ <<"lower">> => false, <<"outbox">> => Signed }, #{}),
+    ?assertEqual([<<"1">>], maps:keys(Entries)),
+    ?assertEqual(<<"t">>, maps:get(<<"target">>, maps:get(<<"1">>, Entries))),
+    % An unsigned outbox is unchanged, and a list outbox keys its messages 1..N.
+    ?assertEqual([<<"1">>],
+        maps:keys(outbox_entries(#{ <<"lower">> => false, <<"outbox">> => #{ <<"1">> => Msg } }, #{}))),
+    ?assertEqual([<<"1">>, <<"2">>],
+        lists:sort(maps:keys(outbox_entries(#{ <<"lower">> => false, <<"outbox">> => [Msg, Msg] }, #{})))).
+
 %% @doc A slot stored as a delta reads back as the state that was computed,
 %% from the hot cache and, with the hot cache empty, from the store; a
 %% checkpoint is written at slot 0 and at the cadence.
