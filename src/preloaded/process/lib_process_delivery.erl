@@ -205,7 +205,22 @@ definition(_ProcID, Process, _Opts) when is_map(Process) -> Process;
 definition(ProcID, _, Opts) ->
     case hb_cache:read(ProcID, hb_store:scope(Opts, local)) of
         {ok, Process} -> Process;
-        _ -> not_found
+        _ -> irreplaceable_definition(ProcID, Opts)
+    end.
+
+%% A definition the scheduler wrote lives in the irreplaceable store
+%% (`dev_scheduler_cache:write_spawn/2'), which is not in the `local' scope.
+%% Unread, a node that schedules a process said it did not deliver it, and
+%% after a restart nothing posted that process's outbox (paralith,
+%% 2026-11-29: six game shards' mints to their tokens stayed in `o' rows).
+irreplaceable_definition(ProcID, Opts) ->
+    case hb_store_irreplaceable:store(Opts) of
+        undefined -> not_found;
+        Irreplaceable ->
+            case hb_cache:read(ProcID, Opts#{ <<"store">> => Irreplaceable }) of
+                {ok, Process} -> Process;
+                _ -> not_found
+            end
     end.
 
 %% The same test the scheduler device makes before it schedules a process

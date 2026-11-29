@@ -2185,6 +2185,24 @@ resign_is_durable_before_post_test_() ->
         ?assertEqual(Before + 1, receiver_slot(A, Opts))
     end}.
 
+%% @doc A scheduler whose process definition is only in its irreplaceable
+%% store (where `dev_scheduler_cache:write_spawn/2' puts it) still delivers
+%% that process's outbox, with nothing cached from before (a restart).
+definition_in_irreplaceable_store_delivers_test_() ->
+    {timeout, 60, fun() ->
+        {_Sender, SID, _, _, Opts} = delivery_setup(#{}),
+        Fresh = hb_test_utils:test_store(hb_store_lmdb),
+        ok = hb_store:start([Fresh], #{}, Opts),
+        Restarted = Opts#{ <<"store">> => [Fresh],
+                           <<"irreplaceable-store">> => maps:get(<<"store">>, Opts) },
+        ets:delete(lib_process_delivery_schedules, {SID, hb_opts:address(Opts)}),
+        ?assertNotMatch({ok, _}, hb_cache:read(SID, hb_store:scope(Restarted, local))),
+        ?assert(lib_process_delivery:delivers(SID, Restarted)),
+        % Without it, nothing else names the definition: not delivered.
+        ets:delete(lib_process_delivery_schedules, {SID, hb_opts:address(Opts)}),
+        ?assertNot(lib_process_delivery:delivers(SID, maps:remove(<<"irreplaceable-store">>, Restarted)))
+    end}.
+
 %% @doc Only a node that holds the identity a process names as its scheduler
 %% delivers its outbox. A replica -- the same store and process, another key
 %% -- keeps no `o' row, starts no deliverer, signs and posts nothing, and a
