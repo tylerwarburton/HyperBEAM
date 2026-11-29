@@ -68,7 +68,7 @@ durably_known(ID, Opts) ->
     case local_stores(Opts) of
         [] -> false;
         Stores ->
-            case catch hb_store:read(Stores, key(ID)) of
+            case catch hb_store:read(Stores, #{ <<"read">> => key(ID) }, Opts) of
                 {ok, _} ->
                     ensure_table(),
                     ets:insert(?TABLE, {ID}),
@@ -84,7 +84,7 @@ remember(Address, Opts) ->
         true ->
             case local_stores(Opts) of
                 [] -> ok;
-                Stores -> catch hb_store:write(Stores, key(Address), <<"1">>), ok
+                Stores -> catch hb_store:write(Stores, #{ key(Address) => <<"1">> }, Opts), ok
             end
     end.
 
