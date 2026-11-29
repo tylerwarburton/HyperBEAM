@@ -565,6 +565,23 @@ the numbers below with the reason they moved.
      so `/now` on an Arweave-scheduled process returns its committed schedule
      during a catch-up instead of hanging until the index reaches the tip.
 
+   - Handover speed (feat/fast-handover, 2026-11-29; the pusd-chains stage
+     took ~2 h). One endorser process per node, beside the pass loop, answers
+     `root-endorse` against the root replica as it is when the request
+     arrives (the pass's own planners), and `chain-sig` for a record the
+     replica holds but the last pass did not sign (the pass's own
+     `chain_signatures/4`, once per record). The replica has one owner
+     process; the loop and the endorser each take `replica-slice-ms` (2 s)
+     slices of it, so a request waits one slice, never a pass. A fast ledger
+     whose process cannot be read is one read and one `skipped` item a pass
+     (was one failed send per record naming it: 216 for QuaMw). A member
+     re-POSTs its own journalled carrier (same TXID) after
+     `arweave-repost-ms` (2 min) and takes over another's record after
+     `arweave-resend-ms` (18 min: the p99 of inclusion + 2 confirmations over
+     1,000 blocks); both were 30 min. The Arweave index asks the soonest free
+     gateway first (`hb_http_gate:soonest/2`): live, 4 gateways at 8/s each,
+     7.9 -> 31.3 headers/s, no 429s.
+
    Node config for an attestor: `on.start.device` = `bridge-attestor@1.0`
    (was `bridge@1.0`); the `bridge` block uses (`pusd`, `scheduler-url`,
    `interval`, `fast-interval`, `fast-window`, `keys-file`, `state-file`,
