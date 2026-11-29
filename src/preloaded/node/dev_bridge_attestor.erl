@@ -224,25 +224,72 @@ root_endorse(_Base, Req, Opts) ->
 %% configures it. Only for a `Ledger-Register' whose author is the scheduler
 %% it names, and only a ledger this node is configured to read. What comes
 %% back is what the spawn's signature vouches for, never the request's.
+%%
+%% Beside it, the `token' the ledger publishes (`tokeninfo': Ticker and
+%% Denomination), for a registration and for the peer a `Ledger-Accepts' adds:
+%% a lane is pusd.lua built for one family, and the root cannot see which, so
+%% a PETH-scale ledger on the PUSD root would credit at the wrong scale. Only
+%% an endorsing node can catch that (`same_token/2').
 ledger_spawns(Message, Opts) ->
     try
         Payload = hb_private:reset(hb_message:uncommitted(Message)),
-        <<"Ledger-Register">> = root_field(<<"action">>, Payload),
-        Ledger = root_field(<<"ledger">>, Payload),
-        true = valid_root_address(Ledger),
-        Author = root_field(<<"author">>, Payload),
-        Author = payload_authority(Payload),
-        [{Spec, Cfg}] = [{S, F} || F <- families(config(Opts)),
-            {K, S} <- maps:to_list(maps:get(<<"fast-ledgers">>, F, #{})),
-            hb_util:to_lower(K) =:= hb_util:to_lower(Ledger)],
-        Proc = #{} = lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts),
-        #{Ledger => #{
-            root => hb_ao:get(<<"root-token">>, Proc, undefined, Opts),
-            module => hb_ao:get(<<"module-commitment">>, Proc, undefined, Opts),
-            schedulers => lib_bridge_replica:schedulers(Proc, Opts),
-            authority => hb_ao:get(<<"ledger-authority">>, Proc, none, Opts)}}
+        case root_field(<<"action">>, Payload) of
+            <<"Ledger-Register">> -> registering(Payload, Opts);
+            <<"Ledger-Accepts">> -> accepting(Payload, Opts)
+        end
     catch _:_ -> #{}
     end.
+
+registering(Payload, Opts) ->
+    Ledger = root_field(<<"ledger">>, Payload),
+    true = valid_root_address(Ledger),
+    Author = root_field(<<"author">>, Payload),
+    Author = payload_authority(Payload),
+    Node = configured_ledger_node(Ledger, Opts),
+    Proc = #{} = lib_bridge_replica:spawned(Ledger, Node, Opts),
+    #{Ledger => #{
+        root => hb_ao:get(<<"root-token">>, Proc, undefined, Opts),
+        module => hb_ao:get(<<"module-commitment">>, Proc, undefined, Opts),
+        schedulers => lib_bridge_replica:schedulers(Proc, Opts),
+        authority => hb_ao:get(<<"ledger-authority">>, Proc, none, Opts),
+        token => ledger_token(Ledger, Node, Opts)}}.
+
+accepting(Payload, Opts) ->
+    <<"add">> = root_field(<<"op">>, Payload),
+    Peer = root_field(<<"peer">>, Payload),
+    true = valid_root_address(Peer),
+    #{Peer => #{token => ledger_token(Peer, configured_ledger_node(Peer, Opts), Opts)}}.
+
+%% Where this node reads a ledger it is configured for (`fast-ledgers').
+configured_ledger_node(Ledger, Opts) ->
+    [Node] = [fast_ledger_node(S, F) || F <- families(config(Opts)),
+        {K, S} <- maps:to_list(maps:get(<<"fast-ledgers">>, F, #{})),
+        hb_util:to_lower(K) =:= hb_util:to_lower(Ledger)],
+    Node.
+
+%% @doc A ledger's published Ticker and Denomination, as its node serves
+%% `tokeninfo', or `unreadable' (an HTML body at 200 is a key it lacks).
+ledger_token(Ledger, Node, Opts) ->
+    try
+        {ok, Res} = hb_http:get(Node, #{
+            <<"path">> => <<"/", Ledger/binary, "~process@1.0/now/tokeninfo">>,
+            <<"accept">> => <<"application/json">> }, Opts),
+        Body = case Res of
+            #{ <<"body">> := B } -> B;
+            B when is_binary(B) -> B
+        end,
+        token_of(json_value(hb_json:decode(Body)))
+    catch _:_ -> unreadable
+    end.
+
+token_of(#{ <<"Ticker">> := Ticker, <<"Denomination">> := D }) when is_binary(Ticker), Ticker =/= <<>> ->
+    #{ ticker => Ticker, denomination => hb_util:int(D) }.
+
+%% @doc Is a ledger's token this root's asset: the same Ticker and
+%% Denomination as the root's own verified `tokeninfo'? Either unread is no.
+same_token(Token = #{ ticker := _, denomination := _ }, View) ->
+    try token_of(key(<<"tokeninfo">>, View)) =:= Token catch _:_ -> false end;
+same_token(_, _View) -> false.
 
 %% @doc What may queue on the loop at all: a request no larger than a real
 %% intent can be, carrying an RSA-PSS signature (the only kind an author's
@@ -556,8 +603,8 @@ root_certificate_approval(Message, View, St = #{cfg := Cfg, opts := Opts, me := 
         % read for itself; a committee action is what THIS member saw itself.
         true = case By of
             holder -> root_amount(Action, Payload) =< root_balance(Account, View);
-            lane -> lane_evidence(Action, Payload, Info);
-            registrant -> registration_evidence(Payload, Info, St);
+            lane -> lane_evidence(Action, Payload, Info, View, St);
+            registrant -> registration_evidence(Payload, Info, View, St);
             member -> committee_evidence(Action, Payload, Info, View, St)
         end,
         % The endorsement is this member's BLS signature over the root
@@ -786,10 +833,11 @@ committee_fields(M) ->
 %% a release names escrow the root checks; an acceptance names a peer the
 %% root holds (pusd.lua Ledger-Accepts). Adding takes a registered, unretired
 %% ledger not yet accepted, while the list has room; removing takes one the
-%% list holds. Nothing the root would not change is endorsed.
-lane_evidence(<<"Ledger-Release">> = Action, Payload, _Info) ->
+%% list holds. Nothing the root would not change is endorsed. A peer added
+%% publishes the root's own Ticker and Denomination (`same_token/2').
+lane_evidence(<<"Ledger-Release">> = Action, Payload, _Info, _View, _St) ->
     root_amount(Action, Payload) > 0;
-lane_evidence(<<"Ledger-Accepts">>, Payload, Info) ->
+lane_evidence(<<"Ledger-Accepts">>, Payload, Info, View, St) ->
     true = only_fields(Payload, [<<"action">>, <<"ledger">>, <<"op">>, <<"peer">>]),
     Ledgers = maps:get(<<"ledgers">>, Info),
     Ledger = maps:get(<<"ledger">>, Payload),
@@ -801,7 +849,8 @@ lane_evidence(<<"Ledger-Accepts">>, Payload, Info) ->
             PeerRow = maps:get(Peer, Ledgers),
             maps:get(<<"status">>, PeerRow) =/= <<"retired">>
                 andalso not lists:member(Peer, Accepts)
-                andalso length(Accepts) < ?MAX_FAST_LEDGERS;
+                andalso length(Accepts) < ?MAX_FAST_LEDGERS
+                andalso same_token(maps:get(token, maps:get(Peer, maps:get(ledger_spawns, St, #{}), #{}), none), View);
         <<"remove">> -> lists:member(Peer, Accepts)
     end.
 
@@ -811,8 +860,9 @@ lane_evidence(<<"Ledger-Accepts">>, Payload, Info) ->
 %% `module-commitment', and the payload's scheduler as its scheduler. A ledger
 %% id the root already holds (registered or retired) is never registered
 %% again through us, and a name another scheduler holds is not taken. Fields
-%% are exactly ledgerPayload's, in its bounds.
-registration_evidence(Payload, Info, St = #{ cfg := Cfg }) ->
+%% are exactly ledgerPayload's, in its bounds. The ledger publishes the
+%% root's own Ticker and Denomination (`same_token/2').
+registration_evidence(Payload, Info, View, St = #{ cfg := Cfg }) ->
     Root = maps:get(<<"pusd">>, Cfg),
     true = only_fields(Payload, [<<"action">>, <<"ledger">>, <<"name">>, <<"module">>,
         <<"ledgerscheduler">>, <<"ledgerauthority">>, <<"schedulerpolicy">>, <<"accepts">>, <<"root">>]),
@@ -850,6 +900,7 @@ registration_evidence(Payload, Info, St = #{ cfg := Cfg }) ->
         none -> Scheduler;
         SpawnAuthority -> SpawnAuthority
     end,
+    true = same_token(maps:get(token, Spawn, none), View),
     lists:member(hb_committer:uri(Scheduler), Schedulers).
 
 %% @doc Every field of an operation, names normalised, is one of `Names' or
@@ -1024,6 +1075,16 @@ committee_certificate_approval_test() ->
         Mint#{<<"root-sequence">> => <<"1">>}]),
     ?assertMatch({error, _}, root_certificate_approval(Sign(Mint#{<<"author">> => Stranger},
         StrangerWallet), View, St)),
+    % 2 WETH in chain units (18 decimals) is past 2^53: planned and endorsed
+    % as the exact digit string, no integer cap, no float.
+    Wei = <<"2000000000000000000">>,
+    BigSt = attest_deposits(Info, St0#{deposits => #{<<"base:4">> => #{kind => deposit,
+        chain => <<"base">>, nonce => 4, token => Token, recipient => Holder, amount => Wei}}}),
+    ?assertMatch([{<<"mint:base:4">>, #{<<"quantity">> := Wei}}], maps:get(committee, BigSt)),
+    BigMint = Mint#{<<"deposit-id">> => <<"base:4">>, <<"quantity">> => Wei},
+    ?assertMatch({ok, #{<<"signer">> := Me}}, root_certificate_approval(Sign(BigMint, PeerWallet), View, BigSt)),
+    ?assertMatch({error, _}, root_certificate_approval(Sign(BigMint#{<<"quantity">> => <<"2000000000000000001">>},
+        PeerWallet), View, BigSt)),
     MintedInfo = Info#{<<"processed">> => #{<<"base">> => #{<<"floor">> => 3}}},
     ?assertEqual([], [P || {<<"mint:", _/binary>>, _} = P <- maps:get(committee,
         attest_deposits(MintedInfo, St0))], "a minted deposit is no plan, so no endorsement"),
@@ -1067,10 +1128,15 @@ ledger_registration_approval_test() ->
         <<"accepts">> => []},
     Info = #{<<"epoch">> => 7, <<"attestors">> => [#{<<"ao">> => Me, <<"bls">> => Registered}],
         <<"ledgers">> => #{L1 => L1Row}},
+    TokenInfo = hb_json:encode(#{<<"Ticker">> => <<"PUSD">>, <<"Denomination">> => <<"6">>,
+        <<"RootToken">> => <<>>}),
     ViewOf = fun(I, Intents) -> {#{<<"bridgeinfo">> => hb_json:encode(I),
-        <<"balances">> => <<"{}">>, <<"rootintents">> => hb_json:encode(Intents)}, Opts} end,
+        <<"balances">> => <<"{}">>, <<"rootintents">> => hb_json:encode(Intents),
+        <<"tokeninfo">> => TokenInfo}, Opts} end,
     View = ViewOf(Info, #{}),
-    Spawn = #{root => Root, module => Module, schedulers => [hb_committer:uri(Sched)]},
+    Pusd = #{ticker => <<"PUSD">>, denomination => 6},
+    Peth = #{ticker => <<"PETH">>, denomination => 8},
+    Spawn = #{root => Root, module => Module, schedulers => [hb_committer:uri(Sched)], token => Pusd},
     St = #{cfg => #{<<"pusd">> => Root}, opts => Opts, me => Me, keys => #{bls => BlsKey},
         ledger_spawns => #{L2 => Spawn}},
     Sign = fun(P, W) -> hb_message:commit(P, #{<<"priv-wallet">> => W}, <<"ans104@1.0">>) end,
@@ -1099,6 +1165,13 @@ ledger_registration_approval_test() ->
         St#{ledger_spawns => #{L2 => Spawn#{schedulers => [hb_committer:uri(PeerSched)]}}}),
     RefusedReg(Register, SchedWallet, View, St#{ledger_spawns => #{}}),
     RefusedReg(Register, SchedWallet, View, maps:remove(ledger_spawns, St)),
+    % Another family's ledger (PETH at 8 decimals on the PUSD root), only its
+    % denomination or ticker off, or either token unread: refused.
+    lists:foreach(fun(Token) ->
+        RefusedReg(Register, SchedWallet, View, St#{ledger_spawns => #{L2 => Spawn#{token => Token}}})
+    end, [Peth, Pusd#{denomination => 8}, Pusd#{ticker => <<"PETH">>}, unreadable]),
+    RefusedReg(Register, SchedWallet, View, St#{ledger_spawns => #{L2 => maps:remove(token, Spawn)}}),
+    RefusedReg(Register, SchedWallet, {maps:remove(<<"tokeninfo">>, element(1, View)), Opts}, St),
     % Squatting: an id the root holds, under any scheduler or retired; a name
     % another scheduler holds.
     lists:foreach(fun(Row) ->
@@ -1143,11 +1216,16 @@ ledger_registration_approval_test() ->
     Accept = Base#{<<"author">> => Sched, <<"action">> => <<"Ledger-Accepts">>, <<"ledger">> => L2,
         <<"op">> => <<"add">>, <<"peer">> => L1, <<"root-sequence">> => <<"2">>},
     NoSpawn = maps:remove(ledger_spawns, St),
-    ?assertMatch({ok, _}, Approve(Accept, SchedWallet, AView(L2Row), NoSpawn)),
+    % The peer added is read as publishing the root's own token.
+    PeerSt = St#{ledger_spawns => #{L1 => #{token => Pusd}}},
+    ?assertMatch({ok, _}, Approve(Accept, SchedWallet, AView(L2Row), PeerSt)),
     ?assertMatch({ok, _}, Approve(Accept#{<<"op">> => <<"remove">>}, SchedWallet,
         AView(L2Row#{<<"accepts">> => [L1]}), NoSpawn)),
-    ?assertMatch({ok, _}, Approve(Accept, SchedWallet, AView(L2Row#{<<"status">> => <<"draining">>}), NoSpawn)),
-    RefusedAcc = fun(P, W, V) -> ?assertMatch({error, _}, Approve(P, W, V, NoSpawn), P) end,
+    ?assertMatch({ok, _}, Approve(Accept, SchedWallet, AView(L2Row#{<<"status">> => <<"draining">>}), PeerSt)),
+    RefusedAcc = fun(P, W, V) -> ?assertMatch({error, _}, Approve(P, W, V, PeerSt), P) end,
+    % A peer of another family, or one whose token was not read: refused.
+    lists:foreach(fun(S) -> ?assertMatch({error, _}, Approve(Accept, SchedWallet, AView(L2Row), S)) end,
+        [NoSpawn, St#{ledger_spawns => #{L1 => #{token => Peth}}}, St#{ledger_spawns => #{L1 => #{token => unreadable}}}]),
     % Only the lane's registered scheduler, of a live lane.
     RefusedAcc(Accept#{<<"author">> => PeerSched}, PeerWallet, AView(L2Row)),
     RefusedAcc(Accept, StrangerWallet, AView(L2Row)),
@@ -1167,10 +1245,10 @@ ledger_registration_approval_test() ->
     RefusedAcc(Accept#{<<"quantity">> => <<"1">>}, SchedWallet, AView(L2Row)),
     % A split lane: its registered authority opts in for it; its scheduler cannot.
     SplitRow = L2Row#{<<"scheduler">> => EdSched, <<"authority">> => Auth},
-    ?assertMatch({ok, _}, Approve(Accept#{<<"author">> => Auth}, AuthWallet, AView(SplitRow), NoSpawn)),
+    ?assertMatch({ok, _}, Approve(Accept#{<<"author">> => Auth}, AuthWallet, AView(SplitRow), PeerSt)),
     RefusedAcc(Accept#{<<"author">> => EdSched}, EdWallet, AView(SplitRow)),
     % A row with no authority is its scheduler's, as before.
-    ?assertMatch({ok, _}, Approve(Accept, SchedWallet, AView(L2Row#{<<"authority">> => <<>>}), NoSpawn)).
+    ?assertMatch({ok, _}, Approve(Accept, SchedWallet, AView(L2Row#{<<"authority">> => <<>>}), PeerSt)).
 
 %% @doc The spawn evidence is read from the ledger's own signed spawn, for a
 %% configured ledger only (its config key lowercased, as node config arrives),
@@ -1193,8 +1271,12 @@ ledger_spawns_test() ->
     Register = #{<<"author">> => Sched, <<"action">> => <<"Ledger-Register">>, <<"ledger">> => Ledger,
         <<"ledger-scheduler">> => Sched},
     ?assertEqual(#{Ledger => #{root => Root, module => Module, schedulers => [hb_committer:uri(Sched)],
-            authority => none}},
+            authority => none, token => unreadable}},
         ledger_spawns(Sign(Register, SchedWallet), Opts)),
+    % An added peer: its token, read from where this node reads it.
+    ?assertEqual(#{Ledger => #{token => unreadable}}, ledger_spawns(Sign(#{<<"author">> => Sched,
+        <<"action">> => <<"Ledger-Accepts">>, <<"ledger">> => Root, <<"op">> => <<"add">>,
+        <<"peer">> => Ledger}, SchedWallet), Opts)),
     % A spawn that names its `ledger-authority' (an Ed25519-scheduled ledger):
     % read from the signed spawn, and only that authority may register it.
     AuthWallet = ar_wallet:new(),
@@ -1209,7 +1291,7 @@ ledger_spawns_test() ->
     SplitRegister = #{<<"author">> => Auth, <<"action">> => <<"Ledger-Register">>, <<"ledger">> => SplitLedger,
         <<"ledger-scheduler">> => Sched, <<"ledger-authority">> => Auth},
     ?assertEqual(#{SplitLedger => #{root => Root, module => Module, schedulers => [hb_committer:uri(Sched)],
-            authority => Auth}},
+            authority => Auth, token => unreadable}},
         ledger_spawns(Sign(SplitRegister, AuthWallet), SplitOpts)),
     ?assertEqual(#{}, ledger_spawns(Sign(SplitRegister#{<<"author">> => Sched}, SchedWallet), SplitOpts)),
     ?assertEqual(#{}, ledger_spawns(Sign(Register#{<<"author">> => Root}, SchedWallet), Opts)),
@@ -3456,6 +3538,66 @@ live_shared_evm_scan_test_() ->
             ?assertEqual([], Peth)
         end}
     end.
+
+%% paralith-mono products/bridge/admin-vectors.json (coordinator c9a673d8):
+%% closeToken is allowToken with value false on every chain; Ethereum is the
+%% same ParaBridge at chain id 1; otherFamily binds another root. Signed
+%% through this device's own signers, from a decision as pusd.lua stores it.
+admin_vectors_families_test() ->
+    Root = <<"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo">>,
+    Peth = <<"u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s">>,
+    Bridge = <<"0x1111111111111111111111111111111111111111">>,
+    Token = <<"0x2222222222222222222222222222222222222222">>,
+    Program = <<"98HwxH5HhiosRX5VDMR4NW1uxL4wrndjF46p6XE58UVZ">>,
+    Mint = <<"8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR">>,
+    SuiBridge = <<"0x034401905bebdf8c04f3cd5f04f442a39372c8dc321c29edfb4f9cb30b23ab96">>,
+    Coin = <<"0x0000000000000000000000000000000000000000000000000000000000000000::test_usdc::TEST_USDC">>,
+    Hex = fun dev_bridge_attestor_sign:hex/1,
+    Evm = fun(ChainId, R, Value) -> <<"0x", (Hex(dev_bridge_attestor_sign:base_admin(ChainId, Bridge, R, 4, 7, 1, Token, Value)))/binary>> end,
+    ?assertEqual(<<"0x6b5a7133eb0ab7632a14a96d9c2bd1e06aa7aa56d8397ed33ac2fd237faac607">>, Evm(8453, Root, false)),
+    ?assertEqual(<<"0x0e969731a3c0df7384fdb8c5f4d00208ada2b7b460d6cc523a33a8e7abc695fe">>, Evm(1, Root, true)),
+    ?assertEqual(<<"0x7c642f5d2f8a8a0ba2ad0dab4ece869e1148186783317add8e9b920515e54291">>, Evm(1, Root, false)),
+    ?assertEqual(<<"0x2844d0ac6b93eec6bf8544aa932964fd695dc966f1aa01d04f495c28428836ac">>, Evm(8453, Peth, true)),
+    ?assertEqual(<<"0x29c3472a865e4e139232e622bb402778fe3c77de0e6e3735b5e4ef35928b8556">>, Evm(1, Peth, true)),
+    ?assertEqual(<<"0xdc88b5a64fa45ab57db5eb1ea8034b5db1c6596da6f26a5a2f924d4f5b8f2df6">>,
+        <<"0x", (Hex(dev_bridge_attestor_sign:base_admin(1, Bridge, Root, 4, 7, 2,
+            <<"0x0000000000000000000000000000000000000000">>, true)))/binary>>),
+    Set = [<<"0x3333333333333333333333333333333333333333">>, <<"0x4444444444444444444444444444444444444444">>],
+    ?assertEqual(<<"6c1679bb814633c2cafea263bb506ed2f60e798d847df81c2a9a05a3d7637a7c">>,
+        Hex(dev_bridge_attestor_sign:base_attestors(1, Bridge, Root, 4, 5, Set))),
+    ?assertEqual(<<"7afb472faa9008634b0bb2d20c3ee0b666fae4b4b885bf9a17405c172f3c74c8">>,
+        Hex(dev_bridge_attestor_sign:base_attestors(1, Bridge, Peth, 4, 5, Set))),
+    ?assertEqual(<<"1cb2aa3833f94fa1b278b440907565437ddd29f2d29507ef34f3d13dc207ac0a">>,
+        Hex(dev_bridge_attestor_sign:base_attestors(8453, Bridge, Peth, 4, 5, Set))),
+    ?assertEqual(
+        <<"504152414c4954485f41444d494e5f563278bbb94031494ec59412b8ce2d0811afb95bec36756c1b21f1fe48d0fe5e6abcaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0400000000000000070000000000000001020202020202020202020202020202020202020202020202020202020202020200">>,
+        Hex(dev_bridge_attestor_sign:solana_admin(Program, Root, 4, 7, 1, Mint, false))),
+    ?assertEqual(
+        <<"504152414c4954485f41444d494e5f5632034401905bebdf8c04f3cd5f04f442a39372c8dc321c29edfb4f9cb30b23ab96aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa04000000000000000700000000000000013078303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303a3a746573745f757364633a3a544553545f5553444300">>,
+        Hex(dev_bridge_attestor_sign:sui_admin(SuiBridge, Root, 4, 7, 1, Coin, false))),
+    ?assertEqual(
+        <<"504152414c4954485f41444d494e5f5632034401905bebdf8c04f3cd5f04f442a39372c8dc321c29edfb4f9cb30b23ab96bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb04000000000000000700000000000000013078303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303a3a746573745f757364633a3a544553545f5553444301">>,
+        Hex(dev_bridge_attestor_sign:sui_admin(SuiBridge, Peth, 4, 7, 1, Coin, true))),
+    % The device's own path: a close-token decision as pusd.lua stores it
+    % ({chain, token, nonces}, no symbol or decimals) signs exactly the vector.
+    Close = fun(Chain, T) -> #{ <<"id">> => 9, <<"kind">> => <<"admin">>, <<"op">> => <<"close-token">>,
+        <<"priorEpoch">> => 4, <<"currentEpoch">> => 4, <<"newEpoch">> => 4, <<"epoch">> => 4,
+        <<"admin">> => #{ <<"chain">> => Chain, <<"token">> => T, <<"nonces">> => #{ Chain => 7 } } } end,
+    Cfg = #{ <<"pusd">> => Root, <<"chains">> => #{
+        <<"base">> => #{ <<"chain-id">> => 8453, <<"contract">> => Bridge },
+        <<"ethereum">> => #{ <<"chain-id">> => 1, <<"contract">> => Bridge },
+        <<"solana">> => #{ <<"program">> => Program }, <<"sui">> => #{ <<"bridge">> => SuiBridge } } },
+    Keys = #{ base => binary:copy(<<1>>, 32), solana => binary:copy(<<2>>, 32), sui => binary:copy(<<3>>, 32) },
+    Want = dev_bridge_attestor_sign:unhex(<<"7c642f5d2f8a8a0ba2ad0dab4ece869e1148186783317add8e9b920515e54291">>),
+    ?assertEqual(#{ <<"ethereum">> => <<"0x", (Hex(dev_bridge_attestor_sign:base_sign(Want, maps:get(base, Keys))))/binary>> },
+        proposal_signatures(Close(<<"ethereum">>, Token), Cfg, Keys)),
+    ?assertEqual(<<"0x", (Hex(dev_bridge_attestor_sign:ed25519_sign(
+        dev_bridge_attestor_sign:solana_admin(Program, Root, 4, 7, 1, Mint, false), maps:get(solana, Keys))))/binary>>,
+        maps:get(<<"solana">>, proposal_signatures(Close(<<"solana">>, Mint), Cfg, Keys))),
+    ?assertEqual(<<"0x", (Hex(dev_bridge_attestor_sign:ed25519_sign(
+        dev_bridge_attestor_sign:sui_admin(SuiBridge, Root, 4, 7, 1, Coin, false), maps:get(sui, Keys))))/binary>>,
+        maps:get(<<"sui">>, proposal_signatures(Close(<<"sui">>, Coin), Cfg, Keys))),
+    ?assertMatch(#{ <<"basesig">> := _ }, admin_vote_tags(Close(<<"base">>, Token), Cfg, Keys)).
 
 %% A vault's balance in root atoms, beside what the root says it must hold.
 vault_row_test() ->

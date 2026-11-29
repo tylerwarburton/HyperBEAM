@@ -590,6 +590,10 @@ the numbers below with the reason they moved.
    other family listing that token there. `close-token` signs
    allow_token(false). `status` adds `families`, per-family `vaults` and
    `listings`, and every chain's RPC host; `chain-sig` takes `root=`.
+   A `Ledger-Register`, and the peer a `Ledger-Accepts` adds, is endorsed only
+   when that ledger's published `tokeninfo` (Ticker, Denomination) equals the
+   root's verified one: a lane built for another family would credit at the
+   wrong scale, and the root cannot tell. Either read failing refuses.
 
    Tests (`hb-v11-dev`, `--module=dev_bridge_attestor,
    dev_bridge_attestor_sign,dev_bridge_attestor_chains,dev_evm_rpc`): 39/39,
