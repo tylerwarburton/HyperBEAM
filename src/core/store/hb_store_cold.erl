@@ -46,8 +46,11 @@
 %%% (the IDs it was assigned under) ships in its range file, and at the delete
 %%% its `message-slots' rows are replaced by filters (`hb_store_dedupe'),
 %%% written in the same transaction. A message whose IDs the filters cannot
-%%% rule out is checked against the range file on the share (`seen/4'); if
-%%% the share cannot be read it waits, never is assigned twice.
+%%% rule out is checked against the range file on the share (`seen/4'): the
+%%% IDs of that file, fetched off the scheduler by a process of its own and
+%%% kept in memory. Until they are here, and whenever the share cannot be
+%%% read, the message waits (503), never is assigned twice, and never holds
+%%% up the messages behind it.
 %%% Either way the digest proven is the one the node wrote into the file's
 %%% header. A file's name is fixed by its process and
 %%% range, so a crash between the file and its mark writes the same file
@@ -69,6 +72,14 @@
 %%% (`hb_store_budget') decide what may go, and an unshipped signed row never
 %%% does.
 %%%
+%%% The share never blocks or slows a request. A call a request waits on (a
+%%% read by ID, an old slot, a checkpoint to restore) is `foreground': it
+%%% never waits for a place among the node's bounded calls (`hb_file:
+%%% bounded/3'), whose last places the shipper never takes; it gives up after
+%%% `read-timeout-ms'; and while the share is unavailable, or a foreground
+%%% call to it timed out in the last `?TRIP_MS', it is not tried at all. The
+%%% scheduler itself never waits on the share (`seen/4').
+%%%
 %%% A process's window is also capped in bytes: its newest slots up to
 %%% `hot-slots' or up to `hot-bytes-per-process' of their rows, whichever
 %%% comes first, never below `hot-slots-floor'. Its bytes per slot are those
@@ -80,10 +91,12 @@
 %%% shrinks to `hot-slots-floor' and no checkpoint is shipped, so the link
 %%% carries only what local disk is waiting on.
 %%%
-%%% Shipping is paced: a round that shipped B bytes is followed by a pause of
-%%% at least B / `ship-bytes-per-second', so a backlog (a node that takes up
-%%% the cold tier with a full window, or catches up after an outage) uses
-%%% the link at that rate and no faster.
+%%% Shipping is paced to the link: a round with a backlog left (a node that
+%%% takes up the cold tier with a full window, or catches up after an outage)
+%%% is followed by a pause, so the shipper is busy at most `ship-link-percent'
+%%% of the time, whatever the link carries, and never moves more than
+%%% `ship-bytes-per-second'. The rest of the link stays free for reads and
+%%% the share's other writers.
 %%%
 %%% A message read by ID after its slot left local disk is served from the
 %%% share. Each range file has a sidecar, `<from>-<to>.ids', that lists every
@@ -133,7 +146,8 @@
 %%%   hot-bytes-per-process    the rows of a process's window, at most
 %%%                            (5 GiB): whichever of it and `hot-slots'
 %%%                            comes first
-%%%   ship-bytes-per-second    the shipper's pace (8 MiB)
+%%%   ship-bytes-per-second    the shipper's pace, at most (8 MiB)
+%%%   ship-link-percent        the time the shipper may be busy (50)
 %%%   hot-slots-floor          the same under disk pressure (2,000: the
 %%%                            lost-push repair window)
 %%%   prune-local-slots        false holds every local slot (true)
@@ -157,6 +171,7 @@
 %%%   interval-ms              time between rounds once caught up (60,000)
 %%%   io-timeout-ms            one filesystem call, at most, plus its bytes
 %%%                            at `min-rate-bytes' a second (10,000; 262,144)
+%%%   read-timeout-ms          the same for a foreground call (2,000)
 %%%   arweave-gateway          for the last fallback (`https://arweave.net'),
 %%%                            `false' to never ask
 -module(hb_store_cold).
@@ -181,6 +196,12 @@
 %% Between rounds while a backlog remains: the shipper runs flat out, at low
 %% priority, and yields this long so a round's bookkeeping never spins.
 -define(BUSY_PAUSE_MS, 200).
+%% After a foreground call timed out, foreground calls skip the share this
+%% long (unless a round reaches it first).
+-define(TRIP_MS, 30000).
+-define(TRIP, {?MODULE, trip}).
+%% The newest range files whose dedupe IDs `seen/4' fetched, at most.
+-define(SEEN_FILES, 256).
 -define(DAY_MS, 86400000).
 
 %%% Configuration
@@ -201,6 +222,8 @@ config(Opts) ->
                 hot_slots => max(Floor, Int(<<"hot-slots">>, 500000)),
                 hot_bytes => max(1, Int(<<"hot-bytes-per-process">>, 5368709120)),
                 ship_rate => max(1, Int(<<"ship-bytes-per-second">>, 8388608)),
+                link_percent => min(100, max(1, Int(<<"ship-link-percent">>, 50))),
+                kind => background,
                 retire_journal =>
                     hb_util:atom(maps:get(<<"retire-journal">>, C, true)) =:= true,
                 hot_floor => Floor,
@@ -225,6 +248,7 @@ config(Opts) ->
                 range_bytes => max(1, Int(<<"range-bytes">>, 8388608)),
                 interval => Int(<<"interval-ms">>, 60000),
                 io_timeout => Int(<<"io-timeout-ms">>, 10000),
+                read_timeout => Int(<<"read-timeout-ms">>, 2000),
                 min_rate => max(1, Int(<<"min-rate-bytes">>, 262144)),
                 gateway =>
                     case maps:get(<<"arweave-gateway">>, C, <<"https://arweave.net">>) of
@@ -282,13 +306,18 @@ server(Opts, Backoff) ->
     after Wait -> server(Opts, Next)
     end.
 
-%% The pause after a round with a backlog left: long enough that the round's
-%% bytes went at `ship-bytes-per-second' at most.
+%% The pause after a round with a backlog left: long enough that the shipper
+%% was busy `ship-link-percent' of the time at most, and that the round's
+%% bytes went at `ship-bytes-per-second' at most. A round runs as fast as the
+%% link lets it, so the first bound holds its share of the link whatever the
+%% link's speed is today.
 paced(Cfg) ->
     S = status(),
     Bytes = maps:get(last_round_bytes, S, 0),
     Ms = maps:get(last_round_ms, S, 0),
-    max(?BUSY_PAUSE_MS, Bytes * 1000 div maps:get(ship_rate, Cfg) - Ms).
+    Pct = maps:get(link_percent, Cfg),
+    max(?BUSY_PAUSE_MS,
+        max(Ms * (100 - Pct) div Pct, Bytes * 1000 div maps:get(ship_rate, Cfg) - Ms)).
 
 %% @doc The share's state: whether the last round reached it, since when not,
 %% what this node still has to ship, and what it shipped.
@@ -350,6 +379,7 @@ round(Cfg, Opts) ->
     Result.
 
 available({ok, _}) ->
+    untrip(),
     case maps:get(available, status(), true) of
         false -> ?event(warning, {cold_tier_available_again});
         true -> ok
@@ -434,11 +464,53 @@ set_gauge(Name, Value) ->
 %% mount is left behind. Every call in `Fun' is an `hb_file' one, made in that
 %% process: through the node's one `file_server_2', a hung mount held every
 %% file call of the node, and every compute that read `hb_store_fs' waited.
+%% A `foreground' call (`fg/1') is not made while the share is known to be
+%% away, never waits for a place, and a timeout trips the others for
+%% `?TRIP_MS'.
+io(#{ kind := foreground } = Cfg, Fun) ->
+    case maps:get(available, status(), true) andalso not tripped() of
+        false -> throw({cold_io, unavailable});
+        true ->
+            case hb_file:bounded(Fun, maps:get(io_timeout, Cfg), foreground) of
+                {ok, Res} -> Res;
+                {error, busy} -> throw({cold_io, busy});
+                {error, timeout} -> trip(), throw({cold_io, timeout});
+                {error, {'EXIT', Why}} -> throw({cold_io, Why})
+            end
+    end;
 io(Cfg, Fun) ->
     case hb_file:bounded(Fun, maps:get(io_timeout, Cfg)) of
         {ok, Res} -> Res;
         {error, timeout} -> throw({cold_io, timeout});
         {error, {'EXIT', Why}} -> throw({cold_io, Why})
+    end.
+
+%% @doc The settings of a call a request waits on: `foreground', within
+%% `read-timeout-ms' (`io/2').
+fg(undefined) -> undefined;
+fg(Cfg) -> Cfg#{ kind => foreground, io_timeout => maps:get(read_timeout, Cfg) }.
+
+trip() ->
+    atomics:put(trip_ref(), 1, erlang:monotonic_time(millisecond) + ?TRIP_MS).
+
+untrip() -> atomics:put(trip_ref(), 1, 0).
+
+%% 0 is "not tripped": monotonic time is negative on most VMs, so 0 read as a
+%% deadline would trip every call forever.
+tripped() ->
+    case atomics:get(trip_ref(), 1) of
+        0 -> false;
+        Until -> Until > erlang:monotonic_time(millisecond)
+    end.
+
+trip_ref() ->
+    case persistent_term:get(?TRIP, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, true}]),
+            % A race makes two; the one kept is the one everyone reads after.
+            persistent_term:put(?TRIP, Ref),
+            persistent_term:get(?TRIP);
+        Ref -> Ref
     end.
 
 %% Write a term as a cold file, durably: `.tmp', synced, renamed. `{Bytes,
@@ -896,36 +968,84 @@ slot_ids(Store, P, S) ->
 
 %% @doc Whether a message with dedupe IDs `IDs' was assigned to `P' in a slot
 %% that left local disk: `{ok, Slot, ID}', `not_found', or `{unavailable,
-%% Why}' when the filters cannot rule it out and the range's file on the
-%% share cannot be read. Only this node's own folder is asked: a dedupe
-%% answer is never taken from another node.
+%% Why}' when the filters cannot rule it out and the IDs of the range's file
+%% on the share are not in memory yet. Only this node's own folder is asked:
+%% a dedupe answer is never taken from another node.
+%%
+%% The scheduler asks this inline, so it never touches the share: a range's
+%% IDs missing here are fetched by a process of its own (one per range at a
+%% time, `fetch_range_ids/4'), and the message waits (`{fetching, ...}')
+%% until they are. A client's retry is then answered from memory.
 seen(Store, P, IDs, Opts) ->
     case hb_store_dedupe:candidates(Store, P, IDs) of
         [] -> not_found;
         Candidates ->
             case config(Opts) of
                 undefined -> {unavailable, no_cold_tier};
-                Cfg -> seen_in(Cfg, P, Candidates)
+                Cfg ->
+                    Answers = [ {ID, range_ids(Cfg, P, From, To)} || {ID, From, To} <- Candidates ],
+                    case [ {S, ID} || {ID, {ok, M}} <- Answers, {ok, S} <- [maps:find(ID, M)] ] of
+                        [{S, ID} | _] -> {ok, S, ID};
+                        [] ->
+                            case [ Why || {_, {unavailable, Why}} <- Answers ] of
+                                [] -> not_found;
+                                [Why | _] -> {unavailable, Why}
+                            end
+                    end
             end
     end.
 
-seen_in(_Cfg, _P, []) -> not_found;
-seen_in(Cfg, P, [{ID, From, To} | Rest]) ->
-    try get_file(Cfg, range_file(Cfg, P, From, To)) of
+-define(SEEN, hb_store_cold_seen).
+
+%% A range's dedupe IDs (`#{ ID => Slot }'), from memory, or why not yet.
+range_ids(Cfg, P, From, To) ->
+    Table = owned_table(?SEEN),
+    Key = {P, From, To},
+    case ets:lookup(Table, Key) of
+        [{_, _, {ok, IDs}}] -> {ok, IDs};
+        [{_, _, fetching}] -> {unavailable, {fetching, P, From, To}};
+        [] ->
+            case maps:get(available, status(), true) of
+                false -> {unavailable, share_unavailable};
+                true ->
+                    Seq = erlang:unique_integer([monotonic]),
+                    ets:insert_new(Table, {Key, Seq, fetching}) andalso
+                        spawn(fun() -> fetch_range_ids(Cfg, Table, Key, Seq) end),
+                    {unavailable, {fetching, P, From, To}}
+            end
+    end.
+
+%% Read a range file's dedupe IDs into memory, a background call; a failure
+%% leaves nothing, so the next message that needs them asks again. The
+%% oldest beyond `?SEEN_FILES' go.
+fetch_range_ids(Cfg, Table, Key = {P, From, To}, Seq) ->
+    try get_file(sized(Cfg, maps:get(range_bytes, Cfg)), range_file(Cfg, P, From, To)) of
         {ok, #{ process := P, from := From, to := To, rows := Rows }} ->
-            Found =
-                [ S || {K, V} <- Rows,
-                       <<"~scheduler@1.0/slot-ids/", Tail/binary>> <- [K],
-                       [P, SBin] <- [binary:split(Tail, <<"/">>)],
-                       S <- [binary_to_integer(SBin)],
-                       lists:member(ID, binary_to_term(V, [safe])) ],
-            case Found of
-                [S | _] -> {ok, S, ID};
-                [] -> seen_in(Cfg, P, Rest)
-            end;
-        _ -> {unavailable, {range_unreadable, P, From, To}}
-    catch
-        throw:{cold_io, Why} -> {unavailable, Why}
+            IDs =
+                maps:from_list(
+                    [ {ID, S} || {K, V} <- Rows,
+                                 <<"~scheduler@1.0/slot-ids/", Tail/binary>> <- [K],
+                                 [P, SBin] <- [binary:split(Tail, <<"/">>)],
+                                 S <- [binary_to_integer(SBin)],
+                                 ID <- binary_to_term(V, [safe]) ]),
+            ets:insert(Table, {Key, Seq, {ok, IDs}}),
+            evict(Table, ?SEEN_FILES);
+        Other ->
+            ?event(warning, {cold_range_ids_unreadable, P, From, To, Other}),
+            ets:delete(Table, Key)
+    catch C:Why ->
+        ?event(warning, {cold_range_ids_failed, P, From, To, {C, Why}}),
+        ets:delete(Table, Key)
+    end.
+
+%% Keep the newest `N' entries (`{Key, Seq, _}') of `Table'.
+evict(Table, N) ->
+    case ets:info(Table, size) - N of
+        Over when Over > 0 ->
+            Oldest = lists:sublist(lists:keysort(2, [ {K, S} || {K, S, _} <- ets:tab2list(Table) ]), Over),
+            [ ets:delete(Table, K) || {K, _} <- Oldest ],
+            ok;
+        _ -> ok
     end.
 
 %% Retire the journal's shipped segments whose every slot has a verified
@@ -1015,7 +1135,7 @@ names_in(Cfg, Dir) ->
 %% or `not_found'. Never throws: the share being gone is a miss.
 read_assignment(P0, Slot, Opts) ->
     P = hb_util:human_id(P0),
-    case config(Opts) of
+    case fg(config(Opts)) of
         undefined -> not_found;
         Cfg ->
             Sources =
@@ -1207,7 +1327,7 @@ scope(_StoreOpts) -> remote.
 %% from that range file. `{ok, Value}' (a packed message, whose children read
 %% by their IDs too), or `{error, not_found}'. Never throws.
 read(_StoreOpts, #{ <<"read">> := Key }, NodeOpts) when is_binary(Key), byte_size(Key) =:= 43 ->
-    case config(NodeOpts) of
+    case fg(config(NodeOpts)) of
         #{ verify := coldcheck, verify_url := Url } = Cfg when Url =/= undefined ->
             try by_id(Cfg, Key)
             catch _:Why ->
@@ -1263,34 +1383,30 @@ below_prefix(Path, Prefix) ->
 -define(READ_CACHE, hb_store_cold_read_cache).
 -define(READ_CACHE_FILES, 8).
 range_rows(Cfg, Rel) ->
-    Table = read_cache(),
+    Table = owned_table(?READ_CACHE),
     case ets:lookup(Table, Rel) of
         [{Rel, _, Rows}] -> Rows;
         [] ->
-            {ok, #{ rows := Rows }} = get_file(sized(Cfg, 64 * 1024 * 1024),
+            {ok, #{ rows := Rows }} = get_file(sized(Cfg, maps:get(range_bytes, Cfg)),
                 filename:join(maps:get(path, Cfg), Rel)),
             ets:insert(Table, {Rel, erlang:unique_integer([monotonic]), Rows}),
-            case ets:info(Table, size) > ?READ_CACHE_FILES of
-                true ->
-                    [{_, Oldest} | _] = lists:keysort(2, [ {R, N} || {R, N, _} <- ets:tab2list(Table) ]),
-                    ets:delete(Table, Oldest);
-                false -> ok
-            end,
+            evict(Table, ?READ_CACHE_FILES),
             Rows
     end.
 
-read_cache() ->
-    case ets:whereis(?READ_CACHE) of
+%% A named public table, its owner a process of its own.
+owned_table(Name) ->
+    case ets:whereis(Name) of
         undefined ->
             Self = self(),
-            hb_name:singleton(?READ_CACHE, fun() ->
-                catch ets:new(?READ_CACHE, [named_table, public, set, {read_concurrency, true}]),
-                Self ! {?READ_CACHE, ready},
+            hb_name:singleton(Name, fun() ->
+                catch ets:new(Name, [named_table, public, set, {read_concurrency, true}]),
+                Self ! {Name, ready},
                 receive stop -> ok end
             end),
-            receive {?READ_CACHE, ready} -> ok after 1000 -> ok end,
-            ?READ_CACHE;
-        _ -> ?READ_CACHE
+            receive {Name, ready} -> ok after 1000 -> ok end,
+            Name;
+        _ -> Name
     end.
 
 %%% Checkpoints
@@ -1486,7 +1602,7 @@ pstate_slots(Store, P, Kind) ->
 %% its messages, so a checkpoint is only as good as whoever computed it.
 restore_checkpoint(P0, Target, Opts) ->
     P = hb_util:human_id(P0),
-    case config(Opts) of
+    case fg(config(Opts)) of
         undefined -> not_found;
         Cfg ->
             try
@@ -1530,12 +1646,17 @@ read_checkpoint(Cfg, P, S, File) ->
 
 %% @doc Ship the newest snapshot of a replica's computed store (`Computed'),
 %% tagged with this build, and keep only the newest two in this node's
-%% folder. Off the caller; a share that is gone costs nothing.
+%% folder. Off the caller; a share that is gone costs nothing: none is tried
+%% while it is unavailable, and one replica ships one snapshot at a time
+%% (a prune that comes while one is in flight ships nothing).
+-define(REPLICA_SHIPS, hb_store_cold_replica_ships).
 ship_replica(Pusd, Computed, Opts) ->
     case config(Opts) of
         undefined -> ok;
         Cfg ->
-            _ = spawn(fun() ->
+            Table = owned_table(?REPLICA_SHIPS),
+            maps:get(available, status(), true) andalso ets:insert_new(Table, {Pusd}) andalso
+            spawn(fun() ->
                 try
                     case lists:reverse(pstate_slots(Computed, Pusd, <<"s">>)) of
                         [S | _] ->
@@ -1553,6 +1674,8 @@ ship_replica(Pusd, Computed, Opts) ->
                         [] -> ok
                     end
                 catch _:Why -> ?event(warning, {cold_replica_ship_failed, Pusd, Why})
+                after
+                    ets:delete(Table, Pusd)
                 end
             end),
             ok
@@ -2197,7 +2320,7 @@ nothing_lost(Env = #{ irr := Irr, p := P }, Opts, Newest) ->
     % And no slot's message could be assigned again: its dedupe row is here,
     % or the filters and the share find it.
     [ ?assert(read_int(Irr, message_slot_path(P, ID), -1) =:= S orelse
-              seen(Irr, P, [ID], Opts) =:= {ok, S, ID})
+              seen_wait(Irr, P, [ID], Opts) =:= {ok, S, ID})
     || S <- lists:seq(0, Newest), ID <- persistent_term:get({?MODULE, test_ids, P, S}, []) ],
     ranges_hold(Env, Opts).
 
@@ -2345,8 +2468,10 @@ killed_rounds_lose_nothing_test_() ->
 
 %% @doc The dedupe rows of a pruned slot move into filters in the same
 %% transaction: the rows are gone, every one of the slot's IDs is still found
-%% (its file read back from the share), a new ID is not, and with the share
-%% gone an ID the filters cannot rule out is `unavailable', never `not_found'.
+%% (its file's IDs fetched from the share, off the caller), a new ID is not,
+%% and with the share gone an ID the filters cannot rule out whose file's IDs
+%% are not in memory is `unavailable', never `not_found'. The caller never
+%% waits for the share.
 dedupe_moves_to_filters_test_() ->
     {timeout, 120, fun() ->
         Env = #{ irr := Irr, opts := Opts, p := P } = test_env("dedupe"),
@@ -2356,7 +2481,9 @@ dedupe_moves_to_filters_test_() ->
         [ID5] = persistent_term:get({?MODULE, test_ids, P, 5}),
         ?assertEqual(not_found, raw(Irr, message_slot_path(P, ID5))),
         ?assertEqual(not_found, raw(Irr, slot_ids_path(P, 5))),
-        ?assertEqual({ok, 5, ID5}, seen(Irr, P, [ID5], Opts)),
+        ets:delete_all_objects(owned_table(?SEEN)),
+        ?assertMatch({unavailable, {fetching, _, _, _}}, seen(Irr, P, [ID5], Opts)),
+        ?assertEqual({ok, 5, ID5}, seen_wait(Irr, P, [ID5], Opts)),
         New = hb_util:human_id(crypto:strong_rand_bytes(32)),
         ?assertEqual(not_found, seen(Irr, P, [New], Opts)),
         % A slot still in the hot window keeps its row.
@@ -2364,11 +2491,24 @@ dedupe_moves_to_filters_test_() ->
         ?assertEqual({ok, <<"30">>}, raw(Irr, message_slot_path(P, ID30))),
         Share = share(Opts),
         os:cmd("mv " ++ Share ++ " " ++ Share ++ ".away"),
-        ?assertMatch({unavailable, _}, seen(Irr, P, [ID5], Opts)),
+        ets:delete_all_objects(owned_table(?SEEN)),
+        ?assertMatch({unavailable, _}, seen_wait(Irr, P, [ID5], Opts)),
         ?assertEqual(not_found, seen(Irr, P, [New], Opts)),
         os:cmd("mv " ++ Share ++ ".away " ++ Share),
-        ?assertEqual({ok, 5, ID5}, seen(Irr, P, [ID5], Opts))
+        ?assertEqual({ok, 5, ID5}, seen_wait(Irr, P, [ID5], Opts))
     end}.
+
+%% `seen/4' once the files it asked for are fetched, or what it says after
+%% two seconds of asking.
+seen_wait(Store, P, IDs, Opts) -> seen_wait(Store, P, IDs, Opts, 100).
+seen_wait(Store, P, IDs, Opts, Tries) ->
+    case seen(Store, P, IDs, Opts) of
+        {unavailable, {fetching, _, _, _}} = R when Tries =< 1 -> R;
+        {unavailable, {fetching, _, _, _}} ->
+            timer:sleep(20),
+            seen_wait(Store, P, IDs, Opts, Tries - 1);
+        R -> R
+    end.
 
 %% A stub of the share host's `/locate' over the share folder `Share': it
 %% scans the `.ids' sidecars for the ID asked.
@@ -2507,10 +2647,17 @@ per_process_byte_cap_test_() ->
 paced_test() ->
     Before = status(),
     try
+        Cfg = #{ ship_rate => 8388608, link_percent => 100 },
         status_update(fun(S) -> S#{ last_round_bytes => 8388608, last_round_ms => 100 } end),
-        ?assertEqual(900, paced(#{ ship_rate => 8388608 })),
+        ?assertEqual(900, paced(Cfg)),
         status_update(fun(S) -> S#{ last_round_bytes => 1000, last_round_ms => 100 } end),
-        ?assertEqual(?BUSY_PAUSE_MS, paced(#{ ship_rate => 8388608 }))
+        ?assertEqual(?BUSY_PAUSE_MS, paced(Cfg)),
+        % Busy half the time at most: a 2 s round is followed by 2 s, a 1 s
+        % round at a quarter by 3 s.
+        status_update(fun(S) -> S#{ last_round_bytes => 1000, last_round_ms => 2000 } end),
+        ?assertEqual(2000, paced(Cfg#{ link_percent => 50 })),
+        status_update(fun(S) -> S#{ last_round_bytes => 1000, last_round_ms => 1000 } end),
+        ?assertEqual(3000, paced(Cfg#{ link_percent => 25 }))
     after
         persistent_term:put(?STATUS, Before)
     end.

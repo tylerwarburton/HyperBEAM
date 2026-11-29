@@ -824,13 +824,19 @@ refusal(State, Slot, ID) ->
     }.
 
 %% A message that may have been assigned in a slot the cold tier holds, while
-%% the share cannot be read: it waits (503), it is never assigned twice.
+%% the share cannot be read: it waits (503), it is never assigned twice. While
+%% the history it is checked against is being fetched (`hb_store_cold:seen/4')
+%% the retry is due in a second.
 unavailable(State, Why) ->
     ?event(warning, {schedule_dedupe_unavailable,
         {proc_id, maps:get(id, State)}, {reason, Why}}),
     #{
         <<"status">> => 503,
-        <<"retry-after">> => 30,
+        <<"retry-after">> =>
+            case Why of
+                {fetching, _, _, _} -> 1;
+                _ -> 30
+            end,
         <<"body">> => <<"Cannot check this message against the process's history now. Retry later.">>
     }.
 
@@ -1297,9 +1303,10 @@ ed25519_scheduler_key_test_() ->
     end}.
 
 %% @doc A message whose slot the cold tier moved off local disk is still
-%% assigned only once: re-posted, it is refused with its first slot, its
-%% dedupe row now a filter and its range read back from the share; with the
-%% share gone it waits (503) instead; a new message is scheduled either way.
+%% assigned only once: re-posted, it waits (503, retry in a second) while its
+%% range's IDs are fetched from the share, then is refused with its first
+%% slot; with the share gone and those IDs not in memory it waits (503)
+%% instead; a new message is scheduled either way.
 reposted_after_cold_prune_test_() ->
     {timeout, 120, fun() ->
         Wallet = hb:wallet(),
@@ -1328,21 +1335,149 @@ reposted_after_cold_prune_test_() ->
         ?assertMatch({error, _}, hb_store:read([Store], #{ <<"read">> =>
             <<"~scheduler@1.0/message-slots/", ProcID/binary, "/", ID/binary>>,
             <<"exact">> => true }, #{})),
-        % ...and it is refused all the same, with its first slot.
-        ?assertMatch({error, #{ <<"status">> := 409, <<"slot">> := OldSlot }},
+        % ...and it waits while its range's IDs are fetched, then is refused
+        % all the same, with its first slot.
+        ?assertMatch({error, #{ <<"status">> := 503, <<"retry-after">> := 1 }},
             schedule(Server, Old)),
+        ?assertMatch({error, #{ <<"status">> := 409, <<"slot">> := OldSlot }},
+            schedule_settled(Server, Old)),
         Fresh = slot_of(schedule(Server, Msg(1000))),
         ?assertEqual(lists:last(Slots) + 1, Fresh),
-        % The share gone: the old message waits, a new one is scheduled.
+        % The share gone and the IDs not in memory: the old message waits, a
+        % new one is scheduled.
         os:cmd("mv " ++ binary_to_list(Share) ++ " " ++ binary_to_list(Share) ++ ".away"),
+        ets:delete_all_objects(hb_store_cold_seen),
         try
-            ?assertMatch({error, #{ <<"status">> := 503 }}, schedule(Server, Old)),
+            ?assertMatch({error, #{ <<"status">> := 503 }}, schedule_settled(Server, Old)),
             ?assertEqual(Fresh + 1, slot_of(schedule(Server, Msg(1001))))
         after
             os:cmd("mv " ++ binary_to_list(Share) ++ ".away " ++ binary_to_list(Share))
         end,
         ?assertMatch({error, #{ <<"status">> := 409, <<"slot">> := OldSlot }},
-            schedule(Server, Old))
+            schedule_settled(Server, Old))
+    end}.
+
+%% `ok' once `Fun()' is true, checked every 20 ms, `Tries' times at most.
+wait_until(_Fun, 0) -> timeout;
+wait_until(Fun, Tries) ->
+    case Fun() of
+        true -> ok;
+        false -> timer:sleep(20), wait_until(Fun, Tries - 1)
+    end.
+
+%% `schedule/2', posted again while the answer is "retry in a second"
+%% (history being fetched), for two seconds at most.
+schedule_settled(Server, Msg) -> schedule_settled(Server, Msg, 100).
+schedule_settled(Server, Msg, Tries) ->
+    case schedule(Server, Msg) of
+        {error, #{ <<"status">> := 503, <<"retry-after">> := 1 }} when Tries > 1 ->
+            timer:sleep(20),
+            schedule_settled(Server, Msg, Tries - 1);
+        R -> R
+    end.
+
+%% @doc The share hung (every call on it stalls, and holds its place among
+%% the node's bounded calls, as on a hung NFS mount) under load: eight
+%% clients post new messages while old ones, whose slots left local disk,
+%% are posted again (a lost-push redelivery) and the shipper runs. Every new
+%% message is scheduled, in a round trip no worse than with the share well,
+%% every slot taken once and in order; and once the share is back every old
+%% message is refused with its first slot and nothing was lost.
+share_hung_never_slows_scheduling_test_() ->
+    {timeout, 300, fun() ->
+        Wallet = hb:wallet(),
+        Store = small_store(hb_test_utils:test_store(hb_store_lmdb, <<"cold-hung">>)),
+        Share = <<(maps:get(<<"name">>, Store))/binary, "-share">>,
+        Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
+                  <<"scheduling-mode">> => local_confirmation,
+                  <<"process-compute-on-schedule">> => false,
+                  <<"cold-tier">> => #{ <<"path">> => Share, <<"hot-slots">> => 16,
+                      <<"hot-slots-floor">> => 16, <<"io-timeout-ms">> => 2000,
+                      <<"range-slots">> => 10, <<"arweave-gateway">> => false } },
+        ok = hb_store:start([Store], #{}, Opts),
+        Proc = dedupe_proc(Opts),
+        ProcID = hb_util:human_id(hb_message:id(Proc, all, Opts)),
+        Server = start(ProcID, Proc, Opts),
+        Msg = fun(N) -> hb_message:commit(#{ <<"type">> => <<"Message">>,
+            <<"n">> => integer_to_binary(N) }, Opts, <<"ans104@1.0">>) end,
+        Olds = [ Msg(N) || N <- lists:seq(1, 60) ],
+        OldSlots = [ slot_of(schedule(Server, M)) || M <- Olds ],
+        ok = dev_scheduler_cache:flush(Opts),
+        ok = hb_store_cold:tick(Opts),
+        Pruned = lists:sublist(lists:zip(Olds, OldSlots), 40),
+        % `Clients' clients, each posting `PerClient' new messages, and an old
+        % one again before every fifth. The round trip of each new one, in ms.
+        Clients = 8, PerClient = 25,
+        Load = fun(Base) ->
+            Self = self(),
+            [ spawn(fun() ->
+                  R = [ begin
+                            N = Base + C * 1000 + I,
+                            I rem 5 =:= 0 andalso
+                                begin
+                                    {M, _} = lists:nth(rand:uniform(length(Pruned)), Pruned),
+                                    catch schedule(Server, M)
+                                end,
+                            New = Msg(N),
+                            T0 = erlang:monotonic_time(microsecond),
+                            Res = (catch schedule(Server, New)),
+                            {(erlang:monotonic_time(microsecond) - T0) / 1000,
+                             try slot_of(Res) catch _:_ -> {failed, Res} end}
+                        end
+                      || I <- lists:seq(1, PerClient) ],
+                  Self ! {done, R}
+              end)
+            || C <- lists:seq(1, Clients) ],
+            lists:append([ receive {done, R} -> R after 280000 -> error(load_timeout) end
+                         || _ <- lists:seq(1, Clients) ])
+        end,
+        Pct = fun(Rs, P) ->
+            Sorted = lists:sort([ Ms || {Ms, _} <- Rs ]),
+            lists:nth(max(1, round(P * length(Sorted))), Sorted)
+        end,
+        Report = fun(Label, Rs) ->
+            Failed = [ F || {_, {failed, F}} <- Rs ],
+            io:format(user, "~n~s: n=~p p50=~.1fms p95=~.1fms max=~.1fms failed=~p~n",
+                [Label, length(Rs), Pct(Rs, 0.5), Pct(Rs, 0.95), Pct(Rs, 1.0), length(Failed)]),
+            Failed
+        end,
+        Well = Load(100000),
+        [] = Report("share well", Well),
+        % The share hangs; the shipper keeps trying it; the IDs fetched while
+        % it was well are forgotten, so every old message needs the share.
+        catch ets:delete_all_objects(hb_store_cold_seen),
+        hb_file:hang(true),
+        Shipper = spawn(fun Loop() -> catch hb_store_cold:tick(Opts), timer:sleep(50), Loop() end),
+        Hung =
+            try Load(200000)
+            after
+                exit(Shipper, kill),
+                hb_file:hang(false)
+            end,
+        HungFailed = Report("share hung", Hung),
+        ?assertEqual([], HungFailed),
+        ?assert(Pct(Hung, 0.95) =< max(2 * Pct(Well, 0.95), Pct(Well, 0.95) + 100)),
+        % Every slot taken once and in order: the slots of all messages are
+        % exactly the next ones.
+        AllSlots = lists:sort(OldSlots ++ [ S || {_, S} <- Well ++ Hung ]),
+        ?assertEqual(lists:seq(hd(AllSlots), lists:last(AllSlots)), AllSlots),
+        % The share back: nothing lost, every old message refused with its slot.
+        % A read that began while it hung times out up to `read-timeout-ms'
+        % later and trips the share again; the round after that clears it.
+        % The calls abandoned while it hung finish first (as they would once a
+        % mount comes back), so none races the round for the same file.
+        ok = dev_scheduler_cache:flush(Opts),
+        ok = wait_until(fun() -> hb_file:in_flight() =:= 0 end, 200),
+        ok = hb_store_cold:tick(Opts),
+        timer:sleep(2100),
+        ok = hb_store_cold:tick(Opts),
+        [ ?assertMatch({error, #{ <<"status">> := 409, <<"slot">> := S }},
+              schedule_settled(Server, M))
+        || {M, S} <- Pruned ],
+        Missing = [ {S, R} || S <- lists:seq(0, lists:last(AllSlots)),
+                              R <- [dev_scheduler_cache:read(ProcID, S, Opts)],
+                              not is_tuple(R) orelse element(1, R) =/= ok ],
+        ?assertEqual([], Missing)
     end}.
 
 %% @doc Posting a signed message again is refused with the slot it already
