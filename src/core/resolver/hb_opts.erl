@@ -125,6 +125,9 @@
             "&offset-size=49&commitment-device=ans104@1.0">>
 }).
 -define(DEFAULT_GATEWAY, <<"https://arweave.net">>).
+%% The gateways GraphQL queries are spread over (each answers by-id lookups).
+-define(DEFAULT_GRAPHQL_GATEWAYS, [?DEFAULT_GATEWAY, <<"https://ardrive.net">>,
+    <<"https://ar-io.dev">>, <<"https://turbo-gateway.com">>]).
 -define(
     DEFAULT_HTTP_OPTS,
     #{ <<"http-client">> => ?DEFAULT_HTTP_CLIENT, <<"protocol">> => http2 }
@@ -381,16 +384,21 @@ raw_default_message() ->
         <<"name-resolvers">> => ?DEFAULT_NAME_RESOLVERS,
         <<"name-reserved-host-labels">> => [],
         <<"routes">> => [
-            % GraphQL: send queries to the default gateway.
+            % GraphQL: two of four gateways, chosen at random per query, so no
+            % one gateway's rate limit is spent on every lookup (a node
+            % resolving token notices to wallets asked arweave.net once per
+            % notice and was answered 429, 2026-11-29). An empty answer is a
+            % miss only when both say so, so a process one gateway has not
+            % indexed yet is not taken for a wallet.
             #{
                 <<"template">> => <<"/graphql">>,
                 <<"nodes">> =>
                     [
-                        #{
-                            <<"prefix">> => ?DEFAULT_GATEWAY,
-                            <<"opts">> => ?DEFAULT_HTTP_OPTS
-                        }
-                    ]
+                        #{ <<"prefix">> => Gateway, <<"opts">> => ?DEFAULT_HTTP_OPTS }
+                    || Gateway <- ?DEFAULT_GRAPHQL_GATEWAYS
+                    ],
+                <<"strategy">> => <<"Random">>,
+                <<"choose">> => 2
             },
             % The routes to Arweave nodes, given once under `arweave-routes'.
             % A node's own `routes' keep them with this same reference.

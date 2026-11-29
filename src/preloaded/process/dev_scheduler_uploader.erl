@@ -301,15 +301,24 @@ slot_origin(ProcID, Slot, Opts) ->
 %% Since when the oldest slot not posted yet has waited: set when one first
 %% waits, kept while any does.
 pending(State = #{ cursor := C, target := T }, _Now) when C >= T ->
-    State#{ pending_since => undefined };
+    State#{ pending_since => undefined, flush_at => undefined };
 pending(State = #{ pending_since := undefined }, Now) ->
     State#{ pending_since => Now };
 pending(State, _Now) -> State.
 
-%% A window goes up once it is full or its oldest slot has waited `latency'.
+%% A window goes up once it is full, its oldest slot has waited `latency', or a
+%% push another node must verify asked for it (`flush_at', `{flush_within, Ms}'
+%% from the server): a fingerprint window then costs one item per cross-node
+%% push burst, not one per process an hour, and that push waits about a minute
+%% instead of up to the latency.
 due(#{ cursor := C, target := T }, _Now) when C >= T -> false;
 due(#{ cursor := C, target := T, window_slots := Slots }, _Now) when T - C >= Slots -> true;
-due(#{ pending_since := Since, latency := Latency }, Now) -> Now - Since >= Latency.
+due(State = #{ pending_since := Since, latency := Latency }, Now) ->
+    Now - Since >= Latency orelse
+        case maps:get(flush_at, State, undefined) of
+            At when is_integer(At) -> Now >= At;
+            _ -> false
+        end.
 
 %% Wake for the next confirmation check or the next window, whichever is
 %% first. Not `erlang:min/2' over `infinity': OTP's range analysis of it
@@ -319,7 +328,9 @@ wake_after(State = #{ confirmed := Confirmed, cursor := Cursor }, Now) ->
     Flush =
         case State of
             #{ pending_since := undefined } -> [];
-            #{ pending_since := Since, latency := Latency } -> [max(0, Since + Latency - Now)]
+            #{ pending_since := Since, latency := Latency } ->
+                [max(0, Since + Latency - Now)] ++
+                    [ max(0, At - Now) || At <- [maps:get(flush_at, State, undefined)], is_integer(At) ]
         end,
     case Check ++ Flush of
         [] -> infinity;
@@ -335,7 +346,13 @@ now_ms() -> erlang:monotonic_time(millisecond).
 take(State, Timeout) ->
     receive
         {durable, Slot, Waiter} -> take(durable(State, Slot, Waiter, undefined), 0);
-        {durable, Slot, Waiter, Keys} -> take(durable(State, Slot, Waiter, Keys), 0)
+        {durable, Slot, Waiter, Keys} -> take(durable(State, Slot, Waiter, Keys), 0);
+        {flush_within, Within} when is_integer(Within), Within >= 0 ->
+            At = now_ms() + Within,
+            take(State#{ flush_at => case maps:get(flush_at, State, undefined) of
+                Prev when is_integer(Prev) -> min(Prev, At);
+                _ -> At
+            end }, 0)
     after Timeout -> State
     end.
 
@@ -1468,6 +1485,20 @@ legacy_window_record_test() ->
     ?assertEqual({3, New}, saved_window({2, 3, New})),
     ?assertEqual([hb_util:human_id(Archive#tx.id)], posted_ids({2, 3, New})),
     ?assertEqual({ok, <<"raw">>}, archive_bundle([], <<"raw">>)).
+
+%% @doc A push another node must verify asks for the window early: once
+%% `flush_at' passes the window is due, long before the fingerprint latency,
+%% and the uploader wakes for it; with nothing pending it is forgotten.
+flush_within_test() ->
+    S = #{ cursor => 10, target => 12, confirmed => 10, pending_since => undefined,
+        window_slots => 100, latency => 3600000, closed => 10, scan_to => 10 },
+    Waiting = pending(S, 0),
+    ?assertNot(due(Waiting, 10000)),
+    Asked = Waiting#{ flush_at => 5000 },
+    ?assertNot(due(Asked, 4999)),
+    ?assert(due(Asked, 5000)),
+    ?assertEqual(3000, wake_after(Asked, 2000)),
+    ?assertEqual(undefined, maps:get(flush_at, pending(Asked#{ cursor => 12 }, 6000))).
 
 %% @doc A window goes up when `window-slots' slots wait or the oldest has
 %% waited `latency'; the uploader sleeps until whichever comes first.

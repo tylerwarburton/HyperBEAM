@@ -357,6 +357,16 @@ server(State) ->
             % The process joined the archived set while this server ran
             % (`dev_scheduler_uploader:wake/2').
             server(with_uploader(State));
+        {fingerprint_flush, Within} ->
+            % A push another node must verify waits on this process's next
+            % window: its uploader posts it within `Within' ms instead of at
+            % the fingerprint latency (`dev_scheduler:fingerprint_join/3').
+            State2 = with_uploader(State),
+            case maps:get(uploader, State2, undefined) of
+                Uploader when is_pid(Uploader) -> Uploader ! {flush_within, Within};
+                _ -> ok
+            end,
+            server(State2);
         stop ->
             stop_server(State)
     after maps:get(max_idle, State) ->

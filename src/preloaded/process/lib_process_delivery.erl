@@ -159,6 +159,8 @@
 -define(SIGN_AHEAD, 16).
 %% How often a deliverer looks for waited-on slots left only with lookups.
 -define(EARLY_WAKE_MS, 200).
+%% How often a deliverer asks again to join a cross-node source and flush its window.
+-define(CROSS_NODE_ASK_MS, 60000).
 
 -define(FIRST_BACKOFF_MS, 1000).
 -define(MAX_BACKOFF_MS, 600000).
@@ -1113,7 +1115,7 @@ target_process(Target, State = #{ targets := Targets, opts := Opts }) ->
                     Loaded = hb_cache:ensure_all_loaded(Process, Opts),
                     {ok, Loaded, State#{ targets := Targets#{ Target => {process, Loaded} } }};
                 _ ->
-                    case recently_missing(Target, missing_ttl(Opts)) of
+                    case missing(Target, missing_ttl(Opts), Opts) of
                         true -> {terminal, no_process, State};
                         false ->
                             Delay = case Retry of {retry, D} -> D; _ -> undefined end,
@@ -1292,8 +1294,12 @@ spawn_post({Slot, Key}, State = #{ opts := Opts, targets := Targets, helpers := 
 %% only when this node publishes and schedules the source, and only the first
 %% time (`dev_scheduler_uploader:mark/2' is idempotent).
 join_cross_node(ProcID, Opts) ->
+    % Asked again at most once a minute per source: each ask also has the
+    % source's uploader post its pending window soon (one item per burst of
+    % cross-node pushes), and joining twice is nothing.
+    Now = now_ms(),
     case get({delivery_cross_node, ProcID}) of
-        true -> true;
+        At when is_integer(At), Now - At < ?CROSS_NODE_ASK_MS -> true;
         _ ->
             try
                 case schedules(ProcID, undefined, Opts) of
@@ -1309,7 +1315,7 @@ join_cross_node(ProcID, Opts) ->
                 end,
                 % Only a check that ran is remembered: a failed one is tried
                 % again at the next remote post.
-                put({delivery_cross_node, ProcID}, true)
+                put({delivery_cross_node, ProcID}, Now)
             catch Class:Reason ->
                 ?event(warning, {delivery_cross_node_join_failed, {process, ProcID},
                     {class, Class}, {reason, Reason}})
@@ -1722,7 +1728,7 @@ ensure_table(Name, Type) ->
 %% `{error, gateway_unavailable}' -- a reason to retry, never a terminal miss.
 read_target(Target, Opts) ->
     TTL = hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts),
-    case recently_missing(Target, TTL) of
+    case missing(Target, TTL, Opts) of
         true ->
             case hb_cache:read(Target, hb_store:scope(Opts, local)) of
                 {ok, _} = Found ->
@@ -1733,14 +1739,56 @@ read_target(Target, Opts) ->
         false ->
             case hb_cache:read(Target, Opts#{ <<"gateway-report-unavailable">> => true }) of
                 {error, not_found} ->
-                    remember_missing(Target, TTL),
+                    remember_missing(Target, TTL, Opts),
                     {error, not_found};
                 not_found ->
-                    remember_missing(Target, TTL),
+                    remember_missing(Target, TTL, Opts),
                     {error, not_found};
                 Other -> Other
             end
     end.
+
+%% A proven miss is also written to the delivery store, so a restart does not
+%% look every wallet up again (each lookup a GraphQL query against a gateway's
+%% rate limit): `missing/3' reads it back into the table on first use.
+missing(Target, TTL, Opts) ->
+    recently_missing(Target, TTL) orelse durably_missing(Target, TTL, Opts).
+
+remember_missing(Target, TTL, Opts) ->
+    remember_missing(Target, TTL),
+    case ?IS_ID(Target) andalso store(Opts) of
+        false -> ok;
+        none -> ok;
+        Store ->
+            try lib_process_cache:blob_put(Store, missing_key(Target),
+                    integer_to_binary(os:system_time(second)), Opts)
+            catch _:_ -> ok
+            end,
+            ok
+    end.
+
+durably_missing(Target, TTL, Opts) when ?IS_ID(Target), is_integer(TTL), TTL > 0 ->
+    case store(Opts) of
+        none -> false;
+        Store ->
+            case catch lib_process_cache:blob_get(Store, missing_key(Target), Opts) of
+                {ok, At} ->
+                    Age = os:system_time(second) - binary_to_integer(At),
+                    case Age < TTL of
+                        true ->
+                            % Back into the table, aged as it was.
+                            remember_missing(Target, TTL),
+                            ets:update_element(?MISSING_TARGETS, Target,
+                                {2, erlang:monotonic_time(second) - max(0, Age)}),
+                            true;
+                        false -> false
+                    end;
+                _ -> false
+            end
+    end;
+durably_missing(_, _, _) -> false.
+
+missing_key(Target) -> <<"delivery-missing/", Target/binary>>.
 
 forget_missing(Target) ->
     try ets:delete(?MISSING_TARGETS, Target) catch error:badarg -> true end,
@@ -2143,6 +2191,24 @@ stored_commitments_receipt_dropped_test() ->
         Store, Opts),
     ?assertEqual({ok, #{ <<"1">> => Delivered }}, receipts(ProcID, 7, Store, Opts)),
     ?assertEqual(not_found, receipts(ProcID, 8, Store, Opts)).
+
+%% @doc A proven miss outlives the in-memory table (a restart): read back from
+%% the delivery store, aged as written; a stale one is not a miss.
+durable_missing_target_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"store">> => [Store] },
+    ok = hb_store:start([Store], #{}, Opts),
+    Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    ?assertNot(missing(Wallet, 600, Opts)),
+    remember_missing(Wallet, 600, Opts),
+    forget_missing(Wallet),
+    ?assertNot(recently_missing(Wallet, 600)),
+    ?assert(missing(Wallet, 600, Opts)),
+    ?assert(recently_missing(Wallet, 600)),
+    Old = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    lib_process_cache:blob_put(store(Opts), missing_key(Old),
+        integer_to_binary(os:system_time(second) - 700), Opts),
+    ?assertNot(missing(Old, 600, Opts)).
 
 missing_target_memory_test() ->
     ID = hb_util:human_id(crypto:strong_rand_bytes(32)),

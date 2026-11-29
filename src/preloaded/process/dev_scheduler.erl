@@ -99,16 +99,28 @@ fingerprints(_Base, _Req, Opts) ->
 fingerprint_join(_Base, _Req, Opts) ->
     case hb_opts:get(<<"scheduler-fingerprint-join">>, undefined, Opts) of
         ProcID when ?IS_ID(ProcID) ->
-            case hb_opts:get(scheduler_publish_remote, true, Opts) =/= false
-                    andalso dev_scheduler_uploader:mode(ProcID, Opts) =:= none of
-                true ->
-                    ok = dev_scheduler_uploader:mark(ProcID, Opts),
-                    ok = dev_scheduler_cache:flush(Opts),
-                    _ = dev_scheduler_uploader:wake(ProcID, Opts),
-                    {ok, #{ <<"joined">> => true }};
-                false -> {ok, #{ <<"joined">> => false }}
-            end;
+            Publishes = hb_opts:get(scheduler_publish_remote, true, Opts) =/= false,
+            Joined =
+                case Publishes andalso dev_scheduler_uploader:mode(ProcID, Opts) =:= none of
+                    true ->
+                        ok = dev_scheduler_uploader:mark(ProcID, Opts),
+                        ok = dev_scheduler_cache:flush(Opts),
+                        _ = dev_scheduler_uploader:wake(ProcID, Opts),
+                        true;
+                    false -> false
+                end,
+            % The push waits on the sender's next window: ask its uploader to
+            % post it soon rather than at the fingerprint latency.
+            Publishes andalso flush_soon(ProcID, Opts),
+            {ok, #{ <<"joined">> => Joined }};
         _ -> {ok, #{ <<"joined">> => false }}
+    end.
+
+flush_soon(ProcID, Opts) ->
+    Within = hb_util:int(hb_opts:get(<<"scheduler-fingerprint-push-flush-ms">>, 5000, Opts)),
+    case dev_scheduler_registry:find(ProcID, false, Opts) of
+        Pid when is_pid(Pid) -> Pid ! {fingerprint_flush, Within}, true;
+        _ -> false
     end.
 
 %% @doc The default handler for the scheduler device.
