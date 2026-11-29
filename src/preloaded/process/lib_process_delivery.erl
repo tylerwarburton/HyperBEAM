@@ -252,7 +252,7 @@ notify(ProcID, Slot, Opts) ->
     case store(Opts) == none orelse drop_ready(Opts)
             orelse hb_name:lookup({delivery, ProcID}) of
         true -> ok;
-        Pid when is_pid(Pid) -> Pid ! {ready, Slot}, ok;
+        Pid when is_pid(Pid) -> Pid ! {ready, Slot, now_ms()}, ok;
         _ ->
             ServerID = get(server_id),
             spawn(fun() ->
@@ -523,6 +523,7 @@ fresh(State = #{ opts := Opts }) ->
         helpers => #{},
         lookups => queue:new(),
         free_lookups => ?LOOKUPS,
+        lookup_queued => #{},
         timers => gb_sets:empty(),
         touched => #{},
         signed => #{},
@@ -706,6 +707,9 @@ drain(State) ->
     after 0 -> State
     end.
 
+handle({ready, Slot, SentAt}, State) ->
+    span(delivery_cast_wait, SentAt),
+    handle({ready, Slot}, State);
 handle({ready, Slot}, State = #{ rescued := Rescued }) ->
     load_slot(Slot, State#{ rescued := maps:remove(Slot, Rescued) });
 handle({posted, Pid, ID, Signing, Outcome}, State = #{ helpers := Helpers }) ->
@@ -826,7 +830,7 @@ add_slot(Slot, Outbox, Signed, State = #{ slots := Slots, done := Done }) ->
                         end,
                     enqueue(Slot, Key,
                         Acc#{
-                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q } },
+                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q, at => now_ms() } },
                             owed := Owed#{ Target => maps:get(Target, Owed, 0) + 1 }
                         })
             end
@@ -881,7 +885,7 @@ step(State0) ->
     {State2, Posts} =
         maps:fold(fun(Target, _, Acc) -> move(Target, Acc) end,
             {State1#{ touched := #{} }, []}, maps:get(touched, State1)),
-    State3 = commit(State2),
+    State3 = hb_phase_timer:time(delivery_commit, fun() -> commit(State2) end),
     State4 = lists:foldl(fun spawn_post/2, State3, Posts),
     backlog(State4),
     State4#{ signed := #{}, rows := #{} }.
@@ -977,7 +981,8 @@ sign(Target, Process, Slot, Key, Q, State = #{ hints := Hints, opts := Opts }) -
             {resign, C, L} -> {C, L}
         end,
     {Msg, State2} = outbox_entry(Slot, Key, State),
-    case sign_entry(Process, Msg, Slot, Key, Codec, Location, State2) of
+    case hb_phase_timer:time(delivery_sign,
+            fun() -> sign_entry(Process, Msg, Slot, Key, Codec, Location, State2) end) of
         Signed = {signed, _, _, _, _} ->
             record(delivery_signed),
             #{ signed := SignedMap, entries := Entries } = State2,
@@ -1134,14 +1139,30 @@ missing_ttl(Opts) ->
     hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts).
 
 lookup(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
-    State#{ targets := Targets#{ Target => {looking, Delay} }, lookups := queue:in(Target, Waiting) };
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
+    Queued = maps:get(lookup_queued, State, #{}),
+    State#{ targets := Targets#{ Target => {looking, Delay} }, lookups := queue:in(Target, Waiting),
+        lookup_queued => Queued#{ Target => maps:get(Target, Queued, now_ms()) } };
+lookup(Target, Delay, State0 = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
+    State =
+        case maps:take(Target, maps:get(lookup_queued, State0, #{})) of
+            {Since, Rest} -> span(delivery_lookup_wait, Since), State0#{ lookup_queued => Rest };
+            error -> State0
+        end,
     ServerID = get(server_id),
     Self = self(),
     {Pid, Mon} =
         spawn_monitor(fun() ->
             put(server_id, ServerID),
-            Self ! {looked_up, self(), read_target(Target, Opts)}
+            T0 = now_us(),
+            Result = read_target(Target, Opts),
+            hb_phase_timer:record(delivery_lookup, now_us() - T0),
+            hb_phase_timer:record(
+                case Result of
+                    {ok, _} -> delivery_lookup_found;
+                    {error, M} when M == not_found; M == recently_not_found -> delivery_lookup_missing;
+                    _ -> delivery_lookup_failed
+                end, now_us() - T0),
+            Self ! {looked_up, self(), Result}
         end),
     State#{
         targets := Targets#{ Target => {looking, Delay} },
@@ -1208,6 +1229,7 @@ backoff(Slot, Key, AfterMs, State) ->
 
 backoff_for(Slot, Key, Delay, State = #{ entries := Entries, timers := Timers }) ->
     Entry = maps:get({Slot, Key}, Entries),
+    hb_phase_timer:record(delivery_backoff, Delay * 1000),
     State#{
         entries := Entries#{ {Slot, Key} := Entry#{ delay => Delay } },
         timers := gb_sets:add({now_ms() + Delay, Slot, Key}, Timers)
@@ -1282,6 +1304,7 @@ spawn_post({Slot, Key}, State = #{ opts := Opts, targets := Targets, helpers := 
         end,
     ServerID = get(server_id),
     Post = post_fun(Opts),
+    State3 = tried(Slot, Key, State2),
     % Only this node's own scheduler can refuse bytes for good: a target it
     % schedules, posted here. Any other answer -- a remote scheduler's, even
     % when this node proxied the post to it -- can be retried.
@@ -1294,10 +1317,50 @@ spawn_post({Slot, Key}, State = #{ opts := Opts, targets := Targets, helpers := 
     {Pid, Mon} =
         spawn_monitor(fun() ->
             put(server_id, ServerID),
-            Outcome = classify(Post(TargetProcess, Target, Location, Signed, Opts), Where, Opts),
+            T0 = now_us(),
+            Raw = Post(TargetProcess, Target, Location, Signed, Opts),
+            hb_phase_timer:record(delivery_post, now_us() - T0),
+            hb_phase_timer:record(answer_phase(Where, Raw, Opts), 0),
+            Outcome = classify(Raw, Where, Opts),
             Self ! {posted, self(), hb_message:id(Signed, all, Opts), {Codec, Location}, Outcome}
         end),
-    State2#{ helpers := Helpers#{ Pid => {Mon, {post, Slot, Key}, now_ms()} } }.
+    State3#{ helpers := Helpers#{ Pid => {Mon, {post, Slot, Key}, now_ms()} } }.
+
+%% The timers of the push path (`hb_phase_timer', served with percentiles on
+%% `/~hyperbuddy@1.0'): an entry's first post is timed from when the
+%% deliverer loaded it, which covers its wait for a lookup and for room in
+%% flight; `delivery_done' from the same point to its receipt, retries and
+%% backoffs included.
+tried(Slot, Key, State = #{ entries := Entries }) ->
+    case Entries of
+        #{ {Slot, Key} := E } ->
+            Tries = maps:get(tries, E, 0),
+            Tries == 0 andalso span(delivery_first_post_wait, maps:get(at, E, now_ms())),
+            State#{ entries := Entries#{ {Slot, Key} := E#{ tries => Tries + 1 } } };
+        _ -> State
+    end.
+
+span(Phase, SinceMs) ->
+    hb_phase_timer:record(Phase, max(0, now_ms() - SinceMs) * 1000).
+
+now_us() -> erlang:monotonic_time(microsecond).
+
+%% A counter per answer a post got, by where it went and its status:
+%% `delivery_answer_local_200', `delivery_answer_remote_503', ...
+answer_phase(Where, Raw, Opts) ->
+    Status =
+        case Raw of
+            {ok, Res} when is_map(Res) -> status(Res, 200, Opts);
+            {error, Res} when is_map(Res) -> status(Res, undefined, Opts);
+            _ -> error
+        end,
+    Name =
+        case Status of
+            S when is_integer(S), S >= 100, S < 600 -> integer_to_list(S);
+            error -> "error";
+            _ -> "other"
+        end,
+    list_to_atom("delivery_answer_" ++ atom_to_list(Where) ++ "_" ++ Name).
 
 %% A local process that sends to a process scheduled on another node is
 %% fingerprinted: that node admits the push only once it can verify the
@@ -1476,6 +1539,14 @@ outcome(Slot, Key, ID, {Codec, Location}, Outcome, State = #{ proc_id := ProcID,
         {target, Target}, {outcome, Outcome}}),
     record(outcome_counter(Outcome)),
     crash_point(after_post, State),
+    Entry = maps:get({Slot, Key}, maps:get(entries, State), #{}),
+    case Outcome of
+        {Done, _} when Done == assigned; Done == already; Done == terminal ->
+            span(delivery_done, maps:get(at, Entry, now_ms())),
+            maps:get(tries, Entry, 1) > 1 andalso
+                span(delivery_done_after_retry, maps:get(at, Entry, now_ms()));
+        _ -> ok
+    end,
     case Outcome of
         {Assigned, AssignedSlot} when Assigned == assigned; Assigned == already ->
             finish(Slot, Key,
