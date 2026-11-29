@@ -138,7 +138,7 @@ start(ProcID, Proc, Opts) ->
                     _ -> dev_scheduler_cache:set_durable(ProcID, CurrentSlot)
                 end,
             Caller ! {ok, Ref, self()},
-            server(
+            server(with_uploader(
                 #{
                     id => ProcID,
                     max_idle => hb_opts:get(max_idle, ?DEFAULT_MAX_IDLE, Opts),
@@ -160,26 +160,16 @@ start(ProcID, Proc, Opts) ->
                     % rows the store may not have yet (`appender/2').
                     unwritten => #{},
                     appender => undefined,
-                    % Publishes each confirmed slot to Arweave, off this
-                    % loop (`dev_scheduler_uploader'), for a process on the
-                    % node's upload list. Its windows are signed by the key
-                    % that signs the assignments: a follower finds them on
-                    % Arweave by that owner.
                     keep_item_bytes => hb_item_bytes:archived(ProcID, Opts),
-                    uploader =>
-                        case hb_opts:get(scheduler_publish_remote, true, Opts) of
-                            false -> undefined;
-                            _ ->
-                                case dev_scheduler_uploader:start(ProcID,
-                                        signer_opts(Wallets, Opts)) of
-                                    undefined -> undefined;
-                                    Uploader ->
-                                        Uploader ! {durable, CurrentSlot, none},
-                                        Uploader
-                                end
-                        end
+                    % Publishes each confirmed slot to Arweave, off this
+                    % loop (`dev_scheduler_uploader'), for a process in an
+                    % upload mode (`with_uploader/1').
+                    uploader => undefined,
+                    % The senders this server has seen while it uploads, and
+                    % so made join the archived set (`joins/2').
+                    joined => #{}
                 }
-            )
+            ))
         end
     ),
     % The server answers before it runs; if it dies first, so does the wait.
@@ -363,6 +353,10 @@ server(State) ->
         {info, Reply} ->
             Reply ! {info, State},
             server(State);
+        fingerprint ->
+            % The process joined the archived set while this server ran
+            % (`dev_scheduler_uploader:wake/2').
+            server(with_uploader(State));
         stop ->
             stop_server(State)
     after maps:get(max_idle, State) ->
@@ -376,6 +370,44 @@ server(State) ->
                 end
         end
     end.
+
+%% @doc Start the process's uploader, if the node publishes and the process
+%% is in an upload mode and has none yet. Its windows are signed by the key
+%% that signs the assignments: a follower finds them on Arweave by that
+%% owner. It is told the durable slot; the slots up to `current' were
+%% assigned without it, and it scans them for their senders.
+with_uploader(State = #{ uploader := undefined, id := ProcID, opts := Opts }) ->
+    case hb_opts:get(scheduler_publish_remote, true, Opts) of
+        false -> State;
+        _ ->
+            #{ wallets := Wallets, current := Current } = State,
+            case dev_scheduler_uploader:start(ProcID, Current,
+                    signer_opts(Wallets, Opts), Opts) of
+                undefined -> State;
+                Uploader ->
+                    Uploader !
+                        {durable, min(Current, dev_scheduler_cache:durable(ProcID)), none},
+                    State#{ uploader := Uploader }
+            end
+    end;
+with_uploader(State) -> State.
+
+%% The sender this message makes join the archived set: `[D]' the first time
+%% this server, while it uploads, assigns a message from local process D,
+%% else `[]'. A follower of this process checks D's schedule (rule 3 of
+%% `dev_scheduler_follower'), so D must be archived too. `commit/3' marks D
+%% in the slot's own write and wakes its server; this is a map lookup.
+joins(State = #{ uploader := Uploader, joined := Joined, opts := Opts }, Message)
+        when is_pid(Uploader) ->
+    case dev_scheduler_uploader:origin(dev_scheduler_admission:keys(Message, Opts), Opts) of
+        none -> {[], State};
+        D ->
+            case is_map_key(D, Joined) orelse D =:= hb_util:human_id(maps:get(id, State)) of
+                true -> {[], State};
+                false -> {[D], State#{ joined := Joined#{ D => true } }}
+            end
+    end;
+joins(State, _Message) -> {[], State}.
 
 %% @doc Before stopping, confirm the batches whose flushes are under way.
 drain_inflight(#{ flushing := Flushing }) when map_size(Flushing) == 0 -> ok;
@@ -711,11 +743,12 @@ new_assignment(State, Message, First, Pending) ->
         {ok, Slot, ID} -> {refused, refusal(State, Slot, ID)};
         {unavailable, Why} -> {refused, unavailable(State, Why)};
         not_found ->
-            {Assignment, Next} = build_assignment(State, Message, OnlyAttested),
+            {Assignment, Built} = build_assignment(State, Message, OnlyAttested),
+            {Joins, Next} = joins(Built, Message),
             NextSlot = maps:get(current, Next),
             {Next, Assignment,
                 maps:merge(Pending, maps:from_keys(IDs, NextSlot)),
-                {Assignment, IDs, NextSlot}}
+                {Assignment, IDs, NextSlot, Joins}}
     end.
 
 %% @doc Write a batch's assignments, each with its message index row right
@@ -723,12 +756,18 @@ new_assignment(State, Message, First, Pending) ->
 %% a journaled store takes them in one writer call). The appender runs it.
 %% `ok', or the store's refusal; a write that fails raises, which the
 %% appender reports as the batch's failed flush.
+%%
+%% A sender a slot makes join the archived set (`joins/2') is marked in the
+%% same write, so the slot is never durable without it, and its server is
+%% woken (`dev_scheduler_uploader:wake/2') once the write is made, while its
+%% flush is under way: off the server, which never waits for it.
 commit(ProcID, Writes, Opts) ->
     {ok, Commit} =
         dev_scheduler_cache:hold(
             fun() ->
                 lists:foreach(
-                    fun({Assignment, IDs, Slot}) ->
+                    fun({Assignment, IDs, Slot, Joins}) ->
+                        [ ok = dev_scheduler_uploader:mark(D, Opts) || D <- Joins ],
                         % This server's own assignment, just signed, and its
                         % body, the message it verified before assigning it
                         % (`dev_scheduler:post_schedule'), cut to its
@@ -747,7 +786,16 @@ commit(ProcID, Writes, Opts) ->
             end,
             Opts
         ),
-    Commit().
+    case Commit() of
+        ok ->
+            wake([ D || {_, _, _, Joins} <- Writes, D <- Joins ], Opts),
+            ok;
+        Refused -> Refused
+    end.
+
+wake(Joined, Opts) ->
+    [ spawn(fun() -> dev_scheduler_uploader:wake(D, Opts) end) || D <- Joined ],
+    ok.
 
 %% @doc The IDs a message is assigned at most once under: its signatures,
 %% and the outbox entry its admission names (`dev_scheduler_admission'), so
@@ -853,13 +901,16 @@ do_assign(State, Message, ReplyPID) ->
     end.
 do_assign(State, Message, OnlyAttested, IDs, ReplyPID) ->
     Opts = maps:get(opts, State),
-    {Assignment, Next} = build_assignment(State, Message, OnlyAttested),
+    {Assignment, Built} = build_assignment(State, Message, OnlyAttested),
+    {Joins, Next} = joins(Built, Message),
     spawn(
         fun() ->
             maybe_inform_recipient(aggressive, ReplyPID, Message, Assignment, State),
+            [ ok = dev_scheduler_uploader:mark(D, Opts) || D <- Joins ],
             ok = dev_scheduler_cache:write(maps:get(id, State), Assignment, Opts),
             ok = dev_scheduler_cache:write_message_slot(
                 maps:get(id, State), IDs, maps:get(current, Next), Opts),
+            ok = wake(Joins, Opts),
             ok = dev_scheduler_cache:flush(Opts),
             confirm(ReplyPID, Message, Assignment, State)
         end
@@ -2217,3 +2268,105 @@ upload_paid_by_node_key_test() ->
     Funded = hb_util:human_id(crypto:strong_rand_bytes(32)),
     ?assertEqual(Funded, maps:get(<<"scheduler-upload-paid-by">>,
         signer_opts([Sched], Opts#{ <<"scheduler-upload-paid-by">> => Funded }))).
+
+%%% The archived set is closed under "sends to" (`dev_scheduler_uploader').
+
+%% Options of a node that fingerprints `Listed' (a fun of the processes'
+%% IDs), and the started servers of `N' local processes, by ID. Nothing is
+%% posted: no bundler answers and no window falls due within a test.
+closure_setup(Tag, N, Listed) -> closure_setup(Tag, N, Listed, #{}).
+closure_setup(Tag, N, Listed, Extra) ->
+    Store = small_store(hb_test_utils:test_store(hb_store_lmdb, Tag)),
+    Base = Extra#{ <<"priv-wallet">> => hb:wallet(), <<"store">> => [Store],
+        <<"scheduling-mode">> => local_confirmation,
+        <<"process-compute-on-schedule">> => false,
+        <<"scheduler-upload-spawns">> => false,
+        <<"scheduler-upload-url">> => <<"http://127.0.0.1:1">>,
+        <<"scheduler-fingerprint-latency-ms">> => 3600000 },
+    ok = hb_store:start([Store], #{}, Base),
+    Procs = [ dedupe_proc(Base) || _ <- lists:seq(1, N) ],
+    IDs = [ hb_util:human_id(hb_message:id(P, all, Base)) || P <- Procs ],
+    Opts = Base#{ <<"scheduler-fingerprint-processes">> => Listed(IDs) },
+    [ start(ID, P, Opts) || {ID, P} <- lists:zip(IDs, Procs) ],
+    {Opts, IDs}.
+
+%% Schedule a push from local process `From' on `To', admitted at the door
+%% as one this node's deliverer signed (`local').
+push(From, To, Opts) ->
+    Msg = hb_message:commit(#{
+        <<"type">> => <<"Message">>, <<"target">> => To,
+        <<"from-process">> => From, <<"from-slot">> => rand:uniform(1 bsl 30),
+        <<"from-outbox-key">> => <<"1">>, <<"from-entry">> => From,
+        <<"from-scheduler">> => test_scheduler(Opts) }, Opts, <<"httpsig@1.0">>),
+    {ok, Admitted} = dev_scheduler_admission:admit(To, Msg, Opts),
+    ?assertEqual(<<"local">>,
+        maps:get(<<"admit-policy">>, dev_scheduler_admission:keys(Admitted, Opts))),
+    ?assertMatch(#{ <<"slot">> := _ },
+        schedule(dev_scheduler_registry:find(To, false, Opts), Admitted)).
+
+joined(ID, Opts) -> dev_scheduler_uploader:mode(ID, Opts) =:= fingerprint.
+
+%% `ID''s running server, once it has an uploader.
+uploading(ID, Opts) ->
+    case dev_scheduler_registry:find(ID, false, Opts) of
+        Pid when is_pid(Pid) -> is_pid(maps:get(uploader, info(Pid)));
+        _ -> false
+    end.
+
+eventually(Fun) -> eventually(Fun, 200).
+eventually(Fun, 0) -> ?assert(Fun());
+eventually(Fun, N) ->
+    case Fun() of
+        true -> ok;
+        false -> timer:sleep(50), eventually(Fun, N - 1)
+    end.
+
+%% A sender into a fingerprinted process joins in the slot's own write: it is
+%% fingerprinted once the push is confirmed, and its running server starts
+%% an uploader. A sender into an unlisted process does not join.
+sender_into_archived_process_joins_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, [P, Q, D]} = closure_setup(<<"closure-joins">>, 3, fun([P, _, _]) -> [P] end),
+        ?assertNot(uploading(D, Opts)),
+        push(D, Q, Opts),
+        ?assertNot(joined(D, Opts)),
+        push(D, P, Opts),
+        ?assert(joined(D, Opts)),
+        eventually(fun() -> uploading(D, Opts) end),
+        ?assertNot(joined(Q, Opts))
+    end}.
+
+%% With `scheduler-publish-remote' false nothing is uploaded, and nobody joins.
+no_publish_no_closure_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, [P, D]} = closure_setup(<<"closure-off">>, 2, fun([P, _]) -> [P] end,
+            #{ <<"scheduler-publish-remote">> => false }),
+        ?assertNot(uploading(P, Opts)),
+        push(D, P, Opts),
+        ?assertNot(joined(D, Opts))
+    end}.
+
+%% E -> D -> P: once D joined, a sender into D joins too.
+closure_is_transitive_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, [P, D, E]} = closure_setup(<<"closure-transitive">>, 3, fun([P, _, _]) -> [P] end),
+        push(D, P, Opts),
+        eventually(fun() -> uploading(D, Opts) end),
+        push(E, D, Opts),
+        ?assert(joined(E, Opts))
+    end}.
+
+%% A sender into a process's history joins with it: E sent to D before D
+%% sent to P. D's uploader scans D's earlier slots, E joins, and E's server,
+%% stopped meanwhile, is started again with its uploader.
+closure_reaches_history_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, [P, D, E]} = closure_setup(<<"closure-history">>, 3, fun([P, _, _]) -> [P] end),
+        push(E, D, Opts),
+        ?assertNot(joined(E, Opts)),
+        stop(dev_scheduler_registry:find(E, false, Opts)),
+        eventually(fun() -> dev_scheduler_registry:find(E, false, Opts) =:= not_found end),
+        push(D, P, Opts),
+        eventually(fun() -> joined(E, Opts) end),
+        eventually(fun() -> uploading(E, Opts) end)
+    end}.

@@ -839,6 +839,35 @@ entry_taken_once_test() ->
     ok = hb_store:write(store(Opts), #{ taken_path(P, ID) => <<"4">> }, Opts),
     ?assertMatch({refused, _}, readmit(#{ <<"body">> => Body }, P, Opts, Opts)).
 
+%% An input from a sender whose own schedule is not verified yet (its
+%% scheduler has put no window of it on Arweave, so none of its entries is
+%% indexed) waits: the slot is `not_yet', never refused, and the follower
+%% goes on once the sender's windows land (the archived set is closed under
+%% "sends to", `dev_scheduler_uploader').
+unarchived_sender_waits_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Peer = ar_wallet:new(),
+    PeerAddr = hb_util:human_id(ar_wallet:to_address(Peer)),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => [Store],
+        <<"scheduler-admission">> => #{ <<"peers">> =>
+            [#{ <<"address">> => PeerAddr, <<"policy">> => <<"verified">> }] } },
+    Sender = hb_message:commit(#{ <<"type">> => <<"Process">>, <<"scheduler">> => PeerAddr },
+        #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>),
+    {ok, _} = hb_cache:write(Sender, Opts),
+    SenderID = hb_util:human_id(hb_message:id(Sender, all, Opts)),
+    % The sender's follower has indexed nothing.
+    Follower = hb_name:singleton({?MODULE, SenderID}, fun() -> receive stop -> ok end end),
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Body = hb_message:commit(#{ <<"target">> => P, <<"action">> => <<"Credit-Notice">>,
+        <<"from-process">> => SenderID,
+        <<"from-slot">> => 3, <<"from-outbox-key">> => <<"1">>,
+        <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)),
+        <<"from-scheduler">> => PeerAddr }, #{ <<"priv-wallet">> => Peer }, <<"httpsig@1.0">>),
+    ?assertEqual(not_yet, readmit(#{ <<"body">> => Body }, P, Opts, Opts)),
+    Follower ! stop,
+    hb_name:unregister({?MODULE, SenderID}).
+
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
     #{ p => hb_util:human_id(crypto:strong_rand_bytes(32)),

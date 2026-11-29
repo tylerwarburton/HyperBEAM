@@ -29,6 +29,21 @@
 %%% A fingerprint window waits `scheduler-fingerprint-latency-ms' (default an
 %%% hour) instead of `latency-ms': it pays the item fee for 32 bytes.
 %%%
+%%% The archived set is closed under "sends to". A follower checks every
+%%% input of a process against its sender's own schedule
+%%% (`dev_scheduler_follower', rule 3), so a sender this node schedules must
+%%% be archived too: DAOs users launch on public send to the fingerprinted
+%%% YAP token, and no list can name them in advance. A sender is the process
+%%% an input was admitted from under `local' policy (`origin/2'): its
+%%% scheduler is a key this node holds. It joins (`fingerprint-joined/<pid>')
+%%% in the same write as the slot that carries its message
+%%% (`dev_scheduler_server:commit/3'), and every uploader scans the slots
+%%% assigned before it started, once (`closed/<pid>'), so every sender into
+%%% a process's history joins with it. A joined process is archived as if on
+%%% the fingerprint list, and its server, running or not, is told to start its
+%%% uploader at once (`wake/2'). There is no cap: joining costs one scheduled
+%%% message.
+%%%
 %%% Every process this node schedules and publishes for also has its spawn,
 %%% and the module it names by ID, posted once as the signed items they
 %%% are (`scheduler-upload-spawns', default true): an explorer such as Lunar
@@ -52,7 +67,8 @@
 %%% `Archive-Format') was an outer bundle of link-free items plus an
 %%% uncompressed archive item; windows persisted in it still post and confirm.
 -module(dev_scheduler_uploader).
--export([start/2, cursor/2, posted/2, allowed/2, mode/2, list_option/2]).
+-export([start/2, start/4, cursor/2, posted/2, allowed/2, mode/2, list_option/2]).
+-export([origin/2, mark/2, wake/2]).
 -export([archive_bundle/2, prepare_window/6, status/0, paid_by/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -69,24 +85,31 @@
 -define(DEFAULT_UNFUNDED_BACKOFF_MS, 900000).
 -define(DEFAULT_USD_PER_GIB, 47.29).
 -define(STATUS, {?MODULE, status}).
+%% Slots scanned for their senders between two writes of `closed/<pid>'.
+-define(CLOSE_BATCH, 100).
 
 %% @doc Start the uploader of `ProcID', linked to the caller, or `undefined'
-%% for a process on neither upload list.
-start(ProcID, Opts) ->
+%% for a process in no upload mode. `Opts' sign its windows; `NodeOpts' are
+%% the node's, under which other processes' servers are found (`wake/2').
+%% The slots up to `ScanTo' were assigned before it ran: they are scanned
+%% for their senders once (`close/1'). `start/2' scans nothing.
+start(ProcID, Opts) -> start(ProcID, -1, Opts, Opts).
+start(ProcID, ScanTo, Opts, NodeOpts) ->
     ok = upload_spawn(ProcID, Opts),
     case mode(ProcID, Opts) of
         none ->
             ?event(warning, {schedule_upload_skipped, {proc_id, ProcID},
                 {reason, not_in_scheduler_upload_processes}}),
             undefined;
-        Mode -> start_uploader(ProcID, Mode, Opts)
+        Mode -> start_uploader(ProcID, Mode, ScanTo, Opts, NodeOpts)
     end.
 
 %% @doc Whether this node pays to archive `ProcID' whole.
 allowed(ProcID, Opts) -> mode(ProcID, Opts) =:= full.
 
 %% @doc `full', `fingerprint' or `none': how this node archives `ProcID'.
-%% A process on both lists is archived whole.
+%% A process on both lists is archived whole; one that joined (`mark/2') and
+%% is on neither, by fingerprint.
 mode(ProcID, Opts) ->
     Listed = fun(Key) ->
         lists:member(hb_util:human_id(ProcID), list_option(hb_opts:get(Key, [], Opts), Opts))
@@ -94,20 +117,76 @@ mode(ProcID, Opts) ->
     case {Listed(scheduler_upload_processes), Listed(scheduler_fingerprint_processes)} of
         {true, _} -> full;
         {false, true} -> fingerprint;
+        _ ->
+            case hb_store:read(store(Opts),
+                    #{ <<"read">> => joined_path(ProcID), <<"exact">> => true }, Opts) of
+                {ok, _} -> fingerprint;
+                _ -> none
+            end
+    end.
+
+%% @doc Make `ProcID' join the archived set, unless it is in it already: one
+%% row, written only the first time, and not flushed here (the server writes
+%% it in the batch of the slot that made it join).
+mark(ProcID, Opts) ->
+    case mode(ProcID, Opts) of
+        none -> hb_store:write(store(Opts), #{ joined_path(ProcID) => <<"fingerprint">> }, Opts);
+        _ -> ok
+    end.
+
+%% @doc The process this node schedules that sent a message, or `none': its
+%% admission (`dev_scheduler_admission:keys/2' of a request, or the `admit-*'
+%% keys of a stored assignment) under `local' policy, which means the
+%% sender's own definition names a key this node holds as its scheduler.
+origin(Map, Opts) ->
+    Get = fun(K) -> hb_maps:get(K, Map, not_found, Opts#{ <<"hashpath">> => ignore }) end,
+    case {Get(<<"admit-policy">>), Get(<<"admit-process">>)} of
+        {<<"local">>, D} when is_binary(D) -> hb_util:human_id(D);
         _ -> none
+    end.
+
+%% @doc Tell `ProcID''s server to start its uploader now, starting the server
+%% from its stored definition if none runs: it joined, and a follower can
+%% verify its inputs only once its windows are on Arweave. A server with an
+%% uploader ignores this. `Opts' are the node's: the server's registered name
+%% carries the node's address. A process that cannot be started is logged.
+wake(ProcID, Opts) ->
+    try
+        Server =
+            case dev_scheduler_registry:find(ProcID, false, Opts) of
+                Pid when is_pid(Pid) -> Pid;
+                _ ->
+                    {ok, Raw} = hb_cache:read(ProcID, Opts#{ <<"store">> => store(Opts) }),
+                    {ok, Proc} = hb_message:with_only_committed(
+                        hb_cache:ensure_all_loaded(Raw, Opts), Opts),
+                    dev_scheduler_registry:find(ProcID, Proc, Opts)
+            end,
+        Server ! fingerprint,
+        ok
+    catch Class:Reason ->
+        ?event(warning, {fingerprint_wake_failed, {proc_id, ProcID},
+            {class, Class}, {reason, Reason}}),
+        ok
     end.
 
 %% @doc A list-valued node option as a list of binaries (`hb_util:list_option/2').
 list_option(Value, Opts) -> hb_util:list_option(Value, Opts).
 
-start_uploader(ProcID, Mode, Opts) ->
+start_uploader(ProcID, Mode, ScanTo, Opts, NodeOpts) ->
     Int = fun(Key, Default) -> hb_util:int(hb_opts:get(Key, Default, Opts)) end,
+    % Only the node's key differs from `Opts' where it matters (a server's
+    % registered name): kept alone, not a second copy of the options.
+    NodeWallet = hb_opts:get(priv_wallet, hb:wallet(), NodeOpts),
     spawn_link(
         fun() ->
             loop(#{
                 id => ProcID,
                 mode => Mode,
                 opts => Opts,
+                node_wallet => NodeWallet,
+                % Scanned for senders through `closed', up to `scan_to'.
+                closed => read_cursor(ProcID, <<"closed">>, Opts),
+                scan_to => ScanTo,
                 cursor => posted(ProcID, Opts),
                 confirmed => cursor(ProcID, Opts),
                 target => read_cursor(ProcID, <<"uploaded">>, Opts),
@@ -150,10 +229,54 @@ read_cursor(ProcID, Kind, Opts) ->
     end.
 
 loop(State0) ->
-    State = pending(confirm_window(take(State0, 0)), now_ms()),
+    State = pending(confirm_window(close(take(State0, 0))), now_ms()),
     case due(State, now_ms()) of
         true -> loop(upload_window(State));
         false -> loop(take(answer(State), wake_after(State, now_ms())))
+    end.
+
+%% Scan the next slots assigned before this uploader started for the
+%% processes that sent them, and make each join, its server woken, before the
+%% cursor moves past them: a crash scans them again, and joining twice is
+%% nothing. The server marks the senders of every later slot itself. Only
+%% durable slots (`target') are read.
+close(State = #{ id := ProcID, opts := Opts, closed := Closed }) ->
+    case scanning(State) of
+        false -> State;
+        true ->
+            #{ scan_to := ScanTo, target := Target, node_wallet := NodeWallet } = State,
+            Last = lists:min([ScanTo, Target, Closed + ?CLOSE_BATCH]),
+            Self = hb_util:human_id(ProcID),
+            Senders =
+                lists:usort([ D || Slot <- lists:seq(Closed + 1, Last),
+                    D <- [slot_origin(ProcID, Slot, Opts)], D =/= none, D =/= Self ]),
+            case Senders of
+                [] -> ok;
+                _ ->
+                    lists:foreach(fun(D) -> ok = mark(D, Opts) end, Senders),
+                    ok = hb_store:flush(store(Opts), Opts),
+                    lists:foreach(
+                        fun(D) -> wake(D, Opts#{ <<"priv-wallet">> => NodeWallet }) end,
+                        Senders)
+            end,
+            ok = hb_store:write(store(Opts),
+                #{ progress_path(ProcID, <<"closed">>) => hb_util:bin(Last) }, Opts),
+            ok = hb_store:flush(store(Opts), Opts),
+            State#{ closed => Last }
+    end.
+
+scanning(#{ closed := Closed, scan_to := ScanTo, target := Target }) ->
+    Closed < ScanTo andalso Closed < Target.
+
+%% A slot's sender (`origin/2'), or `none'. A slot that cannot be read is
+%% logged and skipped rather than stopping the uploader, and with it the
+%% process's server.
+slot_origin(ProcID, Slot, Opts) ->
+    case dev_scheduler_cache:read(ProcID, Slot, Opts) of
+        {ok, Assignment} -> origin(Assignment, Opts);
+        not_found ->
+            ?event(warning, {closure_slot_not_found, {proc_id, ProcID}, {slot, Slot}}),
+            none
     end.
 
 %% Since when the oldest slot not posted yet has waited: set when one first
@@ -173,7 +296,7 @@ due(#{ pending_since := Since, latency := Latency }, Now) -> Now - Since >= Late
 %% first. Not `erlang:min/2' over `infinity': OTP's range analysis of it
 %% folded `wake_after(...) =:= 3000' to false although the value was 3000.
 wake_after(State = #{ confirmed := Confirmed, cursor := Cursor }, Now) ->
-    Check = [ 1000 || Confirmed < Cursor ],
+    Check = [ 1000 || Confirmed < Cursor ] ++ [ 0 || scanning(State) ],
     Flush =
         case State of
             #{ pending_since := undefined } -> [];
@@ -696,6 +819,10 @@ store(Opts) ->
 progress_path(ProcID, Kind) ->
     hb_path:to_binary(
         [<<"~scheduler@1.0">>, Kind, hb_util:human_id(ProcID)]).
+
+joined_path(ProcID) ->
+    hb_path:to_binary(
+        [<<"~scheduler@1.0">>, <<"fingerprint-joined">>, hb_util:human_id(ProcID)]).
 
 window_path(ProcID, First) ->
     hb_path:to_binary([<<"~scheduler@1.0">>, <<"upload-windows">>,
@@ -1327,9 +1454,11 @@ legacy_window_record_test() ->
 %% waited `latency'; the uploader sleeps until whichever comes first.
 batching_test() ->
     S = #{ cursor => 10, target => 10, confirmed => 10, pending_since => undefined,
-        window_slots => 100, latency => 5000 },
+        window_slots => 100, latency => 5000, closed => 10, scan_to => 10 },
     ?assertNot(due(pending(S, 0), 0)),
     ?assertEqual(infinity, wake_after(pending(S, 0), 0)),
+    % Slots assigned before the uploader started and not scanned yet: at once.
+    ?assertEqual(0, wake_after(pending(S#{ closed => 4 }, 0), 0)),
     Waiting = pending(S#{ target => 15 }, 10),
     ?assertEqual(10, maps:get(pending_since, Waiting)),
     ?assertNot(due(Waiting, 5009)),
@@ -1342,15 +1471,40 @@ batching_test() ->
     ?assertEqual(undefined, maps:get(pending_since, pending(Waiting#{ cursor => 15 }, 900))).
 
 %% @doc The full list wins; the fingerprint list archives only fingerprints.
+%% A process that joined is fingerprinted, after a restart too (the row is in
+%% the store), and a listed one keeps its mode.
 mode_test() ->
     A = hb_util:human_id(crypto:strong_rand_bytes(32)),
     B = hb_util:human_id(crypto:strong_rand_bytes(32)),
-    Opts = #{ <<"scheduler-upload-processes">> => [A],
+    C = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Opts = #{ <<"store">> => [hb_test_utils:test_store()],
+        <<"scheduler-upload-processes">> => [A],
         <<"scheduler-fingerprint-processes">> => [A, B] },
     ?assertEqual(full, mode(A, Opts)),
     ?assertEqual(fingerprint, mode(B, Opts)),
     ?assertNot(allowed(B, Opts)),
+    ?assertEqual(none, mode(C, Opts)),
+    ok = mark(C, Opts),
+    ok = mark(A, Opts),
+    ok = hb_store:flush(store(Opts), Opts),
+    ?assertEqual(fingerprint, mode(C, Opts)),
+    ?assertNot(allowed(C, Opts)),
+    ?assertEqual(full, mode(A, Opts)),
+    % A process already in the set gets no row: off the lists, A is unmarked.
+    ?assertEqual(none, mode(A, maps:without([<<"scheduler-upload-processes">>,
+        <<"scheduler-fingerprint-processes">>], Opts))),
     ?assertEqual(none, mode(hb_util:human_id(crypto:strong_rand_bytes(32)), Opts)).
+
+%% @doc Only a sender admitted under `local' policy is a process this node
+%% schedules: a trusted or verified peer's sender, or a message admitted from
+%% nobody, names none.
+origin_test() ->
+    D = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Admitted = fun(Policy) -> #{ <<"admit-policy">> => Policy, <<"admit-process">> => D } end,
+    ?assertEqual(D, origin(Admitted(<<"local">>), #{})),
+    ?assertEqual(none, origin(Admitted(<<"trusted">>), #{})),
+    ?assertEqual(none, origin(Admitted(<<"verified">>), #{})),
+    ?assertEqual(none, origin(#{ <<"from-process">> => D }, #{})).
 
 %% @doc An item signed by a scheduling key of its own (`scheduler-key-type')
 %% is paid for by the addresses `scheduler-upload-paid-by' names, one
