@@ -2387,7 +2387,9 @@ concurrent_reads_share_one_lookup_test() ->
     try
         Local = hb_test_utils:test_store(),
         hb_store:start(Local),
-        Opts = #{ <<"store">> => [Local,
+        % One miss proves it here (`push-missing-confirm-ms' 0): this test is
+        % about sharing one read, not about confirming a miss.
+        Opts = #{ <<"push-missing-confirm-ms">> => 0, <<"store">> => [Local,
             #{ <<"store-module">> => hb_store_gateway,
                 <<"routes">> => [#{ <<"template">> => <<"/graphql">>,
                     <<"node">> => #{ <<"prefix">> => URL } }] }] },

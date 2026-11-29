@@ -124,7 +124,9 @@ addr(W) -> hb_util:human_id(ar_wallet:to_address(W)).
 
 %% A signed message's key is known; its message ID is not.
 signed_message_key_is_known_test() ->
-    Opts = #{ <<"store">> => [hb_test_utils:test_store(hb_store_lmdb)] },
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    ok = hb_store:start([Store], #{}, #{}),
+    Opts = #{ <<"store">> => [Store] },
     W = ar_wallet:new(),
     Msg = hb_message:commit(#{ <<"action">> => <<"Transfer">> }, #{ <<"priv-wallet">> => W }),
     ok = note(Msg, Opts),
