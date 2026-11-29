@@ -120,6 +120,9 @@
 %% one transaction can never land a second carrier, so waiting the takeover
 %% window for it only delayed a carrier the gateway had dropped.
 -define(ARWEAVE_REPOST_MS, 120000).
+%% How long a fast ledger whose process could not be read is left unread
+%% (`live_ledgers/2').
+-define(LEDGER_RETRY_MS, 600000).
 %% Root move certificates planned per lane per pass (`move_root_plans/5').
 -define(MOVE_PLAN_LIMIT, 64).
 %% How long a caller waits for the loop, and so how long a queued request
@@ -2468,15 +2471,29 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
 %% `ledger:<id>'. Every record naming it used to be tried and skipped alone:
 %% 216 move receipts of the old L2 QuaMw, each a send its node answered after
 %% a cold read, made every pass of the 2026-11-29 handover minutes long.
+%%
+%% A ledger whose process could not be read is not read again for
+%% `ledger-retry-ms' (10 min): the read of a process that is gone ends in a
+%% cold-tier timeout (rng, 2026-11-29: `cold_arweave_read_failed QuaMw..
+%% timeout'), and two such ledgers cost every pass two timeouts. One that
+%% comes back is found within the retry.
 live_ledgers(Allowed, St = #{ cfg := Cfg, opts := Opts }) ->
-    maps:fold(fun(Ledger, Spec, {Live, S}) ->
-        case catch lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts) of
-            Proc when is_map(Proc) -> {Live#{ Ledger => Spec }, S};
-            _ ->
-                {Live, S#{ skipped := (maps:get(skipped, S))#{
-                    <<"ledger:", Ledger/binary>> => <<"its process cannot be read">> } }}
+    Now = erlang:monotonic_time(millisecond),
+    Retry = cfg_ms(Cfg, <<"ledger-retry-ms">>, ?LEDGER_RETRY_MS),
+    Unread = maps:get(unread_ledgers, St, #{}),
+    Skip = fun(Ledger, S) -> S#{ skipped := (maps:get(skipped, S))#{
+        <<"ledger:", Ledger/binary>> => <<"its process cannot be read">> } } end,
+    {Live, St1, Unread1} = maps:fold(fun(Ledger, Spec, {L, S, U}) ->
+        case maps:get(Ledger, U, Now) > Now of
+            true -> {L, Skip(Ledger, S), U};
+            false ->
+                case catch lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts) of
+                    Proc when is_map(Proc) -> {L#{ Ledger => Spec }, S, maps:remove(Ledger, U)};
+                    _ -> {L, Skip(Ledger, S), U#{ Ledger => Now + Retry }}
+                end
         end
-    end, {#{}, St}, Allowed).
+    end, {#{}, St, Unread}, Allowed),
+    {Live, St1#{ unread_ledgers => maps:with(maps:keys(Allowed), Unread1) }}.
 
 %% A plan sends to a lane only if that lane is live.
 lane_live({{lane, Ledger}, _, _}, Live) -> maps:is_key(Ledger, Live);
@@ -4633,6 +4650,17 @@ dead_ledger_is_one_read() ->
             [Ms, counters:get(Calls, 1)]),
         ?assertEqual([<<"ledger:", Dead/binary>>], maps:keys(maps:get(skipped, St1))),
         ?assert(counters:get(Calls, 1) =< 2),
-        ?assert(Ms < 5000)
+        ?assert(Ms < 5000),
+        % The next pass, within the retry, does not read it again: still one
+        % skipped item, no request.
+        Before = counters:get(Calls, 1),
+        St2 = relay_fast_ledgers(Info, [], [], Receipts, 2, St1#{ skipped := #{} }),
+        ?assertEqual([<<"ledger:", Dead/binary>>], maps:keys(maps:get(skipped, St2))),
+        ?assertEqual(Before, counters:get(Calls, 1)),
+        % Past it, it is read once more.
+        Past = maps:map(fun(_, _) -> erlang:monotonic_time(millisecond) - 1 end,
+            maps:get(unread_ledgers, St2)),
+        _ = relay_fast_ledgers(Info, [], [], Receipts, 2, St2#{ skipped := #{}, unread_ledgers := Past }),
+        ?assert(counters:get(Calls, 1) > Before)
     after hb_mock_server:stop(Handle)
     end.
