@@ -580,7 +580,7 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
             % HTTP ingress verified this request a moment ago (`direct/3'):
             % an atom key, which no configuration file or request can set.
             true when map_get(schedule_verified_by_ingress, Opts) =:= true ->
-                length(hb_message:signers(Req, Opts)) > 0;
+                noted_signers(length(hb_message:signers(Req, Opts)) > 0, Req, Opts);
             true ->
                 ?event(debug_scheduler_verify,
                     {verifying_message_before_scheduling, Req}
@@ -588,7 +588,7 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
                 Res = length(hb_message:signers(Req, Opts)) > 0
                     andalso hb_message:verify(Req, signers, Opts),
                 ?event(debug_scheduler_verify, {verified, Res}),
-                Res;
+                noted_signers(Res, Req, Opts);
             accept_unsigned ->
                 ?event(
                     debug_scheduler_verify,
@@ -622,6 +622,13 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
                 schedule_valid(ProcID, PID, Type, Admitted, Opts)
             end
     end.
+
+%% A message whose signatures verified names keys, none of which is a process
+%% (`hb_signers'): remembered, so a delivery to one needs no lookup.
+noted_signers(true, Req, Opts) ->
+    hb_signers:note(Req, Opts),
+    true;
+noted_signers(Verified, _Req, _Opts) -> Verified.
 
 %% @doc Schedule a message that verified and was admitted.
 schedule_valid(ProcID, PID, Type, Req, Opts) ->
@@ -1898,6 +1905,8 @@ schedule_message_and_get_slot_test_parallel() ->
         end,
     Req = MkReq(),
     {ok, First} = hb_ao:resolve(Base, Req, #{}),
+    % The key that signed it is known not to be a process (`hb_signers').
+    ?assert(hb_signers:known(hb_util:human_id(ar_wallet:to_address(hb:wallet())), #{})),
     ?assertMatch({ok, _}, hb_ao:resolve(Base, MkReq(), #{})),
     % The same signed message again is refused, naming its slot.
     FirstSlot = hb_ao:get(<<"slot">>, First, #{}),

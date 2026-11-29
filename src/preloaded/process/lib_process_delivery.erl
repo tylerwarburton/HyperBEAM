@@ -1741,6 +1741,16 @@ ensure_table(Name, Type) ->
 %% local hit clears the entry. A gateway that cannot be reached is
 %% `{error, gateway_unavailable}' -- a reason to retry, never a terminal miss.
 read_target(Target, Opts) ->
+    case hb_signers:known(Target, Opts) of
+        % A key that signed a message this node scheduled is a wallet: no
+        % store, peer or gateway is asked, and there is no miss to confirm.
+        true ->
+            forget_soft_miss(Target),
+            {error, not_found};
+        false -> read_target_unsigned(Target, Opts)
+    end.
+
+read_target_unsigned(Target, Opts) ->
     TTL = hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts),
     case missing(Target, TTL, Opts) of
         true ->
@@ -1776,11 +1786,13 @@ read_chain(Target, TTL, Opts) ->
         Other -> Other
     end.
 
-%% @doc Whether `Target' is a proven miss (`missing/3'): what
-%% `push@1.0/missing' answers a peer.
+%% @doc Whether `Target' is proven not a process: a key that signed here
+%% (`hb_signers'), or a proven miss (`missing/3'). What `push@1.0/missing'
+%% answers a peer.
 proven_missing(Target, Opts) ->
     ?IS_ID(Target) andalso
-        missing(Target, hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts), Opts).
+        (hb_signers:known(Target, Opts) orelse
+            missing(Target, hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts), Opts)).
 
 %% A trusted peer's proven miss is a proof here too (`push-miss-peers': the
 %% nodes this node's scheduler trusts, trust.json). The peer proved it as this
@@ -2300,6 +2312,36 @@ stored_commitments_receipt_dropped_test() ->
 %% @doc A first miss is soft: a process that appears after it (spawned moments
 %% ago, or indexed late) is still found, and its notice delivered. Only two
 %% misses at least `push-missing-confirm-ms' apart prove a wallet.
+%% @doc A key that signed a message the scheduler verified is settled with no
+%% lookup at all: behind a gateway that cannot be reached (which would answer
+%% unavailable if it were asked) and with a miss that would otherwise take
+%% ten minutes to prove. A process's ID is never settled this way, even when
+%% its spawn was signed and noted.
+signer_settles_without_lookup_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Gateway = #{ <<"store-module">> => hb_store_gateway,
+        <<"node">> => <<"http://127.0.0.1:1">>, <<"node-type">> => <<"ao">> },
+    Opts = #{ <<"store">> => [Store, Gateway], <<"priv-wallet">> => ar_wallet:new(),
+        <<"push-missing-confirm-ms">> => 600000 },
+    ok = hb_store:start([Store], #{}, Opts),
+    W = ar_wallet:new(),
+    Signer = hb_util:human_id(ar_wallet:to_address(W)),
+    Unsigned = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    % Before it has signed anything: asked of the gateway, which is down.
+    ?assertMatch({error, _}, read_target(Signer, Opts)),
+    ?assertNotEqual({error, not_found}, read_target(Signer, Opts)),
+    Spawn = hb_message:commit(#{ <<"type">> => <<"Process">>,
+        <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, #{ priv_wallet => W }),
+    hb_signers:note(Spawn, Opts),
+    ?assertEqual({error, not_found}, read_target(Signer, Opts)),
+    ?assert(proven_missing(Signer, Opts)),
+    % The spawn's own ID is a process, never a signer.
+    ProcID = hb_util:human_id(hb_message:id(Spawn, all, Opts)),
+    ?assertNot(hb_signers:known(ProcID, Opts)),
+    ?assertNot(proven_missing(ProcID, Opts)),
+    ?assertNotEqual({error, not_found}, read_target(ProcID, Opts)),
+    ?assertNotEqual({error, not_found}, read_target(Unsigned, Opts)).
+
 soft_miss_then_found_test() ->
     Store = hb_test_utils:test_store(hb_store_lmdb),
     Opts = #{ <<"store">> => [Store], <<"priv-wallet">> => ar_wallet:new(),
