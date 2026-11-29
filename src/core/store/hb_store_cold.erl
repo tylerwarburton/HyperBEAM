@@ -172,6 +172,11 @@
 %%%   io-timeout-ms            one filesystem call, at most, plus its bytes
 %%%                            at `min-rate-bytes' a second (10,000; 262,144)
 %%%   read-timeout-ms          the same for a foreground call (2,000)
+%%%   share-fstypes            the mount types `path' may be on (`nfs,nfs4';
+%%%                            `any' for a local share on purpose), and
+%%%   share-timeout-ms         how long to look for its `.hb-share' marker
+%%%                            (5,000): nothing ships until `path' proves it
+%%%                            is the share (`hb_share')
 %%%   arweave-gateway          for the last fallback (`https://arweave.net'),
 %%%                            `false' to never ask
 -module(hb_store_cold).
@@ -224,6 +229,7 @@ config(Opts) ->
                 ship_rate => max(1, Int(<<"ship-bytes-per-second">>, 8388608)),
                 link_percent => min(100, max(1, Int(<<"ship-link-percent">>, 50))),
                 kind => background,
+                share => hb_share:config(C),
                 retire_journal =>
                     hb_util:atom(maps:get(<<"retire-journal">>, C, true)) =:= true,
                 hot_floor => Floor,
@@ -341,17 +347,27 @@ tick(Opts) ->
 round(Cfg, Opts) ->
     Started = erlang:monotonic_time(millisecond),
     Level = hb_store_budget:level(),
-    Slots = run_phase(slots, fun() -> ship_slots(Cfg, Opts) end),
+    % Nothing goes to `path', and nothing is deleted locally, unless it
+    % proves it is the share: a mount point with nothing mounted is local
+    % disk (`hb_share'). Fail closed: the round does nothing at all.
+    Share = hb_share:proof(maps:get(path, Cfg), maps:get(share, Cfg)),
+    Ship = fun(Phase, Fun) ->
+        case Share of
+            ok -> run_phase(Phase, Fun);
+            {error, Why} -> #{ failures => [{share, Why}] }
+        end
+    end,
+    Slots = Ship(slots, fun() -> ship_slots(Cfg, Opts) end),
     Prune =
         case maps:get(prune_local_slots, Cfg) of
-            true -> run_phase(prune, fun() -> prune_slots(Cfg, Level, Opts) end);
+            true -> Ship(prune, fun() -> prune_slots(Cfg, Level, Opts) end);
             false -> #{}
         end,
-    Retire = run_phase(journal, fun() -> retire_journal(Cfg, Opts) end),
+    Retire = Ship(journal, fun() -> retire_journal(Cfg, Opts) end),
     Checkpoints =
         case hb_store_budget:rank(Level) >= hb_store_budget:rank(soft) of
             true -> #{ skipped => Level };
-            false -> run_phase(checkpoints, fun() -> ship_checkpoints(Cfg, Opts) end)
+            false -> Ship(checkpoints, fun() -> ship_checkpoints(Cfg, Opts) end)
         end,
     Reached = maps:get(done, Slots, 0) + maps:get(done, Checkpoints, 0),
     Failures = lists:append([ maps:get(failures, R, []) || R <- [Slots, Prune, Retire, Checkpoints] ]),
@@ -522,6 +538,12 @@ put_file(Cfg, Path, Term) ->
     Body = term_to_binary(Term, [{compressed, 6}]),
     Digest = crypto:hash(sha256, Body),
     Bin = <<"HBC1", Digest/binary, Body/binary>>,
+    % Every write checks the mount too (the kernel's table, never the share):
+    % the share can go between a round's proof and its last file.
+    case hb_share:mounted(maps:get(path, Cfg), maps:get(share, Cfg)) of
+        ok -> ok;
+        {error, Why} -> throw({cold_io, {share, Why}})
+    end,
     io(sized(Cfg, byte_size(Bin)), fun() ->
         Tmp = Path ++ ".tmp",
         ok = hb_file:ensure_dir(Path),
@@ -1747,7 +1769,8 @@ test_env(Name, KeyType) ->
     Opts = #{ <<"store">> => [Main, Irr#{ <<"access">> => [<<"read">>] }],
               <<"scheduler-store">> => [Irr], <<"priv-wallet">> => Sched,
               <<"match-index">> => false,
-              <<"cold-tier">> => #{ <<"path">> => list_to_binary(Dir ++ "/share/me"),
+              <<"cold-tier">> => #{ <<"path">> => hb_share:local(list_to_binary(Dir ++ "/share/me")),
+                                    <<"share-fstypes">> => <<"any">>,
                                     <<"hot-slots">> => 16,
                                     <<"hot-slots-floor">> => 16,
                                     <<"checkpoint-every-seconds">> => 0,
@@ -2609,6 +2632,61 @@ past_window_survives_restart_test_() ->
         nothing_lost(Env, Opts, 119)
     end}.
 
+%% @doc The share unmounted -- its mount point now a plain local directory --
+%% gets nothing written to it: the round fails, the share is unavailable,
+%% every slot stays local and nothing is pruned, not even ranges the share
+%% proved before. The share mounted again without its marker gets nothing
+%% either. Back with its marker, the backlog ships and nothing is lost.
+unmounted_share_gets_nothing_test_() ->
+    {timeout, 180, fun() ->
+        Env = #{ opts := Opts0 } = test_env("unmounted"),
+        Share = share(Opts0),
+        Opts = Opts0#{ <<"cold-tier">> =>
+            maps:remove(<<"share-fstypes">>, maps:get(<<"cold-tier">>, Opts0)) },
+        Local = "22 1 0:21 / / rw - ext4 /dev/md2 rw
+",
+        Nfs = Local ++ "30 22 0:45 / " ++ Share ++ " rw - nfs4 s:/x rw
+",
+        Table = fun(T) -> persistent_term:put({hb_share, mountinfo}, list_to_binary(T)) end,
+        Written = fun() -> string:lexemes(os:cmd("find " ++ Share ++ " -mindepth 1"), "
+") end,
+        Cold = maps:get(<<"cold-tier">>, Opts),
+        Hot = fun(N) -> Opts#{ <<"cold-tier">> => Cold#{ <<"hot-slots">> => N } } end,
+        try
+            % Shipped and proven, but kept: a window wider than the process.
+            Table(Nfs),
+            assign(Env, lists:seq(0, 39), 3600000),
+            ok = tick(Hot(1000)),
+            ?assert(local(Env, 5)),
+            Pruned = maps:get(pruned_slots, status(), 0),
+            % Unmounted: the share's files go with it, the mount point stays.
+            os:cmd("mv " ++ Share ++ " " ++ Share ++ ".away && mkdir " ++ Share),
+            Table(Local),
+            assign(Env, lists:seq(40, 79), 3600000),
+            ?assertMatch({error, {not_share, #{ fstype := <<"ext4">> }}}, tick(Opts)),
+            ?assertMatch(#{ available := false, last_failures := [{share, _} | _] }, status()),
+            ?assertEqual([], Written()),
+            % The window now passes them, but nothing is pruned either.
+            [ ?assert(local(Env, S)) || S <- lists:seq(1, 79) ],
+            ?assertEqual(Pruned, maps:get(pruned_slots, status(), 0)),
+            % Mounted again, but not the share: no marker.
+            Table(Nfs),
+            ?assertMatch({error, {no_marker, _}}, tick(Opts)),
+            ?assertEqual([], Written()),
+            ?assert(local(Env, 5)),
+            % The share back.
+            os:cmd("rmdir " ++ Share ++ " && mv " ++ Share ++ ".away " ++ Share),
+            ok = tick(Opts),
+            ?assertMatch(#{ available := true }, status()),
+            ?assertNot(local(Env, 5)),
+            ?assertNot(local(Env, 50)),
+            ?assert(local(Env, 79)),
+            nothing_lost(Env, Opts, 79)
+        after
+            persistent_term:erase({hb_share, mountinfo})
+        end
+    end}.
+
 %% @doc At a steady rate the local store stops growing once processes pass
 %% their windows: each round adds `Rate' slots and prunes as many. What is
 %% left growing is the dedupe filters (`hb_store_dedupe'), a few bytes an ID
@@ -2757,7 +2835,7 @@ journaled_env(Name) ->
     Env = #{ dir := Dir, opts := Opts0, irr := Plain } = test_env(Name),
     Share = share(Opts0),
     Irr = hb_store_offsite_journal:wrap(Plain#{ <<"name">> => list_to_binary(Dir ++ "/irrj") },
-        #{ <<"path">> => list_to_binary(Share ++ "/irreplaceable"),
+        #{ <<"path">> => list_to_binary(Share ++ "/irreplaceable"), <<"share-fstypes">> => <<"any">>,
            <<"journal">> => list_to_binary(Dir ++ "/irrj-journal"),
            <<"compress">> => false }),
     ok = hb_store:start([Irr]),

@@ -1325,7 +1325,7 @@ reposted_after_cold_prune_test_() ->
         Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
                   <<"scheduling-mode">> => local_confirmation,
                   <<"process-compute-on-schedule">> => false,
-                  <<"cold-tier">> => #{ <<"path">> => Share, <<"hot-slots">> => 16,
+                  <<"cold-tier">> => #{ <<"path">> => hb_share:local(Share), <<"share-fstypes">> => <<"any">>, <<"hot-slots">> => 16,
                       <<"hot-slots-floor">> => 16, <<"io-timeout-ms">> => 2000,
                       <<"arweave-gateway">> => false } },
         ok = hb_store:start([Store], #{}, Opts),
@@ -1401,7 +1401,7 @@ share_hung_never_slows_scheduling_test_() ->
         Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
                   <<"scheduling-mode">> => local_confirmation,
                   <<"process-compute-on-schedule">> => false,
-                  <<"cold-tier">> => #{ <<"path">> => Share, <<"hot-slots">> => 16,
+                  <<"cold-tier">> => #{ <<"path">> => hb_share:local(Share), <<"share-fstypes">> => <<"any">>, <<"hot-slots">> => 16,
                       <<"hot-slots-floor">> => 16, <<"io-timeout-ms">> => 2000,
                       <<"range-slots">> => 10, <<"arweave-gateway">> => false } },
         ok = hb_store:start([Store], #{}, Opts),
@@ -1839,7 +1839,7 @@ failed_flush_answers_nobody_and_stops_test_() ->
         Wallet = hb:wallet(),
         Inner = small_store(hb_test_utils:test_store(hb_store_lmdb, <<"dedupe-flushfail">>)),
         Store = hb_store_offsite_journal:wrap(Inner,
-            #{ <<"path">> => <<(maps:get(<<"name">>, Inner))/binary, "-export">> }),
+            #{ <<"path">> => hb_share:local(<<(maps:get(<<"name">>, Inner))/binary, "-export">>), <<"share-fstypes">> => <<"any">> }),
         Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
                   <<"scheduling-mode">> => local_confirmation },
         ok = hb_store:start([Store], #{}, Opts),
@@ -1869,8 +1869,8 @@ journal_server(Tag) ->
     Wallet = hb:wallet(),
     Inner = small_store(hb_test_utils:test_store(hb_store_lmdb, Tag)),
     Store = hb_store_offsite_journal:wrap(Inner,
-        #{ <<"path">> => <<(maps:get(<<"name">>, Inner))/binary, "-export">>,
-           <<"fsync-ms">> => 600000 }),
+        #{ <<"path">> => hb_share:local(<<(maps:get(<<"name">>, Inner))/binary, "-export">>),
+           <<"share-fstypes">> => <<"any">>, <<"fsync-ms">> => 600000 }),
     Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
               <<"scheduling-mode">> => local_confirmation,
               <<"process-compute-on-schedule">> => false },
@@ -2191,8 +2191,8 @@ wal_inner(Store) ->
     (small_store(Store))#{ <<"flush-every">> => 0, <<"batch-size">> => 1000000000 }.
 
 wal_wrap(Inner) ->
-    ?OJ:wrap(Inner, #{ <<"path">> => <<(maps:get(<<"name">>, Inner))/binary, "-export">>,
-                       <<"fsync-ms">> => 600000, <<"checkpoint-ms">> => 600000 }).
+    ?OJ:wrap(Inner, #{ <<"path">> => hb_share:local(<<(maps:get(<<"name">>, Inner))/binary, "-export">>),
+                       <<"share-fstypes">> => <<"any">>, <<"fsync-ms">> => 600000, <<"checkpoint-ms">> => 600000 }).
 
 wal_journal(Store) ->
     hb_util:list(maps:get(<<"name">>, maps:get(<<"inner">>, Store))) ++ "-journal".

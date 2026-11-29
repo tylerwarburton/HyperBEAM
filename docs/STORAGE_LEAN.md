@@ -255,9 +255,34 @@ both hang (RNG and public, 2026-11-29). Set it before mounting:
 ```
 echo "options nfs nfs4_unique_id=<node name>" > /etc/modprobe.d/nfs-client-id.conf
 echo <node name> > /sys/module/nfs/parameters/nfs4_unique_id
-``` A soft mount can return `EIO` on a write the server
-took. The cold tier tolerates that: a file counts only once verified, and a
-range that failed is written again under the same name.
+```
+
+A soft mount can return `EIO` on a write the server took. The cold tier
+tolerates that: a file counts only once verified, and a range that failed is
+written again under the same name.
+
+### Ship only to the mounted share
+
+A mount point with nothing mounted is a plain local directory, and a write to
+it succeeds (public, 2026-11-29: its automount was not restarted after a
+remount, and the cold tier and the journal wrote 103 MB to `/`, the journal
+on a new hash chain). So nothing ships to a directory until it proves it is
+the share (`hb_share`), on every round:
+
+- the mount that holds it, read from the kernel's `/proc/self/mountinfo` (so
+  the check itself never touches the share), is of a type in `share-fstypes`
+  (`nfs,nfs4`);
+- a marker file `.hb-share` is in it or above it, inside that mount. The node
+  never writes the marker; `infra/nodes` writes it once it has checked the
+  mount is NFS, so it cannot be left on local disk under a mount point.
+
+If either check fails, the cold tier's round does nothing: it ships nothing,
+writes nothing, and deletes nothing locally, not even ranges the share proved
+before. The share is then marked unavailable and retried on the usual backoff. Every file write
+also re-checks the mount. The journal's shipper does the same: it reads not
+even the manifest's tip, and its backlog stays local. `share-fstypes` `any`
+skips the mount check (a test, or a share that is local disk on purpose), but
+the marker is always required.
 
 ### What lands where
 

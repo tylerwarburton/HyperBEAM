@@ -2779,7 +2779,7 @@ undurable_slot_not_computed_or_served_test_() ->
         Inner = (hb_test_utils:test_store(hb_store_lmdb, <<"durable-slots">>))#{
             <<"capacity">> => 1 bsl 30 },
         Store = hb_store_offsite_journal:wrap(Inner,
-            #{ <<"path">> => <<(maps:get(<<"name">>, Inner))/binary, "-export">> }),
+            #{ <<"path">> => hb_share:local(<<(maps:get(<<"name">>, Inner))/binary, "-export">>), <<"share-fstypes">> => <<"any">> }),
         Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
                   <<"scheduling-mode">> => local_confirmation,
                   <<"scheduler-lookahead">> => false },

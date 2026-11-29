@@ -135,6 +135,10 @@
 %%%       journal alone and makes the inner store durable by checkpoints;
 %%%       `round' also commits the inner store, synced, in every round.</li>
 %%%   <li>`checkpoint-ms' (1 s): checkpoint the inner store this often.</li>
+%%%   <li>`share-fstypes' (`nfs,nfs4'), `share-timeout-ms' (5 s): nothing
+%%%       ships, and nothing is written to `path', until it proves it is the
+%%%       share (`hb_share': its mount's type and the `.hb-share' marker);
+%%%       until then the backlog stays local and the shipper retries.</li>
 %%% </ul>
 -module(hb_store_offsite_journal).
 -export([wrap/2, status/1, restore/2, restore/3, ship_now/1, checkpoint_now/1, clear_poison/1,
@@ -462,6 +466,10 @@ journal_dir(Store) ->
     end.
 
 target_dir(Store) -> hb_util:list(maps:get(<<"path">>, export(Store))).
+
+%% `ok' when the target is the share (`hb_share'). The target itself may not
+%% exist yet: its marker is above it, on the share.
+share(Store) -> hb_share:proof(target_dir(Store), hb_share:config(export(Store))).
 
 %% @doc Whether a round confirms on the journal alone, the inner store made
 %% durable by checkpoints and replayed on start (see the module doc). Only an
@@ -2084,6 +2092,12 @@ ship_round(Store, St) ->
         {none, {poisoned, Why}} -> St#{ state => {ship_poisoned, Why}, ship_poisoned => Why };
         {none, none} ->
             try
+                % Not even the manifest's tip is read from a directory that
+                % is not the share: a fresh local one would start a new chain.
+                case share(Store) of
+                    ok -> ok;
+                    {error, NotShare} -> throw({not_share, NotShare})
+                end,
                 Segs = [ {N, F} || {N, seg, F} <- local_files(journal_dir(Store)) ],
                 Chain =
                     case maps:get(chain, St) of
@@ -2092,6 +2106,9 @@ ship_round(Store, St) ->
                     end,
                 ship_segs(Segs, Store, St#{ state => idle, chain => Chain })
             catch
+                throw:{not_share, Why} ->
+                    ?event(warning, {offsite_journal_target_not_share, Why}),
+                    failed(St#{ chain => undefined }, {not_share, Why});
                 error:{sync_failed, Reason} -> ship_failed(Store, St, {sync_failed, Reason});
                 C:R ->
                     ?event(error, {offsite_journal_ship_failed, C, R}),
@@ -2424,8 +2441,9 @@ retire_in(Store, Names0) ->
     Names = lists:usort([ hb_util:bin(N) || N <- Names0 ]),
     Pending = read_retirable(Store),
     Retire = [ N || N <- Names, lists:keymember(N, 1, Pending) ],
-    case Retire of
-        [] -> {ok, 0, 0};
+    case {Retire, share(Store)} of
+        {[], _} -> {ok, 0, 0};
+        {_, {error, Why}} -> {error, {not_share, Why}};
         _ ->
             Manifest = filename:join(Target, "manifest.log"),
             ok = append_synced(Manifest, [ ["retired ", N, $\n] || N <- Retire ]),
@@ -2606,7 +2624,7 @@ restore_file(N, File, Check, R, C) ->
 test_setup(Tag, Export) ->
     Inner = hb_test_utils:test_store(hb_store_lmdb, Tag),
     Target = <<(maps:get(<<"name">>, Inner))/binary, "-export">>,
-    Store = wrap(Inner, maps:merge(#{ <<"path">> => Target }, Export)),
+    Store = wrap(Inner, maps:merge(#{ <<"path">> => hb_share:local(Target), <<"share-fstypes">> => <<"any">> }, Export)),
     ok = hb_store:start([Store], #{}, #{}),
     {Store, Inner, Target}.
 
@@ -2647,6 +2665,46 @@ roundtrip_test() ->
     assert_rows(Fresh, Rows),
     ok = hb_store:stop([Store], #{}, #{}),
     ?assert(filelib:is_regular(filename:join(journal_dir(Store), "clean"))).
+
+%% @doc A target that is not the share gets nothing: not a segment, not a
+%% manifest, not a directory. First its mount point with nothing mounted (the
+%% mount table says local disk), then the share mounted without its marker;
+%% the backlog stays local and the round says why. With the share back it
+%% all ships, in one chain, and restores.
+not_the_share_gets_nothing_test() ->
+    Inner = hb_test_utils:test_store(hb_store_lmdb, <<"oj-not-share">>),
+    Mount = filename:absname(binary_to_list(maps:get(<<"name">>, Inner)) ++ "-mnt"),
+    Target = list_to_binary(Mount ++ "/irreplaceable"),
+    ok = filelib:ensure_dir(Mount ++ "/x"),
+    Local = "22 1 0:21 / / rw - ext4 /dev/md2 rw
+",
+    Nfs = Local ++ "30 22 0:45 / " ++ Mount ++ " rw - nfs4 s:/x rw
+",
+    Table = fun(T) -> persistent_term:put({hb_share, mountinfo}, list_to_binary(T)) end,
+    Written = fun() -> string:lexemes(os:cmd("find " ++ Mount ++ " -mindepth 1"), "
+") end,
+    Store = wrap(Inner, #{ <<"path">> => Target }),
+    try
+        Table(Local),
+        ok = hb_store:start([Store], #{}, #{}),
+        Rows = rows(<<"k/">>, 1, 200),
+        write_rows(Store, Rows),
+        ok = flush(Store, #{}, #{}),
+        ?assertMatch({error, {not_share, {not_share, #{ fstype := <<"ext4">> }}}}, ship_now(Store)),
+        ?assertEqual([], Written()),
+        ?assertNotEqual([], [ F || {_, seg, F} <- local_files(journal_dir(Store)) ]),
+        Table(Nfs),
+        ?assertMatch({error, {not_share, {no_marker, _}}}, ship_now(Store)),
+        ?assertEqual([], Written()),
+        ok = file:write_file(Mount ++ "/.hb-share", <<>>),
+        ?assertEqual(idle, ship_now(Store)),
+        ?assertEqual([], [ F || {_, seg, F} <- local_files(journal_dir(Store)) ]),
+        Fresh = fresh_store(<<"oj-not-share-restore">>),
+        {ok, #{ rows := 200 }} = restore(Target, Fresh),
+        assert_rows(Fresh, Rows)
+    after
+        persistent_term:erase({hb_share, mountinfo})
+    end.
 
 %% @doc A writer killed mid-stream, with a torn and a zero-filled tail on its
 %% open segment, keeps every whole frame, appends nothing after the damage,
@@ -3202,8 +3260,8 @@ batch_commit_is_a_prefix() ->
                 Tag = <<"oj-prefix-", (integer_to_binary(T))/binary>>,
                 Inner = (hb_test_utils:test_store(hb_store_lmdb, Tag))#{
                     <<"flush-every">> => 0, <<"batch-size">> => 1000000000 },
-                Store = wrap(Inner, #{ <<"path">> => <<(maps:get(<<"name">>, Inner))/binary, "-export">>,
-                                       <<"fsync-ms">> => 600000 }),
+                Store = wrap(Inner, #{ <<"path">> => hb_share:local(<<(maps:get(<<"name">>, Inner))/binary, "-export">>),
+                                       <<"share-fstypes">> => <<"any">>, <<"fsync-ms">> => 600000 }),
                 ok = hb_store:start([Store], #{}, #{}),
                 #{ <<"db">> := DB } = hb_store:find(Inner),
                 ok = elmdb:flush(DB),

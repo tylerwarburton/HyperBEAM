@@ -742,7 +742,7 @@ assignment_restores_from_offsite_journal_test() ->
         hb_store_irreplaceable:node_message(#{
             <<"store">> => [Main],
             <<"irreplaceable-store">> => Irr,
-            <<"irreplaceable-export">> => #{ <<"path">> => Target },
+            <<"irreplaceable-export">> => #{ <<"path">> => hb_share:local(Target), <<"share-fstypes">> => <<"any">> },
             <<"priv-wallet">> => ar_wallet:new()
         }),
     [Wrapped] = hb_opts:get(<<"scheduler-store">>, undefined, Node),
