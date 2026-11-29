@@ -1461,7 +1461,10 @@ outbox_of(_Results, _Opts) ->
     none.
 
 %% @doc The entries of a decoded `o' row, as the slot's state holds its
-%% outbox: lowered when the row says so, private keys dropped, keys
+%% outbox: lowered when the row says so, private keys and the outbox map's
+%% own `commitments' dropped (a signed outbox is not an entry named
+%% `commitments': delivering it recorded a `no_target' receipt under that
+%% key, and a push result carrying it fails normalization, HTTP 500), keys
 %% normalized and every value loaded.
 outbox_entries(#{ <<"lower">> := Lower, <<"outbox">> := Raw }, Opts) ->
     Lowered =
@@ -1478,7 +1481,8 @@ outbox_entries(#{ <<"lower">> := Lower, <<"outbox">> := Raw }, Opts) ->
             hb_cache:ensure_all_loaded(hb_ao:normalize_keys(List), Opts);
         Map when is_map(Map) ->
             hb_cache:ensure_all_loaded(
-                hb_ao:normalize_keys(hb_private:reset(Map)), Opts);
+                hb_ao:normalize_keys(
+                    maps:remove(<<"commitments">>, hb_private:reset(Map))), Opts);
         _ -> #{}
     end.
 
@@ -1595,6 +1599,23 @@ path_exists([Key | Rest], Msg, Opts) ->
     end.
 
 %%% Tests
+
+%% @doc A signed outbox (a map carrying its own `commitments') yields only its
+%% messages: `commitments' is the map's signature, not an entry to deliver.
+%% Kept, delivery recorded a `no_target' receipt under that key and a push of
+%% the slot answered HTTP 500 (public-hb, 2026-11-29).
+outbox_entries_skip_commitments_test() ->
+    Msg = #{ <<"target">> => <<"t">>, <<"action">> => <<"Credit-Notice">> },
+    Signed = #{ <<"1">> => Msg,
+        <<"commitments">> => #{ <<"id">> => #{ <<"commitment-device">> => <<"httpsig@1.0">> } } },
+    Entries = outbox_entries(#{ <<"lower">> => false, <<"outbox">> => Signed }, #{}),
+    ?assertEqual([<<"1">>], maps:keys(Entries)),
+    ?assertEqual(<<"t">>, maps:get(<<"target">>, maps:get(<<"1">>, Entries))),
+    % An unsigned outbox is unchanged, and a list outbox keys its messages 1..N.
+    ?assertEqual([<<"1">>],
+        maps:keys(outbox_entries(#{ <<"lower">> => false, <<"outbox">> => #{ <<"1">> => Msg } }, #{}))),
+    ?assertEqual([<<"1">>, <<"2">>],
+        lists:sort(maps:keys(outbox_entries(#{ <<"lower">> => false, <<"outbox">> => [Msg, Msg] }, #{})))).
 
 %% @doc A slot stored as a delta reads back as the state that was computed,
 %% from the hot cache and, with the hot cache empty, from the store; a
