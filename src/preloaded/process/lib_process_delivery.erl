@@ -1573,8 +1573,16 @@ get_row(ProcID, Kind, Slot, Store, Opts) ->
 has_row(ProcID, Kind, Slot, Store, Opts) ->
     get_row(ProcID, Kind, Slot, Store, Opts) =/= not_found.
 
+%% A slot's stored receipts, one per outbox entry. `commitments' is never an
+%% entry (lib_process_cache:outbox_entries): a receipt stored under it by a
+%% build that kept a signed outbox's commitments is dropped on read, so a push
+%% of such a slot answers its real receipts, not HTTP 500 (2026-11-29).
 receipts(ProcID, Slot, Store, Opts) ->
-    get_row(ProcID, <<"x">>, Slot, Store, Opts).
+    case get_row(ProcID, <<"x">>, Slot, Store, Opts) of
+        {ok, Receipts} when is_map(Receipts) ->
+            {ok, maps:remove(<<"commitments">>, Receipts)};
+        Other -> Other
+    end.
 
 %% The `o' rows with no `x': `o' rows are few (they go once delivered), and
 %% `x' rows stay as long as their slot's state, so they are read one by one,
@@ -1943,6 +1951,19 @@ told_backoff_test() ->
     ?assertEqual(?FIRST_BACKOFF_MS, Delay(backoff(3, Key, 10, State))),
     ?assertEqual(?MAX_BACKOFF_MS, Delay(backoff(3, Key, 86400000, State))),
     ?assertEqual(60000, Delay(backoff(3, Key, backoff(3, Key, 30000, State)))).
+
+%% @doc Receipts stored before outbox_entries skipped `commitments' carry a
+%% `no_target' receipt under that key; reading them drops it and keeps the rest.
+stored_commitments_receipt_dropped_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"store">> => Store },
+    ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Delivered = #{ <<"status">> => <<"delivered">> },
+    put_row(ProcID, <<"x">>, 7, #{ <<"1">> => Delivered,
+        <<"commitments">> => #{ <<"status">> => <<"terminal">>, <<"reason">> => <<"no_target">> } },
+        Store, Opts),
+    ?assertEqual({ok, #{ <<"1">> => Delivered }}, receipts(ProcID, 7, Store, Opts)),
+    ?assertEqual(not_found, receipts(ProcID, 8, Store, Opts)).
 
 missing_target_memory_test() ->
     ID = hb_util:human_id(crypto:strong_rand_bytes(32)),
