@@ -20,6 +20,7 @@
 %%% costs a lookup per request and serialises nobody.
 -module(hb_http_gate).
 -export([check/2, observe/3, refusal/1, httpc_request/5, host/1, reset/0]).
+-export([next_turn/2, soonest/2]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -36,6 +37,36 @@ check(Peer, Opts) ->
         [{_, Until}] when Until > Now -> {refuse, ceil_s(Until - Now)};
         _ -> pace(Key, Now, Opts)
     end.
+
+%% @doc Microseconds until `Peer' could be asked: what is left of its
+%% cooldown, else the wait for its next paced turn; 0 when it is free now.
+%% Reserves nothing.
+next_turn(Peer, Opts) ->
+    Key = authority(Peer),
+    Now = now_us(),
+    case ets:lookup(table(), {cool, Key}) of
+        [{_, Until}] when Until > Now -> Until - Now;
+        _ ->
+            case rate(element(1, Key), Opts) =/= undefined
+                    andalso ets:lookup(table(), {pace, Key}) of
+                [{_, Tat}] when Tat > Now -> Tat - Now;
+                _ -> 0
+            end
+    end.
+
+%% @doc `Peers', the one that can be asked soonest first. Peers free at the
+%% same moment keep a rotating order, so callers spread over all of them
+%% instead of queueing on the first: a fallback list is asked in order, and
+%% asked in its written order every request piled onto its first host, paced
+%% at its rate, while the others idled (2026-11-29: 6.6 headers/s from
+%% arweave.net with two more gateways listed).
+soonest([], _Opts) -> [];
+soonest(Peers, Opts) ->
+    Shift = erlang:unique_integer([positive]) rem length(Peers),
+    {Tail, Head} = lists:split(Shift, Peers),
+    Rotated = Head ++ Tail,
+    Keyed = [{next_turn(P, Opts), I, P} || {I, P} <- lists:enumerate(Rotated)],
+    [P || {_, _, P} <- lists:sort(Keyed)].
 
 %% @doc Record a response from `Peer': a `429' cools the host for as long as it
 %% asked. Accepts the `hb_http_client' and the `httpc' response shapes.
@@ -299,3 +330,31 @@ httpc_refusal_shape_test() ->
     ?assert(list_to_integer(proplists:get_value("retry-after", Headers)) >= 39),
     {ok, 429, BinHeaders, _} = refusal(7),
     ?assertEqual(<<"7">>, proplists:get_value(<<"retry-after">>, BinHeaders)).
+
+%% Three hosts paced at 10/s each: taking `soonest/2''s first host spreads
+%% 30 sequential turns over all three (~1 s); taking the written first host
+%% queues every turn on it (~3 s), which is what a fallback list did.
+soonest_spreads_paced_hosts_test() ->
+    reset(),
+    Hosts = [<<"https://a.paced.test">>, <<"https://b.paced.test">>, <<"https://c.paced.test">>],
+    Opts = #{ <<"http-gate-rates">> => maps:from_list([{host(H), 10} || H <- Hosts]) },
+    Run = fun(Pick) ->
+        reset(),
+        T0 = erlang:monotonic_time(millisecond),
+        Used = [begin H = Pick(), ok = check(H, Opts), H end || _ <- lists:seq(1, 30)],
+        {erlang:monotonic_time(millisecond) - T0, Used}
+    end,
+    {Spread, Used} = Run(fun() -> hd(soonest(Hosts, Opts)) end),
+    {Ordered, _} = Run(fun() -> hd(Hosts) end),
+    ?assert(Spread < 1500),
+    ?assert(Ordered >= 2800),
+    ?assertEqual([10, 10, 10], [length([U || U <- Used, U =:= H]) || H <- Hosts]).
+
+%% A cooling host goes last, behind any host that is free.
+soonest_puts_cooling_last_test() ->
+    reset(),
+    ok = observe(<<"https://cool.test">>, too_many(<<"60">>), #{}),
+    ?assert(next_turn(<<"https://cool.test">>, #{}) > 59_000_000),
+    ?assertEqual(0, next_turn(<<"https://free.test">>, #{})),
+    [?assertEqual([<<"https://free.test">>, <<"https://cool.test">>],
+        soonest([<<"https://cool.test">>, <<"https://free.test">>], #{})) || _ <- lists:seq(1, 5)].
