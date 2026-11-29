@@ -2,7 +2,8 @@
 %%% attest, and releases to acknowledge. One scanner per chain, each taking a
 %%% cursor and returning what it found plus the next cursor.
 %%%
-%%%   Base    `evm-rpc@1.0' get-data over a confirmed block range
+%%%   EVM     `evm-rpc@1.0' get-data over a confirmed block range (Base and
+%%%           Ethereum: one scanner for the kind, the chain named by config)
 %%%   Solana  getSignaturesForAddress + getTransaction, Anchor event logs
 %%%   Sui     Sui GraphQL events by Move event type
 %%%
@@ -14,7 +15,7 @@
 %%% fork). It reaches `evm-rpc@1.0', another package, by device name.
 -module(dev_bridge_attestor_chains).
 -export([rpc/4, base_head/2, base_scan/4, solana_scan/3, sui_scan/3]).
--export([anchor_events/2]).
+-export([anchor_events/2, post_json/3]).
 -include_lib("eunit/include/eunit.hrl").
 
 -define(DEPOSIT_SIG, <<"Deposit(uint64,address,address,uint256,string)">>).
@@ -74,7 +75,11 @@ block_number(Body) ->
     end.
 
 %% @doc Deposits and releases in blocks `From..To', decoded by evm-rpc.
+%% `contract' may be a list: one `eth_getLogs' then reads every contract on
+%% the chain, and each event names the contract that emitted it (`contract',
+%% lowercase). Events carry the chain's configured `name' (default `base').
 base_scan(Cfg, From, To, Opts) ->
+    Chain = maps:get(<<"name">>, Cfg, <<"base">>),
     Req = #{
         <<"contract">> => maps:get(<<"contract">>, Cfg),
         <<"event-signature">> => <<?DEPOSIT_SIG/binary, ",", ?RELEASED_SIG/binary>>,
@@ -88,22 +93,24 @@ base_scan(Cfg, From, To, Opts) ->
                 Bin when is_binary(Bin) -> hb_json:decode(Bin);
                 List -> List
             end,
-            {ok, lists:filtermap(fun base_event/1, Events)};
+            {ok, lists:filtermap(fun(E) -> base_event(Chain, E) end, Events)};
         Other ->
             {error, {base_scan, Other}}
     end.
 
-base_event(#{ <<"event">> := <<"Deposit">>, <<"removed">> := false,
+base_event(Chain, #{ <<"event">> := <<"Deposit">>, <<"removed">> := false,
         <<"args">> := [Nonce, Token, _From, Amount, Ao] } = E) ->
-    {true, #{ kind => deposit, chain => <<"base">>, nonce => binary_to_integer(Nonce),
-        token => Token, recipient => Ao, amount => Amount,
+    {true, #{ kind => deposit, chain => Chain, nonce => binary_to_integer(Nonce),
+        token => Token, recipient => Ao, amount => Amount, contract => emitter(E),
         tx => maps:get(<<"transaction-hash">>, E, <<>>) }};
-base_event(#{ <<"event">> := <<"Released">>, <<"removed">> := false,
+base_event(Chain, #{ <<"event">> := <<"Released">>, <<"removed">> := false,
         <<"args">> := [Id | _] } = E) ->
-    {true, #{ kind => released, chain => <<"base">>, id => binary_to_integer(Id),
-        tx => maps:get(<<"transaction-hash">>, E, <<>>) }};
-base_event(_) ->
+    {true, #{ kind => released, chain => Chain, id => binary_to_integer(Id),
+        contract => emitter(E), tx => maps:get(<<"transaction-hash">>, E, <<>>) }};
+base_event(_Chain, _) ->
     false.
+
+emitter(E) -> hb_util:to_lower(maps:get(<<"address">>, E, <<>>)).
 
 evm_rpc(Path, Cfg, Req, Opts) ->
     hb_ao:raw(

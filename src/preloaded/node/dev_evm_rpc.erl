@@ -364,8 +364,11 @@ decode_event(Event, Name, Types) when is_map(Event) ->
         <<"args">> => IndexedArgs ++ DataArgs
     }.
 
+%% The emitting contract is kept on every event: one `eth_getLogs' may name
+%% several contracts, and the caller tells their events apart by it.
 event_metadata(Event) ->
     #{
+        <<"address">> => hb_maps:get(<<"address">>, Event, <<>>),
         <<"block-number">> =>
             hex_to_int(hb_maps:get(<<"blockNumber">>, Event, <<"0x0">>)),
         <<"transaction-hash">> =>
@@ -377,7 +380,6 @@ event_metadata(Event) ->
 
 decode_event_metadata(Event) when is_map(Event) ->
     (event_metadata(Event))#{
-        <<"address">> => hb_maps:get(<<"address">>, Event, <<>>),
         <<"topics">> => hb_maps:get(<<"topics">>, Event, []),
         <<"data">> => hb_maps:get(<<"data">>, Event, <<>>)
     }.
@@ -726,6 +728,16 @@ range_needs_no_head_test() ->
     ?assertNot(maps:is_key(<<"latest-block">>, Body)),
     ?assertEqual(32, maps:get(<<"to-block-number">>, Body)).
 
+%% One `eth_getLogs' over several contracts: the filter's `address' is the
+%% list, as the JSON-RPC accepts it.
+build_filter_contracts_test() ->
+    Two = [<<"0x1111111111111111111111111111111111111111">>,
+        <<"0x2222222222222222222222222222222222222222">>],
+    #{ <<"address">> := Two, <<"fromBlock">> := <<"0x10">> } =
+        build_filter(Two, not_found, <<"0x10">>, <<"0x20">>),
+    #{ <<"address">> := Two } =
+        hb_json:decode(hb_json:encode(build_filter(Two, not_found, <<"0x10">>, <<"0x20">>))).
+
 %% The PUSD bridge's `Deposit(uint64 indexed nonce, address indexed token,
 %% address indexed from, uint256 amount, string aoRecipient)`: three indexed
 %% topics, then a static word and a dynamic string in the data.
@@ -739,9 +751,11 @@ decode_dynamic_string_event_test() ->
             <<"0x000000000000000000000000ABCDEF0123456789abcdef0123456789abcdef01">>,
             <<"0x0000000000000000000000001111111111111111111111111111111111111111">>],
         <<"data">> => Data, <<"blockNumber">> => <<"0x10">>,
-        <<"transactionHash">> => <<"0xtx">>, <<"logIndex">> => <<"0x2">>
+        <<"transactionHash">> => <<"0xtx">>, <<"logIndex">> => <<"0x2">>,
+        <<"address">> => <<"0x00394954ee2b1eda0467ad0199c7a6f686cb2a36">>
     },
-    #{ <<"args">> := Args, <<"block-number">> := 16 } =
+    #{ <<"args">> := Args, <<"block-number">> := 16,
+        <<"address">> := <<"0x00394954ee2b1eda0467ad0199c7a6f686cb2a36">> } =
         decode_event(Event, <<"Deposit">>,
             [<<"uint64">>, <<"address">>, <<"address">>, <<"uint256">>, <<"string">>]),
     ?assertEqual([<<"7">>, <<"0xabcdef0123456789abcdef0123456789abcdef01">>,

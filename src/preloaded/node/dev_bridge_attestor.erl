@@ -85,6 +85,30 @@
 %%% `rpc-file' names a file holding the RPC URL. Use it: a URL carries its
 %%% provider key, and everything under `bridge' is served by
 %%% GET /~meta@1.0/info/bridge.
+%%%
+%%% Chains are named instances of a kind (`evm', `solana', `sui'): the scan and
+%%% every signer dispatch on the kind, never the name. Name them under
+%%% `chains => #{ Name => #{ kind, ... } }'; `base' and `ethereum' default to
+%%% `evm'. The `base', `solana' and `sui' keys above are the same three, named
+%%% the old way. An EVM chain signs with the member's one EVM key (its `base'
+%%% key), and its admin signature is `<name>sig'.
+%%%
+%%% Families: one node attests for several roots (PUSD, PETH, PBTC), each an
+%%% asset of its own with its own chain contracts:
+%%%   families => [#{ root, name, chains => #{ Name => #{ contract | program |
+%%%       package and bridge, from-block } }, fast-ledgers, ... }]
+%%% beside the shared `chains' (kind, chain-id, RPC). A family's chain entry
+%%% merges over the shared entry of that name, any other key a family sets
+%%% overrides the top-level one, and its `state-file' and `follow-file' are the
+%%% top-level ones with `-<name>' before the extension (as they are, for a
+%%% family with no name). Each family runs the whole pass on its own state:
+%%% replica, cursors, succession, journals, chain signatures. Without
+%%% `families' the config is one family, itself. On an EVM chain, families at
+%%% the same cursor share each `eth_getLogs' (every contract in one call).
+%%% Before endorsing or signing an `add-token', the node reads the token on its
+%%% chain (`dev_bridge_attestor_listing') and checks it is in no other family.
+%%% `status' adds, per family, the vault balance of every listed token
+%%% (`vault-interval-ms', default 60 s) and every chain's RPC host.
 -module(dev_bridge_attestor).
 -implements(<<"bridge-attestor@1.0">>).
 -export([device_info/1, start/3, status/3, keys/3, nudge/3, root_endorse/3, chain_sig/3]).
@@ -134,8 +158,10 @@ start(_Base, Req, Opts) ->
     NodeMsg = hb_maps:get(<<"body">>, Req, Opts, Opts),
     try
         LoopOpts = maps:remove(<<"hashpath">>, Opts),
-        case config(LoopOpts) of
-            #{ <<"pusd">> := _, <<"scheduler-url">> := _ } = Cfg ->
+        Cfg = config(LoopOpts),
+        case lists:all(fun(F) -> is_map_key(<<"pusd">>, F) andalso
+                is_map_key(<<"scheduler-url">>, F) end, families(Cfg)) of
+            true ->
                 case hb_name:lookup(?NAME) of
                     Pid when is_pid(Pid) -> ok;
                     _ ->
@@ -206,8 +232,8 @@ ledger_spawns(Message, Opts) ->
         true = valid_root_address(Ledger),
         Author = root_field(<<"author">>, Payload),
         Author = payload_authority(Payload),
-        Cfg = config(Opts),
-        [Spec] = [S || {K, S} <- maps:to_list(maps:get(<<"fast-ledgers">>, Cfg, #{})),
+        [{Spec, Cfg}] = [{S, F} || F <- families(config(Opts)),
+            {K, S} <- maps:to_list(maps:get(<<"fast-ledgers">>, F, #{})),
             hb_util:to_lower(K) =:= hb_util:to_lower(Ledger)],
         Proc = #{} = lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts),
         #{Ledger => #{
@@ -232,7 +258,9 @@ endorsable(Message, Opts) ->
     end.
 
 %% @doc This member's own chain signature for one record its last pass
-%% verified: `withdrawal=<id>' (a pending withdrawal's release on its chain) or
+%% verified, in the family `root=<pid>' names (default: the first family; a
+%% family answers to its configured and its current root):
+%% `withdrawal=<id>' (a pending withdrawal's release on its chain) or
 %% `proposal=<id>' (an applied membership, migration or administration change
 %% it was a prior member for, one signature per chain). Never computed for a
 %% request: answered only from what the pass already signed, so a claimer can
@@ -247,7 +275,7 @@ chain_sig(_Base, Req, Opts) ->
     case Lookup of
         invalid -> {error, #{<<"status">> => 400, <<"body">> => <<"Name one withdrawal or one proposal">>}};
         _ ->
-            case served_chain_sig(Lookup) of
+            case served_chain_sig(Lookup, Query(<<"root">>)) of
                 {ok, Answer} -> {ok, json(Answer)};
                 _ -> {error, #{<<"status">> => 404, <<"body">> => <<"No chain signature for that record">>}}
             end
@@ -274,14 +302,91 @@ config(Opts) ->
         _ -> #{}
     end.
 
+%% @doc The families this node attests for, each a configuration of the one
+%% shape a family's pass runs on: `pusd' (its root), its chains, its files. A
+%% config without `families' is one family, itself, unchanged. Two families
+%% never share a root or a file, and every chain has a known kind.
+families(Cfg) ->
+    Fams = case maps:get(<<"families">>, Cfg, undefined) of
+        undefined -> [Cfg];
+        List when is_list(List), List =/= [] ->
+            Shared = maps:without([<<"families">>, <<"pusd">>, <<"base">>, <<"solana">>, <<"sui">>], Cfg),
+            [family(Shared, F) || F <- List]
+    end,
+    Roots = [maps:get(<<"pusd">>, F, none) || F <- Fams],
+    Files = [hb_util:bin(maps:get(K, F, D)) || F <- Fams,
+        {K, D} <- [{<<"state-file">>, <<"bridge-state.json">>}, {<<"follow-file">>, <<"bridge-follow.json">>}]],
+    true = length(lists:usort(Roots)) =:= length(Roots)
+        andalso length(lists:usort(Files)) =:= length(Files),
+    lists:foreach(fun chains/1, Fams),
+    Fams.
+
+family(Shared, F) ->
+    Name = maps:get(<<"name">>, F, none),
+    true = Name =:= none orelse re:run(Name, <<"^[a-z0-9][a-z0-9-]{0,31}$">>, [{capture, none}]) =:= match,
+    SharedChains = maps:get(<<"chains">>, Shared, #{}),
+    Chains = maps:map(fun(N, C) -> maps:merge(maps:get(N, SharedChains, #{}), C) end,
+        maps:get(<<"chains">>, F, #{})),
+    Files = #{
+        <<"state-file">> => named(Name, maps:get(<<"state-file">>, Shared, <<"bridge-state.json">>)),
+        <<"follow-file">> => named(Name, maps:get(<<"follow-file">>, Shared, <<"bridge-follow.json">>)) },
+    Own = maps:without([<<"root">>, <<"name">>, <<"chains">>], F),
+    Named = case Name of none -> #{}; _ -> #{ <<"family">> => Name } end,
+    maps:merge(maps:merge(maps:merge(Shared, Files), Own), Named#{
+        <<"pusd">> => maps:get(<<"root">>, F), <<"chains">> => Chains }).
+
+named(none, File) -> File;
+named(Name, File0) ->
+    File = hb_util:bin(File0),
+    Ext = filename:extension(File),
+    <<(binary:part(File, 0, byte_size(File) - byte_size(Ext)))/binary, "-", Name/binary, Ext/binary>>.
+
+%% @doc Every chain a family runs, by name, each carrying its `name' and
+%% `kind'. A config from before chains had kinds names them by the keys
+%% `base', `solana' and `sui'.
+chains(Cfg) ->
+    Chains = case maps:find(<<"chains">>, Cfg) of
+        {ok, C} -> C;
+        error -> maps:with([<<"base">>, <<"solana">>, <<"sui">>], Cfg)
+    end,
+    maps:map(fun(Name, C) -> C#{ <<"name">> => Name, <<"kind">> => kind(Name, C) } end, Chains).
+
+chain(Name, Cfg) -> maps:get(Name, chains(Cfg)).
+
+kind(Name, C) ->
+    case maps:get(<<"kind">>, C, default_kind(Name)) of
+        K when K =:= <<"evm">>; K =:= <<"solana">>; K =:= <<"sui">> -> K;
+        K -> error({unknown_chain_kind, Name, K})
+    end.
+
+default_kind(<<"base">>) -> <<"evm">>;
+default_kind(<<"ethereum">>) -> <<"evm">>;
+default_kind(<<"solana">>) -> <<"solana">>;
+default_kind(<<"sui">>) -> <<"sui">>;
+default_kind(_) -> none.
+
+%% A member registers one key per kind, under the name of the chain that kind
+%% first ran on: every EVM chain is signed by its `base' key.
+member_field(<<"evm">>) -> <<"base">>;
+member_field(Kind) -> Kind.
+
+chain_key(Kind, Keys) -> maps:get(binary_to_existing_atom(member_field(Kind)), Keys).
+
 %%% The loop ------------------------------------------------------------------
 
+%% The loop holds each family's state (`initial_state/2') and times the
+%% passes; a pass runs every family (`pass_families/1').
 init(Cfg0, Opts) ->
-    St = initial_state(Cfg0, Opts),
-    ?event(bridge, {started, {ao, maps:get(me, St)}}),
-    serve({keys, maps:get(public, St)}),
+    Fams = [initial_state(F, Opts) || F <- families(Cfg0)],
+    [First | _] = Fams,
+    ?event(bridge, {started, {ao, maps:get(me, First)}, {families, length(Fams)}}),
+    serve({keys, maps:get(public, First)}),
     self() ! pass,
-    loop(St).
+    loop(loop_state(Fams)).
+
+loop_state([First | _] = Fams) ->
+    #{ fams => Fams, cfg => maps:get(cfg, First), timer => undefined, pass_at => 0,
+        fast_until => 0, nudge => ready }.
 
 initial_state(Cfg0, Opts) ->
     Cfg = rpc_files(load_follow(Cfg0)),
@@ -304,13 +409,11 @@ loop(St) ->
     receive
         pass ->
             Start = os:system_time(millisecond),
-            St1 = St#{ timer => undefined, pass_at => Start, found_work => false },
-            St2 = try pass(St1)
-                  catch C:R:T ->
-                      {LastError, Log} = failure(C, R, T),
-                      ?event(bridge, Log),
-                      St1#{ last_error => LastError }
-                  end,
+            St1 = St#{ timer => undefined, pass_at => Start },
+            Fams = pass_families([F#{ found_work => false } || F <- maps:get(fams, St1)]),
+            Any = fun(K) -> lists:any(fun(F) -> maps:get(K, F, false) end, Fams) end,
+            St2 = St1#{ fams => Fams, found_work => Any(found_work),
+                replicas_behind => Any(replicas_behind) },
             Now = os:system_time(millisecond),
             St3 = pass_done(Now, St2),
             publish_chain_sigs(St3),
@@ -334,30 +437,47 @@ loop(St) ->
                     end
             end;
         {{root_endorse, Message}, From, Ref, Deadline} ->
-            endorse_reply(Message, #{}, From, Ref, Deadline, St),
+            endorse_reply(Message, #{}, From, Ref, Deadline, endorse_family(Message, St)),
             loop(St);
         {{root_endorse, Message, Spawns}, From, Ref, Deadline} ->
-            endorse_reply(Message, Spawns, From, Ref, Deadline, St),
+            endorse_reply(Message, Spawns, From, Ref, Deadline, endorse_family(Message, St)),
             loop(St);
         {root_publication_done, Pid, Result} ->
-            case maps:get(root_publication, St, undefined) of
-                {Pid, Monitor, Key} ->
-                    erlang:demonitor(Monitor, [flush]),
-                    Cleared = maps:remove(root_publication, St),
-                    Next = case Result of
-                        {ok, _} -> Cleared#{sent := (maps:get(sent, St))#{Key => os:system_time(millisecond)},
-                            root_publication_error => null};
-                        _ -> Cleared#{root_publication_error => publication_error(Result)}
-                    end,
-                    loop(Next);
-                _ -> loop(St)
-            end;
+            loop(each_family(fun(F) -> publication_done(Pid, Result, F) end, St));
         {'DOWN', Monitor, process, _Pid, _Reason} ->
-            case maps:get(root_publication, St, undefined) of
-                {_, Monitor, _} -> loop((maps:remove(root_publication, St))#{
-                    root_publication_error => <<"Root certificate publisher stopped; retained for retry">>});
-                _ -> loop(St)
-            end
+            loop(each_family(fun(F) -> publisher_down(Monitor, F) end, St))
+    end.
+
+each_family(Fun, St = #{ fams := Fams }) -> St#{ fams := [Fun(F) || F <- Fams] }.
+
+%% @doc The family a root certificate is for: the one whose root it targets.
+%% Another target meets the first family, whose root it is not, and is
+%% refused there (`root_certificate_approval/3').
+endorse_family(Message, #{ fams := [First | _] = Fams }) ->
+    Target = maps:get(<<"target">>, Message, none),
+    case [F || F = #{ cfg := #{ <<"pusd">> := Root } } <- Fams, Root =:= Target] of
+        [F | _] -> F;
+        [] -> First
+    end.
+
+publication_done(Pid, Result, St) ->
+    case maps:get(root_publication, St, undefined) of
+        {Pid, Monitor, Key} ->
+            erlang:demonitor(Monitor, [flush]),
+            Cleared = maps:remove(root_publication, St),
+            case Result of
+                {ok, _} -> Cleared#{sent := (maps:get(sent, St))#{Key => os:system_time(millisecond)},
+                    root_publication_error => null};
+                _ -> Cleared#{root_publication_error => publication_error(Result)}
+            end;
+        _ -> St
+    end.
+
+publisher_down(Monitor, St) ->
+    case maps:get(root_publication, St, undefined) of
+        {_, Monitor, _} -> (maps:remove(root_publication, St))#{
+            root_publication_error => <<"Root certificate publisher stopped; retained for retry">>};
+        _ -> St
     end.
 
 endorse_reply(Message, Spawns, From, Ref, Deadline, St) ->
@@ -1137,7 +1257,7 @@ root_endorse_endpoint() ->
         <<"replica-dir">> => <<Dir/binary, "/replica">>},
     St = initial_state(Cfg, Opts),
     schedule_as(AuthorWallet, #{<<"action">> => <<"Ping">>}, Root, Opts),
-    Loop = spawn(fun() -> loop(St) end),
+    Loop = spawn(fun() -> loop(loop_state([St])) end),
     hb_name:register(?NAME, Loop),
     try
         Payload = #{<<"certificate-version">> => <<"pusd-root/v1">>,
@@ -1380,7 +1500,60 @@ pass_done(Now, St = #{ cfg := Cfg, nudge := Nudge }) ->
 %% answers no `root-endorse', and its chain scan and signatures were ten
 %% minutes old. A replica the budget cut short keeps the loop fast
 %% (`replica_cut/2'), so a far-behind one catches up over many short passes.
-pass(St0 = #{ cfg := Cfg }) ->
+pass(St) ->
+    [St1] = pass_families([St]),
+    St1.
+
+%% @doc One pass of every family. Each brings its root replica forward and
+%% decides whether it attests (`prepare/1'); the families that attest as
+%% members scan their chains together (`scan_families/2'); then each attests
+%% on its own scan, beside what its sibling families' roots publish. A family
+%% that raises fails alone and keeps the state it started the pass with.
+pass_families(Sts) ->
+    Prepared = [guarded(fun prepare/1, St, St) || St <- Sts],
+    Numbered = lists:zip(lists:seq(1, length(Sts)), lists:zip(Sts, Prepared)),
+    Jobs = [{N, Cfg, Cursors} || {N, {_, {attest, Info, _, St = #{ cfg := Cfg, cursors := Cursors }}}} <- Numbered,
+        member(Info, St)],
+    Scans = case Jobs of
+        [] -> #{};
+        _ -> scan_families(Jobs, maps:get(opts, hd(Sts)))
+    end,
+    Infos = [{N, prepared_info(P)} || {N, {_, P}} <- Numbered],
+    [case P of
+        {attest, Info, View, St} ->
+            Siblings = [I || {M, I} <- Infos, M =/= N],
+            guarded(fun(S) ->
+                reported(attest(Info, View, S, maps:get(N, Scans, none)), S)
+            end, St#{ sibling_infos => Siblings }, St0);
+        St -> St
+     end || {N, {St0, P}} <- Numbered].
+
+guarded(Fun, St, Fallback) ->
+    try Fun(St)
+    catch C:R:T ->
+        {LastError, Log} = failure(C, R, T),
+        ?event(bridge, Log),
+        Fallback#{ last_error => LastError }
+    end.
+
+%% A family that would not follow its root's successor says why, whatever
+%% the attest that followed did.
+reported(After, #{ follow_error := Why }) -> maps:remove(follow_error, After#{ last_error => Why });
+reported(After, _) -> After.
+
+%% What a family's root publishes, for its siblings' listing checks: its
+%% verified `bridgeinfo', or `not_yet' while it has none.
+prepared_info({attest, Info, _, _}) -> Info;
+prepared_info(#{ root_view := View }) -> key(<<"bridgeinfo">>, View);
+prepared_info(_) -> not_yet.
+
+member(Info, #{ me := Me }) ->
+    lists:any(fun(A) -> maps:get(<<"ao">>, A, <<>>) =:= Me end, maps:get(<<"attestors">>, Info, [])).
+
+%% @doc A family's root, as this node computes it, and what the pass does
+%% there: `{attest, Info, View, St}', or the state of a family that moved to
+%% its successor or has no verified root yet.
+prepare(St0 = #{ cfg := Cfg }) ->
     St = replica_budget(St0#{ replicas_behind => false }),
     case view(maps:get(<<"pusd">>, Cfg), St) of
         {ok, View, Replica} ->
@@ -1406,10 +1579,11 @@ act(View, St) ->
     Info = key(<<"bridgeinfo">>, View),
     case maps:get(<<"successor">>, Info, <<>>) of
         Succ when is_binary(Succ), byte_size(Succ) =:= 43 -> follow(Succ, Info, View, St);
-        _ -> attest(Info, View, St)
+        _ -> {attest, Info, View, St}
     end.
 
-attest(Info, View, St = #{ cfg := Cfg, me := Me }) ->
+%% `Scan' is this family's `{Found, Cursors}' from `scan_families/2'.
+attest(Info, View, St = #{ cfg := Cfg, me := Me }, Scan) ->
     Withdrawals = case key(<<"withdrawals">>, View) of L when is_list(L) -> L; _ -> [] end,
     LedgerDeposits = case key(<<"ledgerdeposits">>, View) of L1 when is_list(L1) -> L1; _ -> [] end,
     LedgerReceipts = case key(<<"ledgerexits">>, View) of L2 when is_list(L2) -> L2; _ -> [] end,
@@ -1420,7 +1594,10 @@ attest(Info, View, St = #{ cfg := Cfg, me := Me }) ->
         false ->
             St#{ member => false, last_pass => os:system_time(millisecond) };
         true ->
-            {Found, Cursors} = scan(Cfg, maps:get(cursors, St), maps:get(opts, St)),
+            {Found, Cursors} = case Scan of
+                none -> {[], maps:get(cursors, St)};
+                _ -> Scan
+            end,
             Ns = hb_util:int(maps:get(<<"namespace">>, Info, 0)),
             Index = length(lists:takewhile(fun(A) -> maps:get(<<"ao">>, A, <<>>) =/= Me end,
                 maps:get(<<"attestors">>, Info))),
@@ -1430,8 +1607,9 @@ attest(Info, View, St = #{ cfg := Cfg, me := Me }) ->
             save_state(Cfg, St1),
             St2 = attest_deposits(Info, St1),
             Epoch = hb_util:int(maps:get(<<"epoch">>, Info)),
-            St3 = apply_proposals(Info, St2),
-            St4 = acknowledge(Withdrawals, chain_signatures(Info, Withdrawals, Epoch, St3)),
+            St3 = apply_proposals(Info, check_listings(Info, St2)),
+            St4 = acknowledge(Withdrawals,
+                vault_readings(Info, chain_signatures(Info, Withdrawals, Epoch, St3))),
             St5 = relay_fast_ledgers(Info, LedgerDeposits, LedgerReceipts,
                 MoveReceipts, Epoch, replica_budget(St4#{root_intents => root_intents(View),
                     root_certificate_info => Info})),
@@ -1490,30 +1668,72 @@ root_journal(Cfg, Root, Key) ->
     <<(root_journal_prefix(Cfg))/binary,
         (hb_util:human_id(crypto:hash(sha256, <<Root/binary, Key/binary>>)))/binary>>.
 
-%% Every chain that is configured, each failing on its own.
-scan(Cfg, Cursors, Opts) ->
+%% @doc Every chain of every family in `Jobs' (`[{Key, Cfg, Cursors}]'), each
+%% chain failing on its own: `#{Key => {Found, Cursors}}'. A Solana or Sui
+%% chain is scanned per family (a program or a package each). An EVM chain is
+%% scanned once per RPC and cursor: one safe head, and every contract at that
+%% cursor in each `eth_getLogs', its events handed back by the contract that
+%% emitted them. In steady state every family is at the head, so N families
+%% cost what one does.
+scan_families(Jobs, Opts) ->
+    Init = maps:from_list([{K, {[], Cur}} || {K, _, Cur} <- Jobs]),
+    Members = [{group(Name, C, K), {K, C, maps:get(Name, Cur, undefined)}}
+        || {K, Cfg, Cur} <- Jobs, {Name, C} <- lists:sort(maps:to_list(chains(Cfg)))],
+    Groups = lists:foldl(fun({G, M}, Acc) -> Acc#{ G => maps:get(G, Acc, []) ++ [M] } end, #{}, Members),
     lists:foldl(
-        fun(Chain, {Acc, Cur}) ->
-            case maps:get(Chain, Cfg, undefined) of
-                undefined -> {Acc, Cur};
-                C ->
-                    % A chain that raises fails alone: the others still scan.
-                    Res = try scan_chain(Chain, C, maps:get(Chain, Cur, undefined), Opts)
-                          catch Class:Reason:Trace ->
-                              {error, element(2, failure(Class, Reason, Trace))}
-                          end,
-                    case Res of
-                        {ok, Events, Next} -> {Acc ++ Events, Cur#{ Chain => Next }};
-                        Error -> ?event(bridge, {scan_failed, Chain, scrub(Error)}), {Acc, Cur}
-                    end
-            end
-        end, {[], Cursors}, [<<"base">>, <<"solana">>, <<"sui">>]).
+        fun({{_, Name, _} = G, Ms}, Acc) ->
+            % A chain that raises fails alone: the others still scan.
+            Results = try scan_group(G, Ms, Opts)
+                      catch Class:Reason:Trace ->
+                          Error = {error, element(2, failure(Class, Reason, Trace))},
+                          [{K, Error} || {K, _, _} <- Ms]
+                      end,
+            lists:foldl(fun
+                ({K, {ok, Events, Next}}, A) ->
+                    {Found, Cur} = maps:get(K, A),
+                    A#{ K => {Found ++ Events, Cur#{ Name => Next }} };
+                ({_K, Error}, A) ->
+                    ?event(bridge, {scan_failed, Name, scrub(Error)}),
+                    A
+            end, Acc, Results)
+        end, Init, lists:sort(fun({{_, A, _}, _}, {{_, B, _}, _}) -> A =< B end, maps:to_list(Groups))).
 
-scan_chain(<<"base">>, C, Cursor, Opts) ->
-    case dev_bridge_attestor_chains:base_head(C, Opts) of
-        {ok, Head} -> scan_base(C, Cursor, Head, Opts);
-        Error -> Error
+%% Which scan a chain joins: an EVM chain shares one per name and RPC, any
+%% other kind scans alone.
+group(Name, C = #{ <<"kind">> := <<"evm">> }, _Key) -> {evm, Name, maps:get(<<"rpc">>, C, none)};
+group(Name, #{ <<"kind">> := Kind }, Key) -> {Kind, Name, Key}.
+
+scan_group({evm, _, _}, [{_, C0, _} | _] = Ms, Opts) ->
+    case dev_bridge_attestor_chains:base_head(C0, Opts) of
+        {ok, Head} ->
+            Froms = lists:foldl(fun(M = {_, C, Cursor}, Acc) ->
+                From = evm_from(C, Cursor, Head),
+                Acc#{ From => maps:get(From, Acc, []) ++ [M] }
+            end, #{}, Ms),
+            Scan = fun(C, F, T) -> dev_bridge_attestor_chains:base_scan(C, F, T, Opts) end,
+            lists:append([scan_evm(From, Same, Head, Scan) || {From, Same} <- lists:sort(maps:to_list(Froms))]);
+        Error -> [{K, Error} || {K, _, _} <- Ms]
     end;
+scan_group({Kind, _, _}, [{K, C, Cursor}], Opts) ->
+    [{K, scan_chain(Kind, C, Cursor, Opts)}].
+
+evm_from(C, undefined, Head) -> hb_util:int(maps:get(<<"from-block">>, C, Head));
+evm_from(_C, Cursor, _Head) -> Cursor + 1.
+
+%% Families scanning one EVM chain from the same block: every contract in
+%% each window's `eth_getLogs', each family given its own contract's events
+%% and the cursor the windows reached (its own, if they read nothing).
+scan_evm(From, [{_, C0, _} | _] = Same, Head, BaseScan) ->
+    Contract = fun(C) -> hb_util:to_lower(maps:get(<<"contract">>, C)) end,
+    Contracts = [Contract(C) || {_, C, _} <- Same],
+    Scan = fun(F, T) -> BaseScan(C0#{ <<"contract">> => Contracts }, F, T) end,
+    case scan_base_with(C0, From - 1, Head, Scan) of
+        {ok, Events, To} ->
+            [{K, {ok, [E || E <- Events, maps:get(contract, E, none) =:= Contract(C)],
+                case To =:= From - 1 of true -> Cursor; false -> To end}} || {K, C, Cursor} <- Same];
+        Error -> [{K, Error} || {K, _, _} <- Same]
+    end.
+
 scan_chain(<<"solana">>, C, Cursor, Opts) ->
     Until = case Cursor of undefined -> undefined; null -> undefined; S -> S end,
     dev_bridge_attestor_chains:solana_scan(C, Until, Opts);
@@ -1528,16 +1748,13 @@ scan_chain(<<"sui">>, C, Cursor, Opts) ->
         Error -> Error
     end.
 
-%% Base is read up to `Head' in `log-range' windows, at most `log-windows' of
-%% them a pass. One window a pass read 2,000 blocks per pass while Base made
-%% ~3,000 in a ten-minute pass (200 ms blocks), so two members' cursors fell
-%% hours behind and stayed there, and no deposit past them could be endorsed
-%% (2026-11-28). A window that fails after the first ends the pass's scan at
-%% the last window read; the first failing is the scan failing.
-scan_base(C, Cursor, Head, Opts) ->
-    scan_base_with(C, Cursor, Head,
-        fun(From, To) -> dev_bridge_attestor_chains:base_scan(C, From, To, Opts) end).
-
+%% An EVM chain is read up to `Head' in `log-range' windows, at most
+%% `log-windows' of them a pass. One window a pass read 2,000 blocks per pass
+%% while Base made ~3,000 in a ten-minute pass (200 ms blocks), so two
+%% members' cursors fell hours behind and stayed there, and no deposit past
+%% them could be endorsed (2026-11-28). A window that fails after the first
+%% ends the pass's scan at the last window read; the first failing is the scan
+%% failing.
 scan_base_with(C, Cursor, Head, Scan) ->
     Range = hb_util:int(maps:get(<<"log-range">>, C, 2000)),
     Windows = hb_util:int(maps:get(<<"log-windows">>, C, 50)),
@@ -1598,7 +1815,8 @@ attest_deposits(Info, St = #{ deposits := Deps }) ->
 apply_proposals(Info, St = #{ me := Me }) ->
     lists:foldl(fun(P, S) ->
         case maps:get(<<"status">>, P, <<>>) =:= <<"open">>
-                andalso maps:get(Me, maps:get(<<"approvals">>, P, #{}), false) =:= true of
+                andalso maps:get(Me, maps:get(<<"approvals">>, P, #{}), false) =:= true
+                andalso listing_ok(P, S) of
             true ->
                 Id = integer_to_binary(hb_util:int(maps:get(<<"id">>, P))),
                 committee_plan(<<"apply:", Id/binary>>, #{ <<"action">> => <<"Attestor-Apply">>,
@@ -1624,17 +1842,124 @@ chain_signatures(Info, Withdrawals, Epoch, St = #{ me := Me, cfg := Cfg, keys :=
         || P <- maps:get(<<"proposals">>, Info, []), is_map(P),
         maps:get(<<"status">>, P, <<>>) =:= <<"applied">>,
         lists:any(fun(M) -> maps:get(<<"ao">>, M, <<>>) =:= Me end, maps:get(<<"prior">>, P, [])),
+        listing_ok(P, St),
         Sigs <- [proposal_signatures(P, Cfg, Keys)], map_size(Sigs) > 0]),
     Sigs = #{ withdrawal => Releases, proposal => Changes },
     St#{ chain_sigs => Sigs }.
 
-%% @doc Hand the pass's signatures to the request side, replaced only when
-%% they change. Called by the loop after each pass.
-publish_chain_sigs(#{ me := Me, chain_sigs := Sigs }) ->
+%% @doc The listing checks (`dev_bridge_attestor_listing') for every
+%% `add-token' this node may author, endorse or sign for: open and approved
+%% by its operator, or applied with this node a prior member. A verdict, `ok'
+%% or `{refused, Why}', is kept for the proposal; a chain or a sibling family
+%% that cannot be read gives none, and the proposal waits (`skipped') for a
+%% pass that can. A token another family lists on that chain is refused: a
+%% (chain, token) backs one asset.
+check_listings(Info, St = #{ me := Me, cfg := Cfg }) ->
+    Root = maps:get(<<"pusd">>, Cfg),
+    lists:foldl(fun(P, S) ->
+        Id = integer_to_binary(hb_util:int(maps:get(<<"id">>, P))),
+        Mine = case maps:get(<<"status">>, P, <<>>) of
+            <<"open">> -> maps:get(Me, maps:get(<<"approvals">>, P, #{}), false) =:= true;
+            <<"applied">> -> lists:any(fun(M) -> maps:get(<<"ao">>, M, <<>>) =:= Me end,
+                maps:get(<<"prior">>, P, []));
+            _ -> false
+        end,
+        case Mine andalso not maps:is_key({Root, Id}, maps:get(listings, S, #{})) of
+            false -> S;
+            true ->
+                case catch listing(maps:get(<<"admin">>, P, #{}), S) of
+                    Verdict when Verdict =:= ok; element(1, Verdict) =:= refused ->
+                        S#{ listings => (maps:get(listings, S, #{}))#{ {Root, Id} => Verdict } };
+                    _ ->
+                        S#{ skipped => (maps:get(skipped, S, #{}))#{
+                            <<"listing:", Id/binary>> => <<"token not readable on its chain yet">> } }
+                end
+        end
+    end, St, [P || P <- maps:get(<<"proposals">>, Info, []), is_map(P),
+        maps:get(<<"op">>, P, <<>>) =:= <<"add-token">>]).
+
+listing(Admin, St = #{ cfg := Cfg, opts := Opts }) ->
+    Chain = maps:get(<<"chain">>, Admin),
+    Token = maps:get(<<"token">>, Admin),
+    case maps:find(Chain, chains(Cfg)) of
+        error -> {refused, <<"this node does not run ", Chain/binary>>};
+        {ok, C = #{ <<"kind">> := Kind }} ->
+            Siblings = maps:get(sibling_infos, St, []),
+            Same = fun(T) -> token_key(Kind, T) =:= token_key(Kind, Token) end,
+            case {lists:member(not_yet, Siblings), lists:any(fun(I) ->
+                    lists:any(Same, maps:keys(as_map(maps:get(<<"tokens">>,
+                        as_map(maps:get(Chain, as_map(maps:get(<<"chains">>, I, #{})), #{})), #{}))))
+                    end, [I || I <- Siblings, is_map(I)])} of
+                {true, _} -> {error, sibling_family_unread};
+                {_, true} -> {refused, <<"another family lists this token on ", Chain/binary>>};
+                _ -> dev_bridge_attestor_listing:check(Kind, C, Admin, Opts)
+            end
+    end.
+
+%% An EVM address is one token in any case.
+token_key(<<"evm">>, Token) -> hb_util:to_lower(Token);
+token_key(_, Token) -> Token.
+
+%% Only an `add-token' this node read and found listable is authored,
+%% endorsed or signed for.
+listing_ok(#{ <<"op">> := <<"add-token">> } = P, #{ cfg := Cfg } = St) ->
+    Id = integer_to_binary(hb_util:int(maps:get(<<"id">>, P))),
+    maps:get({maps:get(<<"pusd">>, Cfg), Id}, maps:get(listings, St, #{}), none) =:= ok;
+listing_ok(_P, _St) -> true.
+
+%% @doc Each listed token's vault on its chain, read at most every
+%% `vault-interval-ms', beside what the root says that vault must hold
+%% (`locked', root atoms) for the status: a vault short of it is reported,
+%% never acted on.
+vault_readings(Info, St = #{ cfg := Cfg, opts := Opts }) ->
+    Now = os:system_time(millisecond),
+    case Now - maps:get(vaults_at, St, 0) >= cfg_ms(Cfg, <<"vault-interval-ms">>, 60000) of
+        false -> St;
+        true ->
+            Chains = chains(Cfg),
+            Denomination = hb_util:int(maps:get(<<"denomination">>, Info, 6)),
+            Rows = [vault_row(Name, Token, Row, maps:find(Name, Chains), Denomination, Opts)
+                || {Name, Ch} <- lists:sort(maps:to_list(as_map(maps:get(<<"chains">>, Info, #{})))),
+                   {Token, Row} <- lists:sort(maps:to_list(as_map(maps:get(<<"tokens">>, as_map(Ch), #{})))),
+                   is_map(Row)],
+            St#{ vaults => Rows, vaults_at => Now }
+    end.
+
+vault_row(Chain, Token, Row, Found, Denomination, Opts) ->
+    Locked = hb_util:int(maps:get(<<"locked">>, Row, 0)),
+    Shown = #{ <<"chain">> => Chain, <<"token">> => Token,
+        <<"symbol">> => maps:get(<<"symbol">>, Row, null), <<"locked">> => integer_to_binary(Locked) },
+    Read = case Found of
+        {ok, C = #{ <<"kind">> := Kind }} -> catch dev_bridge_attestor_listing:vault(Kind, C, Token, Opts);
+        error -> {error, not_run}
+    end,
+    case Read of
+        {ok, Units} when is_integer(Units) ->
+            Atoms = atoms(Units, hb_util:int(maps:get(<<"decimals">>, Row, Denomination)), Denomination),
+            Shown#{ <<"vault">> => integer_to_binary(Units), <<"vault-atoms">> => integer_to_binary(Atoms),
+                <<"short">> => Atoms < Locked };
+        _ -> Shown#{ <<"vault">> => null }
+    end.
+
+%% Token units as root atoms, rounded down: sub-atom dust is surplus.
+atoms(Units, Decimals, Denomination) when Decimals >= Denomination ->
+    Units div pow10(Decimals - Denomination);
+atoms(Units, Decimals, Denomination) -> Units * pow10(Denomination - Decimals).
+
+pow10(0) -> 1;
+pow10(N) -> 10 * pow10(N - 1).
+
+%% @doc Hand the pass's signatures to the request side, one row per family
+%% (the roots it answers to, then its signatures), replaced only when they
+%% change. Called by the loop after each pass.
+publish_chain_sigs(#{ fams := Fams }) ->
+    Rows = [{[maps:get(<<"pusd">>, Cfg), maps:get(<<"genesis">>, Cfg, maps:get(<<"pusd">>, Cfg))],
+        Me, maps:get(chain_sigs, F, #{})} || F = #{ cfg := Cfg, me := Me } <- Fams],
     case catch ets:lookup(?SERVED, chain_sigs) of
-        [{chain_sigs, {Me, Sigs}}] -> ok;
-        _ -> serve({chain_sigs, {Me, Sigs}})
+        [{chain_sigs, Rows}] -> ok;
+        _ -> serve({chain_sigs, Rows})
     end;
+publish_chain_sigs(St = #{ chain_sigs := _ }) -> publish_chain_sigs(#{ fams => [St] });
 publish_chain_sigs(_St) -> ok.
 
 %% @doc One row of what requests read: a table only the loop writes
@@ -1646,10 +1971,16 @@ serve(Row) ->
     end,
     true = ets:insert(?SERVED, Row).
 
-%% @doc A request's answer from the published row: nothing is signed for it.
-served_chain_sig({Kind, Id}) ->
+%% @doc A request's answer from the published row of the family `Root' names
+%% (`undefined': the first): nothing is signed for it.
+served_chain_sig({Kind, Id}, Root) ->
     try ets:lookup(?SERVED, chain_sigs) of
-        [{chain_sigs, {Me, Sigs}}] -> chain_sig_answer(Kind, Id, #{ me => Me, chain_sigs => Sigs });
+        [{chain_sigs, Rows}] ->
+            case [{Me, Sigs} || {Roots, Me, Sigs} <- Rows,
+                    Root =:= undefined orelse lists:member(Root, Roots)] of
+                [{Me, Sigs} | _] -> chain_sig_answer(Kind, Id, #{ me => Me, chain_sigs => Sigs });
+                [] -> {error, not_found}
+            end;
         [] -> {error, not_found}
     catch error:badarg -> {error, not_found}
     end.
@@ -2381,29 +2712,26 @@ resend_ms(Cfg) ->
 %% @doc This node's signature over one withdrawal's release on its chain, as
 %% 0x-hex. The chain's withdrawal id carries PUSD's namespace in the high word.
 withdrawal_signature(W, Epoch, Cfg, Keys, Namespace) ->
-    Chain = maps:get(<<"chain">>, W),
-    C = maps:get(Chain, Cfg),
+    C = #{ <<"kind">> := Kind } = chain(maps:get(<<"chain">>, W), Cfg),
     Root = maps:get(<<"pusd">>, Cfg),
     Id = (Namespace bsl 32) bor hb_util:int(maps:get(<<"id">>, W)),
     Token = maps:get(<<"token">>, W),
     To = maps:get(<<"to">>, W),
     Amount = maps:get(<<"amount">>, W),
-    Sig = case Chain of
-        <<"base">> ->
+    Key = chain_key(Kind, Keys),
+    Sig = case Kind of
+        <<"evm">> ->
             dev_bridge_attestor_sign:base_sign(
                 dev_bridge_attestor_sign:base_release(hb_util:int(maps:get(<<"chain-id">>, C)),
-                    maps:get(<<"contract">>, C), Root, Epoch, Id, Token, To, Amount),
-                maps:get(base, Keys));
+                    maps:get(<<"contract">>, C), Root, Epoch, Id, Token, To, Amount), Key);
         <<"solana">> ->
             dev_bridge_attestor_sign:ed25519_sign(
                 dev_bridge_attestor_sign:solana_release(maps:get(<<"program">>, C),
-                    Root, Epoch, Id, Token, To, Amount),
-                maps:get(solana, Keys));
+                    Root, Epoch, Id, Token, To, Amount), Key);
         <<"sui">> ->
             dev_bridge_attestor_sign:ed25519_sign(
                 dev_bridge_attestor_sign:sui_release(maps:get(<<"bridge">>, C),
-                    Root, Epoch, Id, Token, To, Amount),
-                maps:get(sui, Keys))
+                    Root, Epoch, Id, Token, To, Amount), Key)
     end,
     <<"0x", (dev_bridge_attestor_sign:hex(Sig))/binary>>.
 
@@ -2442,7 +2770,8 @@ admin_epoch(P) ->
 %% @doc Chain signatures carried by a majority-controlled administration vote.
 %% Each binds the admin nonce the root froze for that chain (`admin.nonces'):
 %% the chain accepts exactly its current nonce, once. A chain the decision
-%% names no nonce for is never signed.
+%% names no nonce for is never signed. `add-token' allows the token on its
+%% chain, `close-token' disallows it.
 admin_vote_tags(P, Cfg, Keys) ->
     Id = integer_to_binary(hb_util:int(maps:get(<<"id">>, P))),
     Epoch = admin_epoch(P),
@@ -2451,15 +2780,16 @@ admin_vote_tags(P, Cfg, Keys) ->
         <<"currentepoch">> => EpochText, <<"newepoch">> => EpochText },
     Admin = maps:get(<<"admin">>, P, #{}),
     case maps:get(<<"op">>, P) of
-        <<"add-token">> ->
+        Op when Op =:= <<"add-token">>; Op =:= <<"close-token">> ->
             Chain = maps:get(<<"chain">>, Admin),
             maps:merge(Base, admin_chain_signature(Chain, maps:get(<<"token">>, Admin),
-                Epoch, admin_nonce(Admin, Chain), Cfg, Keys, 1));
+                Epoch, admin_nonce(Admin, Chain), Cfg, Keys, 1, Op =:= <<"add-token">>));
         <<"unpause">> ->
             lists:foldl(fun(Chain, Acc) ->
-                maps:merge(Acc, admin_chain_signature(Chain, zero_token(Chain),
-                    Epoch, admin_nonce(Admin, Chain), Cfg, Keys, 2))
-            end, Base, [C || C <- [<<"base">>, <<"solana">>, <<"sui">>],
+                maps:merge(Acc, admin_chain_signature(Chain,
+                    zero_token(maps:get(<<"kind">>, chain(Chain, Cfg))),
+                    Epoch, admin_nonce(Admin, Chain), Cfg, Keys, 2, true))
+            end, Base, [C || C <- lists:sort(maps:keys(chains(Cfg))),
                 maps:is_key(C, maps:get(<<"nonces">>, Admin, #{}))]);
         _ -> Base
     end.
@@ -2471,39 +2801,32 @@ admin_nonce(Admin, Chain) ->
         N -> error({bad_admin_nonce, Chain, N})
     end.
 
-admin_chain_signature(<<"base">>, Token, Epoch, Nonce, Cfg, Keys, Action) ->
-    C = maps:get(<<"base">>, Cfg),
+%% One chain's admin signature, `<chain>sig', by its kind.
+admin_chain_signature(Chain, Token, Epoch, Nonce, Cfg, Keys, Action, Value) ->
+    C = #{ <<"kind">> := Kind } = chain(Chain, Cfg),
     Root = maps:get(<<"pusd">>, Cfg),
-    Sig = dev_bridge_attestor_sign:base_sign(
-        dev_bridge_attestor_sign:base_admin(
-            hb_util:int(maps:get(<<"chain-id">>, C)), maps:get(<<"contract">>, C),
-            Root, Epoch, Nonce, Action, Token, true),
-        maps:get(base, Keys)
-    ),
-    #{ <<"basesig">> => signature_hex(Sig) };
-admin_chain_signature(<<"solana">>, Token, Epoch, Nonce, Cfg, Keys, Action) ->
-    C = maps:get(<<"solana">>, Cfg),
-    Root = maps:get(<<"pusd">>, Cfg),
-    Sig = dev_bridge_attestor_sign:ed25519_sign(
-        dev_bridge_attestor_sign:solana_admin(
-            maps:get(<<"program">>, C), Root, Epoch, Nonce, Action, Token, true),
-        maps:get(solana, Keys)
-    ),
-    #{ <<"solanasig">> => signature_hex(Sig) };
-admin_chain_signature(<<"sui">>, Token, Epoch, Nonce, Cfg, Keys, Action) ->
-    C = maps:get(<<"sui">>, Cfg),
-    Root = maps:get(<<"pusd">>, Cfg),
-    Sig = dev_bridge_attestor_sign:ed25519_sign(
-        dev_bridge_attestor_sign:sui_admin(
-            maps:get(<<"bridge">>, C), Root, Epoch, Nonce, Action, Token, true),
-        maps:get(sui, Keys)
-    ),
-    #{ <<"suisig">> => signature_hex(Sig) }.
+    Key = chain_key(Kind, Keys),
+    Sig = case Kind of
+        <<"evm">> ->
+            dev_bridge_attestor_sign:base_sign(
+                dev_bridge_attestor_sign:base_admin(
+                    hb_util:int(maps:get(<<"chain-id">>, C)), maps:get(<<"contract">>, C),
+                    Root, Epoch, Nonce, Action, Token, Value), Key);
+        <<"solana">> ->
+            dev_bridge_attestor_sign:ed25519_sign(
+                dev_bridge_attestor_sign:solana_admin(
+                    maps:get(<<"program">>, C), Root, Epoch, Nonce, Action, Token, Value), Key);
+        <<"sui">> ->
+            dev_bridge_attestor_sign:ed25519_sign(
+                dev_bridge_attestor_sign:sui_admin(
+                    maps:get(<<"bridge">>, C), Root, Epoch, Nonce, Action, Token, Value), Key)
+    end,
+    #{ <<Chain/binary, "sig">> => signature_hex(Sig) }.
 
 signature_hex(Sig) ->
     <<"0x", (dev_bridge_attestor_sign:hex(Sig))/binary>>.
 
-zero_token(<<"base">>) -> <<"0x0000000000000000000000000000000000000000">>;
+zero_token(<<"evm">>) -> <<"0x0000000000000000000000000000000000000000">>;
 zero_token(<<"solana">>) -> <<"11111111111111111111111111111111">>;
 zero_token(<<"sui">>) -> <<>>.
 
@@ -2513,14 +2836,14 @@ zero_token(<<"sui">>) -> <<>>.
 %% administration action. A chain this node does not run is left out.
 proposal_signatures(#{ <<"kind">> := <<"admin">> } = P, Cfg, Keys) ->
     Tags = try admin_vote_tags(P, Cfg, Keys) catch _:_ -> #{} end,
-    maps:from_list([{Chain, V} || {K, Chain} <- [{<<"basesig">>, <<"base">>},
-        {<<"solanasig">>, <<"solana">>}, {<<"suisig">>, <<"sui">>}], V <- [maps:get(K, Tags, none)], V =/= none]);
+    maps:from_list([{Chain, V} || Chain <- maps:keys(chains(Cfg)),
+        V <- [maps:get(<<Chain/binary, "sig">>, Tags, none)], V =/= none]);
 proposal_signatures(#{ <<"op">> := <<"migrate">> } = P, Cfg, Keys) ->
     Epoch = migration_epoch(P),
     Root = maps:get(<<"pusd">>, Cfg),
     Successor = maps:get(<<"successor">>, P),
     per_chain(Cfg, #{
-        <<"base">> => fun(B) -> dev_bridge_attestor_sign:base_sign(
+        <<"evm">> => fun(B) -> dev_bridge_attestor_sign:base_sign(
             dev_bridge_attestor_sign:base_root(hb_util:int(maps:get(<<"chain-id">>, B)),
                 maps:get(<<"contract">>, B), Epoch, Root, Successor), maps:get(base, Keys)) end,
         <<"solana">> => fun(Sol) -> dev_bridge_attestor_sign:ed25519_sign(
@@ -2535,7 +2858,7 @@ proposal_signatures(P, Cfg, Keys) ->
     Root = maps:get(<<"pusd">>, Cfg),
     Field = fun(K) -> [maps:get(K, M) || M <- Set] end,
     per_chain(Cfg, #{
-        <<"base">> => fun(B) -> dev_bridge_attestor_sign:base_sign(
+        <<"evm">> => fun(B) -> dev_bridge_attestor_sign:base_sign(
             dev_bridge_attestor_sign:base_attestors(hb_util:int(maps:get(<<"chain-id">>, B)),
                 maps:get(<<"contract">>, B), Root, CurrentEpoch, NewEpoch,
                 Field(<<"base">>)), maps:get(base, Keys)) end,
@@ -2546,15 +2869,18 @@ proposal_signatures(P, Cfg, Keys) ->
             dev_bridge_attestor_sign:sui_attestors(maps:get(<<"bridge">>, Sui),
                 Root, CurrentEpoch, NewEpoch, Field(<<"sui">>)), maps:get(sui, Keys)) end}).
 
+%% Every chain the family runs, signed by its kind's signer.
 per_chain(Cfg, Signers) ->
     maps:from_list([{Chain, <<"0x", (dev_bridge_attestor_sign:hex(Sig))/binary>>}
-        || {Chain, Sign} <- maps:to_list(Signers), C <- [maps:get(Chain, Cfg, none)], C =/= none,
+        || {Chain, C = #{ <<"kind">> := Kind }} <- maps:to_list(chains(Cfg)),
+        Sign <- [maps:get(Kind, Signers)],
         Sig <- [try Sign(C) catch _:_ -> skip end], Sig =/= skip]).
 
 %%% Succession ----------------------------------------------------------------
 
 %% Move to the successor if it checks out; otherwise stay, say why, and keep
-%% attesting here (this PUSD still owes its pending withdrawals).
+%% attesting here (this PUSD still owes its pending withdrawals): then the
+%% answer is `{attest, ...}' with the reason (`reported/2').
 follow(Succ, Info, View, St = #{ cfg := Cfg }) ->
     Here = maps:get(<<"pusd">>, Cfg),
     Next = case view(Succ, St) of
@@ -2567,10 +2893,9 @@ follow(Succ, Info, View, St = #{ cfg := Cfg }) ->
             save_follow(Cfg2),
             ?event(bridge, {followed, {from, Here}, {to, Succ}}),
             St#{ cfg := Cfg2, deposits := #{}, releases := #{}, sent := #{}, namespace := 0,
-                last_pass := os:system_time(millisecond), last_error := null };
+                last_pass := os:system_time(millisecond), last_error := null, vaults => [] };
         {false, Why} ->
-            St2 = attest(Info, View, St),
-            St2#{ last_error := <<"not following ", Succ/binary, ": ", Why/binary>> }
+            {attest, Info, View, St#{ follow_error => <<"not following ", Succ/binary, ": ", Why/binary>> }}
     end.
 
 %% @doc Does `Next' (the successor's bridgeinfo) carry on from `Info' (the
@@ -2598,7 +2923,8 @@ follow_file(Cfg) -> maps:get(<<"follow-file">>, Cfg, <<"bridge-follow.json">>).
 %% the loop at start.
 rpc_files(Cfg) ->
     maps:map(
-        fun(_Chain, #{ <<"rpc-file">> := File } = C) ->
+        fun(<<"chains">>, Chains) when is_map(Chains) -> rpc_files(Chains);
+           (_Chain, #{ <<"rpc-file">> := File } = C) ->
                 {ok, Url} = file:read_file(File),
                 C#{ <<"rpc">> => string:trim(Url) };
            (_Key, Value) -> Value
@@ -2849,21 +3175,25 @@ rpc_hosts(Cfg) ->
             _ -> null
         end
     end,
-    Rpc = fun(Chain, Key, Default) ->
-        case maps:get(Chain, Cfg, undefined) of
-            C when is_map(C) -> [{Chain, Host(maps:get(Key, C, Default))}];
-            _ -> []
-        end
+    Rpc = fun(#{ <<"kind">> := <<"sui">> } = C) -> maps:get(<<"graphql">>, C, <<"https://graphql.mainnet.sui.io/graphql">>);
+             (C) -> maps:get(<<"rpc">>, C, null)
     end,
-    maps:from_list(Rpc(<<"base">>, <<"rpc">>, null) ++ Rpc(<<"solana">>, <<"rpc">>, null)
-        ++ Rpc(<<"sui">>, <<"graphql">>, <<"https://graphql.mainnet.sui.io/graphql">>)
+    maps:from_list([{Chain, Host(Rpc(C))} || {Chain, C} <- maps:to_list(chains(Cfg))]
         ++ [{<<"scheduler-url">>, Host(N)} || N <- [maps:get(<<"scheduler-url">>, Cfg, undefined)],
             N =/= undefined]).
 
+%% The loop's status is its first family's, as it always was, and every
+%% family's beside it.
+status_view(#{ fams := [First | _] = Fams }) ->
+    (status_view(First))#{ <<"families">> => [status_view(F) || F <- Fams] };
 status_view(St) ->
     #{
         <<"ao">> => maps:get(me, St),
         <<"pusd">> => maps:get(<<"pusd">>, maps:get(cfg, St)),
+        <<"family">> => maps:get(<<"family">>, maps:get(cfg, St), null),
+        <<"vaults">> => maps:get(vaults, St, []),
+        <<"listings">> => [#{ <<"proposal">> => Id, <<"verdict">> => case V of ok -> <<"ok">>; {refused, Why} -> Why end }
+            || {{_, Id}, V} <- lists:sort(maps:to_list(maps:get(listings, St, #{})))],
         <<"member">> => maps:get(member, St),
         <<"cursors">> => maps:get(cursors, St),
         <<"waiting-deposits">> => maps:size(maps:get(deposits, St)),
@@ -2879,6 +3209,262 @@ status_view(St) ->
     }.
 
 %%% Tests ---------------------------------------------------------------------
+
+%% A legacy shaped config, as the live nodes run it.
+-define(LEGACY, #{ <<"pusd">> => <<"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo">>,
+    <<"scheduler-url">> => <<"https://hyperbeam.example">>, <<"interval">> => 120000,
+    <<"keys-file">> => <<"/k/bridge-keys.json">>, <<"state-file">> => <<"/k/bridge-state.json">>,
+    <<"follow-file">> => <<"/k/bridge-follow.json">>,
+    <<"fast-ledgers">> => #{ <<"ledger1">> => #{ <<"node">> => <<"https://l1.example">> } },
+    <<"base">> => #{ <<"rpc">> => <<"https://base.example/v2/KEY">>, <<"chain-id">> => 8453,
+        <<"contract">> => <<"0x1111111111111111111111111111111111111111">>, <<"from-block">> => 5 },
+    <<"solana">> => #{ <<"rpc">> => <<"https://sol.example">>,
+        <<"program">> => <<"98HwxH5HhiosRX5VDMR4NW1uxL4wrndjF46p6XE58UVZ">> },
+    <<"sui">> => #{ <<"package">> => <<"0xa77c">>,
+        <<"bridge">> => <<"0x034401905bebdf8c04f3cd5f04f442a39372c8dc321c29edfb4f9cb30b23ab96">> } }).
+
+%% The same node, written as one unnamed family over shared chains.
+one_family() ->
+    L = ?LEGACY,
+    Shared = maps:without([<<"pusd">>, <<"base">>, <<"solana">>, <<"sui">>, <<"fast-ledgers">>], L),
+    Shared#{
+        <<"chains">> => #{ <<"base">> => #{ <<"kind">> => <<"evm">>, <<"chain-id">> => 8453,
+            <<"rpc">> => <<"https://base.example/v2/KEY">> },
+            <<"solana">> => #{ <<"rpc">> => <<"https://sol.example">> }, <<"sui">> => #{} },
+        <<"families">> => [#{ <<"root">> => maps:get(<<"pusd">>, L),
+            <<"fast-ledgers">> => maps:get(<<"fast-ledgers">>, L),
+            <<"chains">> => #{
+                <<"base">> => #{ <<"contract">> => <<"0x1111111111111111111111111111111111111111">>,
+                    <<"from-block">> => 5 },
+                <<"solana">> => #{ <<"program">> => <<"98HwxH5HhiosRX5VDMR4NW1uxL4wrndjF46p6XE58UVZ">> },
+                <<"sui">> => #{ <<"package">> => <<"0xa77c">>, <<"bridge">> =>
+                    <<"0x034401905bebdf8c04f3cd5f04f442a39372c8dc321c29edfb4f9cb30b23ab96">> } } }] }.
+
+%% The hard compatibility rule: a config without `families' is exactly one
+%% family, itself; and the same node written as one family signs, files,
+%% scans and reports exactly what it did.
+one_family_is_today_test() ->
+    ?assertEqual([?LEGACY], families(?LEGACY)),
+    [Fam] = families(one_family()),
+    [Legacy] = families(?LEGACY),
+    Keys = #{ base => binary:copy(<<1>>, 32), solana => binary:copy(<<2>>, 32), sui => binary:copy(<<3>>, 32) },
+    Same = fun(F) -> ?assertEqual(F(Legacy), F(Fam)) end,
+    Same(fun chains/1),
+    Same(fun rpc_hosts/1),
+    Same(fun(C) -> maps:with([<<"pusd">>, <<"scheduler-url">>, <<"state-file">>, <<"follow-file">>,
+        <<"keys-file">>, <<"fast-ledgers">>, <<"interval">>], C) end),
+    Root = maps:get(<<"pusd">>, Legacy),
+    B58 = fun(Byte) -> dev_bridge_attestor_sign:base58_encode(binary:copy(<<Byte>>, 32)) end,
+    Withdrawals = [
+        #{ <<"id">> => <<"3">>, <<"chain">> => <<"base">>, <<"token">> => <<"0x2222222222222222222222222222222222222222">>,
+            <<"to">> => <<"0x3333333333333333333333333333333333333333">>, <<"amount">> => <<"7">> },
+        #{ <<"id">> => <<"4">>, <<"chain">> => <<"solana">>, <<"token">> => B58(4), <<"to">> => B58(5), <<"amount">> => <<"8">> },
+        #{ <<"id">> => <<"5">>, <<"chain">> => <<"sui">>, <<"token">> => <<"0x2::sui::SUI">>,
+            <<"to">> => <<"0x000000000000000000000000000000000000000000000000000000000000000d">>, <<"amount">> => <<"9">> }],
+    [Same(fun(C) -> withdrawal_signature(W, 2, C, Keys, 1) end) || W <- Withdrawals],
+    % Today's bytes, not merely today's code: the Base release is the vector
+    % `dev_bridge_attestor_sign' pins.
+    ?assertEqual(<<"0x", (dev_bridge_attestor_sign:hex(dev_bridge_attestor_sign:base_sign(
+        dev_bridge_attestor_sign:base_release(8453, <<"0x1111111111111111111111111111111111111111">>,
+            Root, 2, (1 bsl 32) bor 3, <<"0x2222222222222222222222222222222222222222">>,
+            <<"0x3333333333333333333333333333333333333333">>, <<"7">>), maps:get(base, Keys))))/binary>>,
+        withdrawal_signature(hd(Withdrawals), 2, Fam, Keys, 1)),
+    Admin = fun(Op, Extra) -> #{ <<"id">> => 9, <<"kind">> => <<"admin">>, <<"op">> => Op, <<"status">> => <<"applied">>,
+        <<"priorEpoch">> => 4, <<"currentEpoch">> => 4, <<"newEpoch">> => 4, <<"epoch">> => 4,
+        <<"admin">> => Extra } end,
+    Proposals = [
+        Admin(<<"add-token">>, #{ <<"chain">> => <<"base">>, <<"token">> => <<"0x2222222222222222222222222222222222222222">>,
+            <<"nonces">> => #{ <<"base">> => 7 } }),
+        Admin(<<"add-token">>, #{ <<"chain">> => <<"sui">>, <<"token">> => <<"0x2::sui::SUI">>,
+            <<"nonces">> => #{ <<"sui">> => 7 } }),
+        Admin(<<"unpause">>, #{ <<"nonces">> => #{ <<"base">> => 1, <<"solana">> => 2, <<"sui">> => 3 } }),
+        #{ <<"id">> => 10, <<"op">> => <<"migrate">>, <<"successor">> => <<"u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s">>,
+            <<"priorEpoch">> => 4, <<"currentEpoch">> => 4, <<"newEpoch">> => 4 },
+        #{ <<"id">> => 11, <<"op">> => <<"add">>, <<"priorEpoch">> => 4, <<"currentEpoch">> => 4, <<"newEpoch">> => 5,
+            <<"set">> => [#{ <<"base">> => <<"0x4444444444444444444444444444444444444444">>,
+                <<"solana">> => B58(6), <<"sui">> => <<"0x0606060606060606060606060606060606060606060606060606060606060606">> }] }],
+    [Same(fun(C) -> proposal_signatures(P, C, Keys) end) || P <- Proposals],
+    [?assertEqual(3, map_size(proposal_signatures(P, Fam, Keys))) || P <- tl(tl(Proposals))],
+    [Same(fun(C) -> admin_vote_tags(P, C, Keys) end) || P <- lists:sublist(Proposals, 3)],
+    ?assertMatch(#{ <<"basesig">> := _ }, admin_vote_tags(hd(Proposals), Fam, Keys)).
+
+%% Families: each its own root and files, chain settings merged over the
+%% shared ones; two families never share a root or a file.
+families_config_test() ->
+    Cfg = #{ <<"scheduler-url">> => <<"s">>, <<"state-file">> => <<"/k/bridge-state.json">>,
+        <<"chains">> => #{ <<"base">> => #{ <<"rpc">> => <<"https://b">>, <<"chain-id">> => 8453 },
+            <<"ethereum">> => #{ <<"rpc">> => <<"https://e">>, <<"chain-id">> => 1 } },
+        <<"families">> => [
+            #{ <<"root">> => <<"pusd">>, <<"chains">> => #{ <<"base">> => #{ <<"contract">> => <<"0xa">> } } },
+            #{ <<"root">> => <<"peth">>, <<"name">> => <<"peth">>, <<"scheduler-url">> => <<"s2">>,
+                <<"chains">> => #{ <<"base">> => #{ <<"contract">> => <<"0xb">> },
+                    <<"ethereum">> => #{ <<"contract">> => <<"0xc">> } } }] },
+    [Pusd, Peth] = families(Cfg),
+    ?assertMatch(#{ <<"pusd">> := <<"pusd">>, <<"scheduler-url">> := <<"s">>,
+        <<"state-file">> := <<"/k/bridge-state.json">>, <<"follow-file">> := <<"bridge-follow.json">> }, Pusd),
+    ?assertMatch(#{ <<"pusd">> := <<"peth">>, <<"scheduler-url">> := <<"s2">>, <<"family">> := <<"peth">>,
+        <<"state-file">> := <<"/k/bridge-state-peth.json">>, <<"follow-file">> := <<"bridge-follow-peth.json">> }, Peth),
+    ?assertEqual([<<"base">>], maps:keys(chains(Pusd))),
+    ?assertMatch(#{ <<"base">> := #{ <<"kind">> := <<"evm">>, <<"rpc">> := <<"https://b">>, <<"contract">> := <<"0xb">> },
+        <<"ethereum">> := #{ <<"kind">> := <<"evm">>, <<"chain-id">> := 1, <<"contract">> := <<"0xc">> } }, chains(Peth)),
+    ?assertMatch(#{ <<"ethereum">> := <<"e">>, <<"base">> := <<"b">> }, rpc_hosts(Peth)),
+    Two = fun(Fs) -> Cfg#{ <<"families">> => Fs } end,
+    ?assertError(_, families(Two([#{ <<"root">> => <<"a">> }, #{ <<"root">> => <<"b">> }]))),
+    ?assertError(_, families(Two([#{ <<"root">> => <<"a">>, <<"name">> => <<"x">> },
+        #{ <<"root">> => <<"a">>, <<"name">> => <<"y">> }]))),
+    ?assertError(_, families(Two([#{ <<"root">> => <<"a">>, <<"name">> => <<"../x">> }]))),
+    ?assertError({unknown_chain_kind, _, _}, families(Two([#{ <<"root">> => <<"a">>,
+        <<"chains">> => #{ <<"aptos">> => #{} } }]))).
+
+%% Chains by kind: Ethereum signs as an EVM chain with its own chain id and
+%% contract, under the member's one EVM key, and its admin signature is
+%% `ethereumsig'. `close-token' signs the allow-token action with false.
+chains_by_kind_test() ->
+    Root = <<"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo">>,
+    Eth = <<"0x5555555555555555555555555555555555555555">>,
+    Cfg = #{ <<"pusd">> => Root, <<"chains">> => #{
+        <<"base">> => #{ <<"chain-id">> => 8453, <<"contract">> => <<"0x1111111111111111111111111111111111111111">> },
+        <<"ethereum">> => #{ <<"chain-id">> => 1, <<"contract">> => Eth } } },
+    Keys = #{ base => binary:copy(<<1>>, 32) },
+    Token = <<"0x2222222222222222222222222222222222222222">>,
+    To = <<"0x3333333333333333333333333333333333333333">>,
+    W = #{ <<"id">> => <<"3">>, <<"chain">> => <<"ethereum">>, <<"token">> => Token, <<"to">> => To, <<"amount">> => <<"7">> },
+    Hex = fun(Sig) -> <<"0x", (dev_bridge_attestor_sign:hex(Sig))/binary>> end,
+    Sign = fun(Inner) -> Hex(dev_bridge_attestor_sign:base_sign(Inner, maps:get(base, Keys))) end,
+    ?assertEqual(Sign(dev_bridge_attestor_sign:base_release(1, Eth, Root, 2, 3, Token, To, <<"7">>)),
+        withdrawal_signature(W, 2, Cfg, Keys, 0)),
+    ?assertNotEqual(withdrawal_signature(W, 2, Cfg, Keys, 0),
+        withdrawal_signature(W#{ <<"chain">> => <<"base">> }, 2, Cfg, Keys, 0)),
+    Admin = fun(Op) -> #{ <<"id">> => 9, <<"kind">> => <<"admin">>, <<"op">> => Op,
+        <<"priorEpoch">> => 4, <<"currentEpoch">> => 4, <<"newEpoch">> => 4, <<"epoch">> => 4,
+        <<"admin">> => #{ <<"chain">> => <<"ethereum">>, <<"token">> => Token,
+            <<"nonces">> => #{ <<"ethereum">> => 7 } } } end,
+    ?assertMatch(#{ <<"ethereumsig">> := _ }, admin_vote_tags(Admin(<<"add-token">>), Cfg, Keys)),
+    ?assertEqual(Sign(dev_bridge_attestor_sign:base_admin(1, Eth, Root, 4, 7, 1, Token, false)),
+        maps:get(<<"ethereumsig">>, admin_vote_tags(Admin(<<"close-token">>), Cfg, Keys))),
+    ?assertEqual(#{ <<"ethereum">> => Sign(dev_bridge_attestor_sign:base_admin(1, Eth, Root, 4, 7, 1, Token, true)) },
+        proposal_signatures(Admin(<<"add-token">>), Cfg, Keys)),
+    Unpause = (Admin(<<"unpause">>))#{ <<"admin">> => #{ <<"nonces">> => #{ <<"base">> => 1, <<"ethereum">> => 2 } } },
+    ?assertEqual([<<"base">>, <<"ethereum">>], lists:sort(maps:keys(proposal_signatures(Unpause, Cfg, Keys)))),
+    Set = #{ <<"id">> => 11, <<"op">> => <<"add">>, <<"priorEpoch">> => 4, <<"currentEpoch">> => 4, <<"newEpoch">> => 5,
+        <<"set">> => [#{ <<"base">> => <<"0x4444444444444444444444444444444444444444">> }] },
+    ?assertEqual(Hex(dev_bridge_attestor_sign:base_sign(dev_bridge_attestor_sign:base_attestors(1, Eth, Root, 4, 5,
+        [<<"0x4444444444444444444444444444444444444444">>]), maps:get(base, Keys))),
+        maps:get(<<"ethereum">>, proposal_signatures(Set, Cfg, Keys))).
+
+%% One `eth_getLogs' per window for every family at a cursor, each family
+%% handed its own contract's events and the cursor the windows reached.
+shared_evm_scan_test() ->
+    C = fun(Contract) -> #{ <<"contract">> => Contract, <<"log-range">> => 10 } end,
+    Same = [{pusd, C(<<"0xAAAA">>), 99}, {peth, C(<<"0xbbbb">>), 99}],
+    Calls = ets:new(calls, [public, bag]),
+    Scan = fun(Cfg, F, T) ->
+        ets:insert(Calls, {call, maps:get(<<"contract">>, Cfg), F, T}),
+        {ok, [#{ kind => deposit, chain => <<"base">>, nonce => F, contract => <<"0xaaaa">> },
+              #{ kind => deposit, chain => <<"base">>, nonce => T, contract => <<"0xbbbb">> },
+              #{ kind => deposit, chain => <<"base">>, nonce => 0, contract => <<"0xcccc">> }]}
+    end,
+    ?assertEqual([{pusd, {ok, [#{ kind => deposit, chain => <<"base">>, nonce => 100, contract => <<"0xaaaa">> },
+                              #{ kind => deposit, chain => <<"base">>, nonce => 110, contract => <<"0xaaaa">> }], 115}},
+                  {peth, {ok, [#{ kind => deposit, chain => <<"base">>, nonce => 109, contract => <<"0xbbbb">> },
+                               #{ kind => deposit, chain => <<"base">>, nonce => 115, contract => <<"0xbbbb">> }], 115}}],
+        scan_evm(100, Same, 115, Scan)),
+    ?assertEqual([{call, [<<"0xaaaa">>, <<"0xbbbb">>], 100, 109}, {call, [<<"0xaaaa">>, <<"0xbbbb">>], 110, 115}],
+        lists:sort(ets:lookup(Calls, call))),
+    % Nothing new to read: each family keeps its own cursor.
+    ?assertEqual([{pusd, {ok, [], undefined}}], scan_evm(116, [{pusd, C(<<"0xaaaa">>), undefined}], 115, Scan)),
+    % Families at another cursor scan apart; non-EVM chains scan alone.
+    ?assertEqual({evm, <<"base">>, <<"https://b">>}, group(<<"base">>, #{ <<"kind">> => <<"evm">>, <<"rpc">> => <<"https://b">> }, x)),
+    ?assertEqual({<<"sui">>, <<"sui">>, x}, group(<<"sui">>, #{ <<"kind">> => <<"sui">> }, x)).
+
+%% An `add-token' is authored, endorsed and signed only on this node's own
+%% `ok' listing verdict; a token another family lists, or a chain this node
+%% does not run, is refused without asking the chain.
+listing_gate_test() ->
+    Me = <<"me">>,
+    Root = <<"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo">>,
+    P = #{ <<"id">> => 9, <<"kind">> => <<"admin">>, <<"op">> => <<"add-token">>, <<"status">> => <<"open">>,
+        <<"approvals">> => #{ Me => true },
+        <<"admin">> => #{ <<"chain">> => <<"base">>, <<"token">> => <<"0x2222222222222222222222222222222222222222">>,
+            <<"decimals">> => 6, <<"nonces">> => #{ <<"base">> => 7 } } },
+    Info = #{ <<"proposals">> => [P] },
+    Cfg = #{ <<"pusd">> => Root, <<"base">> => #{ <<"chain-id">> => 8453 } },
+    St = #{ me => Me, cfg => Cfg, opts => #{} },
+    Other = #{ <<"chains">> => #{ <<"base">> => #{ <<"tokens">> =>
+        #{ <<"0x2222222222222222222222222222222222222222">> => #{} } } } },
+    % Another family lists it: refused, and nothing is authored.
+    Refused = check_listings(Info, St#{ sibling_infos => [Other] }),
+    ?assertMatch(#{ {Root, <<"9">>} := {refused, _} }, maps:get(listings, Refused)),
+    ?assertEqual([], maps:get(committee, apply_proposals(Info, Refused), [])),
+    % A sibling with no verified root yet: no verdict, the proposal waits.
+    Waiting = check_listings(Info, St#{ sibling_infos => [not_yet] }),
+    ?assertEqual(#{}, maps:get(listings, Waiting, #{})),
+    ?assertMatch(#{ <<"listing:9">> := _ }, maps:get(skipped, Waiting)),
+    % A chain this node does not run: refused.
+    NoChain = check_listings(Info#{ <<"proposals">> => [P#{ <<"admin">> =>
+        (maps:get(<<"admin">>, P))#{ <<"chain">> => <<"ethereum">> } }] }, St),
+    ?assertMatch(#{ {Root, <<"9">>} := {refused, <<"this node does not run ethereum">>} }, maps:get(listings, NoChain)),
+    % Its own `ok': the apply is planned, and an applied one is signed.
+    Ok = St#{ listings => #{ {Root, <<"9">>} => ok } },
+    ?assertMatch([{<<"apply:9">>, _}], maps:get(committee, apply_proposals(Info, Ok))),
+    ?assertEqual(Ok, check_listings(Info, Ok)),
+    ?assert(listing_ok(P, Ok)),
+    ?assertNot(listing_ok(P, Refused)),
+    ?assert(listing_ok(P#{ <<"op">> => <<"unpause">> }, St)).
+
+%% Each family's chain signatures are served under its own root; no root
+%% asked is the first family.
+served_by_family_test() ->
+    stop_loop(),
+    Fam = fun(Root, Sigs) -> #{ me => <<"me">>, cfg => #{ <<"pusd">> => Root, <<"genesis">> => <<"g-", Root/binary>> },
+        chain_sigs => #{ withdrawal => Sigs, proposal => #{} } } end,
+    Parent = self(),
+    Owner = spawn(fun() ->
+        publish_chain_sigs(#{ fams => [Fam(<<"pusd">>, #{ <<"1">> => <<"0xa">> }), Fam(<<"peth">>, #{ <<"1">> => <<"0xb">> })] }),
+        Parent ! served, receive stop -> ok end end),
+    receive served -> ok after 2000 -> error(not_served) end,
+    try
+        Sig = fun(Root) -> case served_chain_sig({withdrawal, <<"1">>}, Root) of
+            {ok, #{ <<"sig">> := S }} -> S; E -> E end end,
+        ?assertEqual(<<"0xa">>, Sig(undefined)),
+        ?assertEqual(<<"0xa">>, Sig(<<"pusd">>)),
+        ?assertEqual(<<"0xb">>, Sig(<<"peth">>)),
+        ?assertEqual(<<"0xb">>, Sig(<<"g-peth">>)),
+        ?assertEqual({error, not_found}, Sig(<<"pbtc">>))
+    after
+        Owner ! stop
+    end.
+
+%% The live Base bridge, two families at one cursor: one `eth_getLogs' over
+%% both contracts through evm-rpc, the deposit handed to the family whose
+%% contract emitted it (block 63595888, read 2026-11-28). Only when
+%% `BRIDGE_LIVE_BASE_RPC' names an RPC.
+live_shared_evm_scan_test_() ->
+    case os:getenv("BRIDGE_LIVE_BASE_RPC") of
+        false -> [];
+        Rpc -> {timeout, 60, fun() ->
+            hb:init(),
+            C = fun(Contract) -> #{ <<"rpc">> => list_to_binary(Rpc), <<"name">> => <<"base">>,
+                <<"contract">> => Contract, <<"log-range">> => 20 } end,
+            Bridge = <<"0x00394954EE2B1EDA0467AD0199C7A6F686CB2A36">>,
+            Scan = fun(Cfg, F, T) -> dev_bridge_attestor_chains:base_scan(Cfg, F, T, #{}) end,
+            [{pusd, {ok, Pusd, To}}, {peth, {ok, Peth, To}}] = scan_evm(63595880,
+                [{pusd, C(Bridge), 63595879}, {peth, C(<<"0xe498e532e96fa34cf3c094357fd3e64e6dc4d4a6">>), 63595879}],
+                63595899, Scan),
+            ?assertEqual(63595899, To),
+            ?assertMatch([#{ kind := deposit, chain := <<"base">>, contract := <<"0x00394954ee2b1eda0467ad0199c7a6f686cb2a36">> } | _], Pusd),
+            ?assertEqual([], Peth)
+        end}
+    end.
+
+%% A vault's balance in root atoms, beside what the root says it must hold.
+vault_row_test() ->
+    ?assertEqual(1234, atoms(1234, 6, 6)),
+    ?assertEqual(1, atoms(1999999999999, 18, 6)),
+    ?assertEqual(5000, atoms(5, 6, 9)),
+    Row = #{ <<"symbol">> => <<"TEST-DAI">>, <<"decimals">> => 18, <<"locked">> => <<"3">> },
+    ?assertMatch(#{ <<"vault">> := null, <<"locked">> := <<"3">> },
+        vault_row(<<"base">>, <<"0xd">>, Row, error, 6, #{})).
 
 rpc_files_test() ->
     File = <<"/tmp/bridge-rpc-files-test.txt">>,
@@ -3586,9 +4172,9 @@ start_ignores_request_config_test() ->
 %% others still scan, and its cursor stays where it was.
 scan_isolates_a_crashing_chain_test() ->
     Cursors = #{ <<"base">> => 7 },
-    ?assertEqual({[], Cursors}, scan(#{ <<"base">> => #{} }, Cursors, #{})),
-    ?assertEqual({[], Cursors},
-        scan(#{ <<"base">> => #{ <<"rpc">> => 1 } }, Cursors, #{})).
+    Scan = fun(Cfg) -> maps:get(f, scan_families([{f, Cfg, Cursors}], #{})) end,
+    ?assertEqual({[], Cursors}, Scan(#{ <<"base">> => #{} })),
+    ?assertEqual({[], Cursors}, Scan(#{ <<"base">> => #{ <<"rpc">> => 1 } })).
 
 %% A failed pass shows and logs no URL (RPC URLs carry API keys) and no
 %% call arguments, only class, reason and where.
