@@ -572,6 +572,25 @@ the numbers below with the reason they moved.
    `arweave-resend-ms`, `base`, `solana`, `sui`). Endpoints moved to
    `/~bridge-attestor@1.0/{keys,status,nudge}`.
 
+   Families (feat/bridge-families, 2026-11-28; paralith-mono
+   docs/plans/BRIDGE_MULTI_ASSET.md phase 3): `bridge.families` lists roots
+   (PUSD, PETH, PBTC), each `{root, name, chains, fast-ledgers, ...}` over
+   the shared `bridge.chains` (`{Name: {kind, chain-id, rpc | rpc-file}}`).
+   Every family runs the whole pass on its own state and files (`-<name>`
+   before the extension; an unnamed family keeps the top-level names). A
+   config without `families` is exactly one family, itself. Chains have a
+   kind (`evm`, `solana`, `sui`) and every scan and signer dispatches on it;
+   `ethereum` is `evm`, signed by the member's `base` key, admin tag
+   `ethereumsig`. EVM families at one cursor share each `eth_getLogs`, so
+   `evm-rpc@1.0` now returns every event's `address` and must ship in the
+   same build. An `add-token` is authored, endorsed and chain-signed only
+   after this node's own listing check (`dev_bridge_attestor_listing`):
+   decimals equal the chain's, no taxing or freezing Solana extension, no
+   freeze authority or Sui regulated coin unless `accept` names it, and no
+   other family listing that token there. `close-token` signs
+   allow_token(false). `status` adds `families`, per-family `vaults` and
+   `listings`, and every chain's RPC host; `chain-sig` takes `root=`.
+
    Tests (`hb-v11-dev`, `--module=dev_bridge_attestor,
    dev_bridge_attestor_sign,dev_bridge_attestor_chains,dev_evm_rpc`): 39/39,
    twice. They include a stand-in PUSD on lua-patch@1.0 (one pass reads its
