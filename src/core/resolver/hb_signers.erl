@@ -126,7 +126,7 @@ addr(W) -> hb_util:human_id(ar_wallet:to_address(W)).
 signed_message_key_is_known_test() ->
     Opts = #{ <<"store">> => [hb_test_utils:test_store(hb_store_lmdb)] },
     W = ar_wallet:new(),
-    Msg = hb_message:commit(#{ <<"action">> => <<"Transfer">> }, #{ priv_wallet => W }),
+    Msg = hb_message:commit(#{ <<"action">> => <<"Transfer">> }, #{ <<"priv-wallet">> => W }),
     ok = note(Msg, Opts),
     ?assert(known(addr(W), Opts)),
     ?assertNot(known(hb_message:id(Msg, all, Opts), Opts)),
