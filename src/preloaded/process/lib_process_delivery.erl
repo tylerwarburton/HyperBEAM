@@ -581,15 +581,20 @@ early_wake(State = #{ proc_id := ProcID }) ->
             lists:foldl(fun(Slot, S) -> early_wake(Slot, S) end, State, waiting_slots(ProcID))
     end.
 
-early_wake(Slot, State = #{ proc_id := ProcID, slots := Slots, entries := Entries, targets := Targets }) ->
+early_wake(Slot, State = #{ proc_id := ProcID, slots := Slots, entries := Entries, targets := Targets,
+        opts := Opts }) ->
     case gb_trees:lookup(Slot, Slots) of
         {value, #{ receipts := Receipts, left := Left }} when Left > 0 ->
             Remaining = [ {Key, Target} || {{S, Key}, #{ target := Target }} <- maps:to_list(Entries), S =:= Slot ],
+            % A target not asked about yet waits on its lookup too, unless this
+            % node holds it: queued behind the deliverer's lookup places, it
+            % has no entry in `targets' at all.
             LookingUp =
                 fun({_, Target}) ->
                     case maps:get(Target, Targets, undefined) of
                         {looking, _} -> true;
                         {waiting, _} -> true;
+                        undefined -> not held_locally(Target, Opts);
                         _ -> false
                     end
                 end,
@@ -604,6 +609,14 @@ early_wake(Slot, State = #{ proc_id := ProcID, slots := Slots, entries := Entrie
                 false -> State
             end;
         _ -> State
+    end.
+
+%% Whether this node's local stores hold `Target' (a process it can deliver to
+%% without asking a gateway), as `target_process/2' reads it first.
+held_locally(Target, Opts) ->
+    case hb_cache:read(Target, hb_store:scope(Opts, local)) of
+        {ok, _} -> true;
+        _ -> false
     end.
 
 %% The slots of `ProcID' a caller is waiting on (`await_delivered/3').
@@ -2010,11 +2023,12 @@ early_wake_answers_a_slot_left_with_lookups_test() ->
     Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Peer = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Delivered = #{ <<"status">> => <<"delivered">> },
+    Opts = #{ <<"store">> => hb_test_utils:test_store(hb_store_lmdb) },
     State = fun(TargetState) ->
-        #{ proc_id => ProcID,
+        #{ proc_id => ProcID, opts => Opts,
            slots => gb_trees:insert(5, #{ receipts => #{ <<"1">> => Delivered }, left => 1 }, gb_trees:empty()),
            entries => #{ {5, <<"debit-notice">>} => #{ target => Wallet } },
-           targets => #{ Wallet => TargetState } }
+           targets => case TargetState of none -> #{}; _ -> #{ Wallet => TargetState } end }
     end,
     ensure_table(?WAITERS, ordered_set),
     Ref = make_ref(),
@@ -2032,7 +2046,17 @@ early_wake_answers_a_slot_left_with_lookups_test() ->
                 maps:get(<<"debit-notice">>, Receipts))
     after 1000 -> erlang:error(not_answered)
     end,
-    ?assertEqual([], waiting_slots(ProcID)).
+    ?assertEqual([], waiting_slots(ProcID)),
+    % A target not asked about yet, that this node does not hold, waits on its
+    % lookup as well: answered too.
+    Ref2 = make_ref(),
+    ets:insert(?WAITERS, {{ProcID, 5, Ref2}, self()}),
+    early_wake(5, State(none)),
+    receive
+        {delivered, Ref2, Receipts2} ->
+            ?assertMatch(#{ <<"status">> := <<"pending">> }, maps:get(<<"debit-notice">>, Receipts2))
+    after 1000 -> erlang:error(not_answered_unasked)
+    end.
 
 %% @doc Receipts stored before outbox_entries skipped `commitments' carry a
 %% `no_target' receipt under that key; reading them drops it and keeps the rest.
