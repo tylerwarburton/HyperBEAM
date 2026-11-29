@@ -61,6 +61,9 @@ read(BaseStoreOpts, #{ <<"read">> := Key }, NodeOpts) ->
                                     {error, not_found};
                                 false ->
                                     ?event(gateway, {read_unavailable, {key, ID}}),
+                                    % Instrumented (RC4d): the shape behind an
+                                    % unavailable read, at most one line a second.
+                                    log_unavailable(ID, Reason),
                                     {error, gateway_unavailable}
                             end;
                         {ok, Message} ->
@@ -101,6 +104,29 @@ is_miss({no_viable_route, _, _}) -> true;
 is_miss({no_viable_responses, Responses = [_ | _]}) ->
     lists:all(fun({ok, Res}) -> is_map(Res); (_) -> false end, Responses);
 is_miss(_) -> false.
+
+%% Instrumented (RC4d): one warning a second at most with the reason an ID read
+%% was reported unavailable, truncated, so the shape can be read off a live node.
+log_unavailable(ID, Reason) ->
+    Now = erlang:monotonic_time(second),
+    Ref = unavailable_ref(),
+    Last = atomics:get(Ref, 1),
+    case Last =/= Now andalso atomics:compare_exchange(Ref, 1, Last, Now) == ok of
+        false -> ok;
+        true ->
+            Text = iolist_to_binary(io_lib:format("~0P", [Reason, 12])),
+            ?event(warning, {gateway_read_unavailable, {key, ID},
+                {reason, binary:part(Text, 0, min(600, byte_size(Text)))}})
+    end.
+
+unavailable_ref() ->
+    case persistent_term:get({?MODULE, unavailable_ref}, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, true}]),
+            persistent_term:put({?MODULE, unavailable_ref}, Ref),
+            Ref;
+        Ref -> Ref
+    end.
 
 %% @doc Normalize the routes in the given `Opts`.
 opts(Opts) ->

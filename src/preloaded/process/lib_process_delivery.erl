@@ -157,6 +157,8 @@
 -define(LOOKUPS, 4).
 %% How many more of a target's entries a step signs with the ones it posts.
 -define(SIGN_AHEAD, 16).
+%% How often a deliverer looks for waited-on slots left only with lookups.
+-define(EARLY_WAKE_MS, 200).
 
 -define(FIRST_BACKOFF_MS, 1000).
 -define(MAX_BACKOFF_MS, 600000).
@@ -554,13 +556,61 @@ origin(ProcID, Process, Opts) ->
 loop(State) ->
     erase(delivery_restart_backoff),
     receive
-        Msg -> loop(step(rescan(drain(handle(Msg, State#{ active_at := now_ms() })))))
+        Msg -> loop(early_wake(step(rescan(drain(handle(Msg, State#{ active_at := now_ms() }))))))
     after timeout(State) ->
         State2 = rescan(State),
         case idle(State2) andalso idle_left(State2) == 0 of
             true -> idle_exit(State2);
-            false -> loop(step(State2))
+            false -> loop(early_wake(step(State2)))
         end
+    end.
+
+%% An entry's delivery never waits on another entry's, and neither does a push
+%% of its slot: a caller waiting on a slot is answered as soon as every entry
+%% left in it waits only on its target's lookup (a notice to a wallet, a target
+%% a gateway cannot answer for yet). Those entries read `pending' in the answer
+%% and are still delivered, or proven terminal, as before; the slot's `x' row
+%% is written only then. Checked at most every `?EARLY_WAKE_MS', and only for
+%% slots someone is waiting on.
+early_wake(State = #{ proc_id := ProcID }) ->
+    Now = now_ms(),
+    case get(delivery_early_wake_at) of
+        At when is_integer(At), Now - At < ?EARLY_WAKE_MS -> State;
+        _ ->
+            put(delivery_early_wake_at, Now),
+            lists:foldl(fun(Slot, S) -> early_wake(Slot, S) end, State, waiting_slots(ProcID))
+    end.
+
+early_wake(Slot, State = #{ proc_id := ProcID, slots := Slots, entries := Entries, targets := Targets }) ->
+    case gb_trees:lookup(Slot, Slots) of
+        {value, #{ receipts := Receipts, left := Left }} when Left > 0 ->
+            Remaining = [ {Key, Target} || {{S, Key}, #{ target := Target }} <- maps:to_list(Entries), S =:= Slot ],
+            LookingUp =
+                fun({_, Target}) ->
+                    case maps:get(Target, Targets, undefined) of
+                        {looking, _} -> true;
+                        {waiting, _} -> true;
+                        _ -> false
+                    end
+                end,
+            case length(Remaining) == Left andalso lists:all(LookingUp, Remaining) of
+                true ->
+                    record(delivery_early_wake),
+                    wake(ProcID, Slot, maps:merge(Receipts, maps:from_list(
+                        [ {Key, #{ <<"target">> => Target, <<"status">> => <<"pending">>,
+                                   <<"reason">> => <<"target_lookup">> }}
+                        || {Key, Target} <- Remaining ]))),
+                    State;
+                false -> State
+            end;
+        _ -> State
+    end.
+
+%% The slots of `ProcID' a caller is waiting on (`await_delivered/3').
+waiting_slots(ProcID) ->
+    case ets:whereis(?WAITERS) of
+        undefined -> [];
+        _ -> lists:usort(ets:select(?WAITERS, [{{{ProcID, '$1', '_'}, '_'}, [], ['$1']}]))
     end.
 
 %% Now when a step left work behind, at the next backoff when entries wait on
@@ -1951,6 +2001,38 @@ told_backoff_test() ->
     ?assertEqual(?FIRST_BACKOFF_MS, Delay(backoff(3, Key, 10, State))),
     ?assertEqual(?MAX_BACKOFF_MS, Delay(backoff(3, Key, 86400000, State))),
     ?assertEqual(60000, Delay(backoff(3, Key, backoff(3, Key, 30000, State)))).
+
+%% @doc A caller waiting on a slot is answered once every entry left in it waits
+%% only on a target lookup: those entries read `pending'. An entry still owed to
+%% a known process keeps the caller waiting.
+early_wake_answers_a_slot_left_with_lookups_test() ->
+    ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Peer = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Delivered = #{ <<"status">> => <<"delivered">> },
+    State = fun(TargetState) ->
+        #{ proc_id => ProcID,
+           slots => gb_trees:insert(5, #{ receipts => #{ <<"1">> => Delivered }, left => 1 }, gb_trees:empty()),
+           entries => #{ {5, <<"debit-notice">>} => #{ target => Wallet } },
+           targets => #{ Wallet => TargetState } }
+    end,
+    ensure_table(?WAITERS, ordered_set),
+    Ref = make_ref(),
+    ets:insert(?WAITERS, {{ProcID, 5, Ref}, self()}),
+    ?assertEqual([5], waiting_slots(ProcID)),
+    % Owed to a process it knows: no answer yet.
+    early_wake(5, State({process, #{ <<"id">> => Peer }})),
+    receive {delivered, Ref, _} -> erlang:error(answered_early) after 50 -> ok end,
+    % Waiting only on its target's lookup: answered, that entry pending.
+    early_wake(5, State({waiting, 2000})),
+    receive
+        {delivered, Ref, Receipts} ->
+            ?assertEqual(Delivered, maps:get(<<"1">>, Receipts)),
+            ?assertMatch(#{ <<"status">> := <<"pending">>, <<"reason">> := <<"target_lookup">> },
+                maps:get(<<"debit-notice">>, Receipts))
+    after 1000 -> erlang:error(not_answered)
+    end,
+    ?assertEqual([], waiting_slots(ProcID)).
 
 %% @doc Receipts stored before outbox_entries skipped `commitments' carry a
 %% `no_target' receipt under that key; reading them drops it and keeps the rest.
