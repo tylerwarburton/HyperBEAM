@@ -1274,6 +1274,7 @@ spawn_post({Slot, Key}, State = #{ opts := Opts, targets := Targets, helpers := 
             true -> local;
             false -> remote
         end,
+    Where == remote andalso join_cross_node(maps:get(proc_id, State), Opts),
     {Pid, Mon} =
         spawn_monitor(fun() ->
             put(server_id, ServerID),
@@ -1281,6 +1282,39 @@ spawn_post({Slot, Key}, State = #{ opts := Opts, targets := Targets, helpers := 
             Self ! {posted, self(), hb_message:id(Signed, all, Opts), {Codec, Location}, Outcome}
         end),
     State2#{ helpers := Helpers#{ Pid => {Mon, {post, Slot, Key}, now_ms()} } }.
+
+%% A local process that sends to a process scheduled on another node is
+%% fingerprinted: that node admits the push only once it can verify the
+%% sender's schedule on Arweave, so every cross-node sender must be archived
+%% (its uploader started, windows from slot 0, the backward closure of its own
+%% senders following from its uploader's history scan). A sender to local
+%% processes only costs nothing. Checked once per deliverer and source; marked
+%% only when this node publishes and schedules the source, and only the first
+%% time (`dev_scheduler_uploader:mark/2' is idempotent).
+join_cross_node(ProcID, Opts) ->
+    case get({delivery_cross_node, ProcID}) of
+        true -> true;
+        _ ->
+            try
+                case hb_opts:get(scheduler_publish_remote, true, Opts) =/= false
+                        andalso schedules(ProcID, undefined, Opts)
+                        andalso dev_scheduler_uploader:mode(ProcID, Opts) =:= none of
+                    true ->
+                        ok = dev_scheduler_uploader:mark(ProcID, Opts),
+                        ok = dev_scheduler_cache:flush(Opts),
+                        _ = dev_scheduler_uploader:wake(ProcID, Opts),
+                        record(delivery_cross_node_join);
+                    false -> ok
+                end,
+                % Only a check that ran is remembered: a failed one is tried
+                % again at the next remote post.
+                put({delivery_cross_node, ProcID}, true)
+            catch Class:Reason ->
+                ?event(warning, {delivery_cross_node_join_failed, {process, ProcID},
+                    {class, Class}, {reason, Reason}})
+            end,
+            true
+    end.
 
 signed_message(Slot, Key, State = #{ signed := Signed, proc_id := ProcID, store := Store, opts := Opts }) ->
     case Signed of
@@ -2057,6 +2091,33 @@ early_wake_answers_a_slot_left_with_lookups_test() ->
             ?assertMatch(#{ <<"status">> := <<"pending">> }, maps:get(<<"debit-notice">>, Receipts2))
     after 1000 -> erlang:error(not_answered_unasked)
     end.
+
+%% @doc A process this node schedules that sends to another node's process
+%% joins the fingerprinted set (its windows are what that node verifies); one
+%% another node schedules does not, and nothing joins on a node that does not
+%% publish. The check runs once per source.
+cross_node_sender_joins_test() ->
+    Wallet = hb:wallet(),
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store] },
+    ok = hb_store:start([Store], #{}, Opts),
+    Proc = fun(Scheduler) ->
+        P = hb_message:commit(#{ <<"type">> => <<"Process">>, <<"device">> => <<"process@1.0">>,
+            <<"scheduler">> => Scheduler, <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+            Opts, <<"httpsig@1.0">>),
+        {ok, _} = hb_cache:write(P, Opts),
+        hb_util:human_id(hb_message:id(P, all, Opts))
+    end,
+    Ours = Proc(hb_util:human_id(ar_wallet:to_address(Wallet))),
+    Theirs = Proc(hb_util:human_id(crypto:strong_rand_bytes(32))),
+    ?assertEqual(none, dev_scheduler_uploader:mode(Ours, Opts)),
+    join_cross_node(Ours, Opts),
+    ?assertEqual(fingerprint, dev_scheduler_uploader:mode(Ours, Opts)),
+    join_cross_node(Theirs, Opts),
+    ?assertEqual(none, dev_scheduler_uploader:mode(Theirs, Opts)),
+    Silent = Proc(hb_util:human_id(ar_wallet:to_address(Wallet))),
+    join_cross_node(Silent, Opts#{ <<"scheduler-publish-remote">> => false }),
+    ?assertEqual(none, dev_scheduler_uploader:mode(Silent, Opts)).
 
 %% @doc Receipts stored before outbox_entries skipped `commitments' carry a
 %% `no_target' receipt under that key; reading them drops it and keeps the rest.
