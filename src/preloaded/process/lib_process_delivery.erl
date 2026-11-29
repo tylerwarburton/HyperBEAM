@@ -137,6 +137,10 @@
 -define(MISSING_TARGETS, dev_push_missing_targets).
 -define(MISSING_TARGETS_MAX, 100000).
 -define(DEFAULT_MISSING_TARGET_TTL, 3600).
+%% Soft misses (`confirm_miss/3'): first miss times, until a second proves it.
+-define(SOFT_MISSES, dev_push_soft_misses).
+%% How long after a first miss a second must come to prove it.
+-define(DEFAULT_MISS_CONFIRM_MS, 600000).
 
 %% Who is waiting for which slot to be delivered: `{{ProcID, Slot, Ref}, Pid}'.
 -define(WAITERS, lib_process_delivery_waiters).
@@ -1153,9 +1157,17 @@ looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_look
                         touch(Target, State#{ targets := Targets#{ Target :=
                             {process, hb_cache:ensure_all_loaded(Process, Opts)} } });
                     {error, Miss} when Miss == not_found; Miss == recently_not_found ->
-                        % A gateway says there is no such target: a proven
-                        % terminal for every entry of it.
+                        % Two misses at least `push-missing-confirm-ms' apart
+                        % (`read_target/2'): a proven terminal for every entry.
                         touch(Target, State#{ targets := Targets#{ Target := missing } });
+                    {error, {soft_miss, RetryMs}} ->
+                        % A first miss: a process spawned moments ago, or a
+                        % gateway wrongly empty, would look the same. Its
+                        % entries wait, holding nothing else back, and the
+                        % lookup is made once more when the miss can be proven.
+                        record(delivery_lookup_soft_miss),
+                        erlang:send_after(RetryMs, self(), {lookup_retry, Target}),
+                        State#{ targets := Targets#{ Target := {waiting, RetryMs} } };
                     _ ->
                         % The gateway could not answer: ask again later. The
                         % entries wait unsigned; nothing is given up.
@@ -1738,15 +1750,56 @@ read_target(Target, Opts) ->
             end;
         false ->
             case hb_cache:read(Target, Opts#{ <<"gateway-report-unavailable">> => true }) of
-                {error, not_found} ->
-                    remember_missing(Target, TTL, Opts),
-                    {error, not_found};
-                not_found ->
-                    remember_missing(Target, TTL, Opts),
-                    {error, not_found};
+                {error, not_found} -> confirm_miss(Target, TTL, Opts);
+                not_found -> confirm_miss(Target, TTL, Opts);
+                {ok, _} = Found ->
+                    forget_soft_miss(Target),
+                    Found;
                 Other -> Other
             end
     end.
+
+%% A miss is proven only by a second one at least `push-missing-confirm-ms'
+%% after the first (every store in the chain asked both times: this node's
+%% own, its peers', then two gateways). Until then it is a soft miss: the
+%% target's entries wait and are looked up again, so a process spawned
+%% moments ago, or a gateway wrongly empty, never loses a notice. Only a
+%% proven miss is remembered (and durably): a wallet never becomes a process.
+confirm_miss(Target, TTL, Opts) ->
+    Confirm = hb_util:int(hb_opts:get(<<"push-missing-confirm-ms">>, ?DEFAULT_MISS_CONFIRM_MS, Opts)),
+    Now = now_ms(),
+    case soft_miss_since(Target) of
+        _ when Confirm =< 0 ->
+            % One miss proves it (`push-missing-confirm-ms' 0).
+            forget_soft_miss(Target),
+            remember_missing(Target, TTL, Opts),
+            {error, not_found};
+        undefined ->
+            note_soft_miss(Target, Now),
+            {error, {soft_miss, max(?FIRST_BACKOFF_MS, Confirm)}};
+        At when Now - At >= Confirm ->
+            forget_soft_miss(Target),
+            remember_missing(Target, TTL, Opts),
+            {error, not_found};
+        At ->
+            {error, {soft_miss, max(?FIRST_BACKOFF_MS, At + Confirm - Now)}}
+    end.
+
+soft_miss_since(Target) ->
+    try ets:lookup(?SOFT_MISSES, Target) of
+        [{_, At}] -> At;
+        [] -> undefined
+    catch error:badarg -> undefined
+    end.
+
+note_soft_miss(Target, Now) ->
+    ensure_table(?SOFT_MISSES, set),
+    ets:insert_new(?SOFT_MISSES, {Target, Now}),
+    ok.
+
+forget_soft_miss(Target) ->
+    try ets:delete(?SOFT_MISSES, Target) catch error:badarg -> true end,
+    ok.
 
 %% A proven miss is also written to the delivery store, so a restart does not
 %% look every wallet up again (each lookup a GraphQL query against a gateway's
@@ -2191,6 +2244,31 @@ stored_commitments_receipt_dropped_test() ->
         Store, Opts),
     ?assertEqual({ok, #{ <<"1">> => Delivered }}, receipts(ProcID, 7, Store, Opts)),
     ?assertEqual(not_found, receipts(ProcID, 8, Store, Opts)).
+
+%% @doc A first miss is soft: a process that appears after it (spawned moments
+%% ago, or indexed late) is still found, and its notice delivered. Only two
+%% misses at least `push-missing-confirm-ms' apart prove a wallet.
+soft_miss_then_found_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"store">> => [Store], <<"priv-wallet">> => ar_wallet:new(),
+        <<"push-missing-confirm-ms">> => 200 },
+    ok = hb_store:start([Store], #{}, Opts),
+    Proc = hb_message:commit(#{ <<"type">> => <<"Process">>,
+        <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Opts, <<"httpsig@1.0">>),
+    ID = hb_util:human_id(hb_message:id(Proc, all, Opts)),
+    ?assertMatch({error, {soft_miss, _}}, read_target(ID, Opts)),
+    ?assertNot(missing(ID, 3600, Opts)),
+    % It appears before the miss is proven: found, and nothing remembered.
+    {ok, _} = hb_cache:write(Proc, Opts),
+    ?assertMatch({ok, _}, read_target(ID, Opts)),
+    ?assertEqual(undefined, soft_miss_since(ID)),
+    % A wallet: still soft at once, proven only after the interval.
+    Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    ?assertMatch({error, {soft_miss, _}}, read_target(Wallet, Opts)),
+    ?assertMatch({error, {soft_miss, _}}, read_target(Wallet, Opts)),
+    timer:sleep(250),
+    ?assertEqual({error, not_found}, read_target(Wallet, Opts)),
+    ?assert(missing(Wallet, 3600, Opts)).
 
 %% @doc A proven miss outlives the in-memory table (a restart): read back from
 %% the delivery store, aged as written; a stale one is not a miss.

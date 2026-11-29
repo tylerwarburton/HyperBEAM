@@ -326,8 +326,10 @@ schedule_initial_message(Base, Req, Opts) ->
 find_type(Req, Opts) -> lib_process_delivery:find_type(Req, Opts).
 
 %%% Signing and target helpers live in `lib_process_delivery'; these names
-%%% are kept for the tests below.
-read_target(Target, Opts) -> lib_process_delivery:read_target(Target, Opts).
+%%% are kept for the tests below, which test the one-miss memory: a miss is
+%%% proven at once (`push-missing-confirm-ms' 0) unless a test says otherwise.
+read_target(Target, Opts) ->
+    lib_process_delivery:read_target(Target, maps:merge(#{ <<"push-missing-confirm-ms">> => 0 }, Opts)).
 recently_missing(Target, TTL) -> lib_process_delivery:recently_missing(Target, TTL).
 remember_missing(Target, TTL) -> lib_process_delivery:remember_missing(Target, TTL).
 augment_message(Origin, Msg, Opts) -> lib_process_delivery:augment_message(Origin, Msg, Opts).
