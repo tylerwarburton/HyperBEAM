@@ -120,8 +120,10 @@
 %% one transaction can never land a second carrier, so waiting the takeover
 %% window for it only delayed a carrier the gateway had dropped.
 -define(ARWEAVE_REPOST_MS, 120000).
-%% How long a fast ledger whose process could not be read is left unread
+%% A fast ledger whose process could not be read is read again after
+%% `?LEDGER_FIRST_RETRY_MS', doubling with each failure up to `ledger-retry-ms'
 %% (`live_ledgers/2').
+-define(LEDGER_FIRST_RETRY_MS, 5000).
 -define(LEDGER_RETRY_MS, 600000).
 %% Root move certificates planned per lane per pass (`move_root_plans/5').
 -define(MOVE_PLAN_LIMIT, 64).
@@ -2477,11 +2479,13 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
 %% 216 move receipts of the old L2 QuaMw, each a send its node answered after
 %% a cold read, made every pass of the 2026-11-29 handover minutes long.
 %%
-%% A ledger whose process could not be read is not read again for
-%% `ledger-retry-ms' (10 min): the read of a process that is gone ends in a
-%% cold-tier timeout (rng, 2026-11-29: `cold_arweave_read_failed QuaMw..
-%% timeout'), and two such ledgers cost every pass two timeouts. One that
-%% comes back is found within the retry.
+%% A ledger whose process could not be read is read again after 5 s, then
+%% after twice the last wait, up to `ledger-retry-ms' (10 min): the read of a
+%% process that is gone ends in a cold-tier timeout (rng, 2026-11-29:
+%% `cold_arweave_read_failed QuaMw.. timeout'), and two such ledgers cost
+%% every pass two timeouts. A flat 10 min parked a LIVE lane whose first read
+%% after a restart failed once: that member planned none of its moves, and
+%% each waited out a peer's takeover (local e2e, 2026-11-29).
 live_ledgers(Allowed, St = #{ cfg := Cfg, opts := Opts }) ->
     Now = erlang:monotonic_time(millisecond),
     Retry = cfg_ms(Cfg, <<"ledger-retry-ms">>, ?LEDGER_RETRY_MS),
@@ -2489,12 +2493,15 @@ live_ledgers(Allowed, St = #{ cfg := Cfg, opts := Opts }) ->
     Skip = fun(Ledger, S) -> S#{ skipped := (maps:get(skipped, S))#{
         <<"ledger:", Ledger/binary>> => <<"its process cannot be read">> } } end,
     {Live, St1, Unread1} = maps:fold(fun(Ledger, Spec, {L, S, U}) ->
-        case maps:get(Ledger, U, Now) > Now of
+        {At, Delay} = maps:get(Ledger, U, {Now, 0}),
+        case At > Now of
             true -> {L, Skip(Ledger, S), U};
             false ->
                 case catch lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts) of
                     Proc when is_map(Proc) -> {L#{ Ledger => Spec }, S, maps:remove(Ledger, U)};
-                    _ -> {L, Skip(Ledger, S), U#{ Ledger => Now + Retry }}
+                    _ ->
+                        Next = min(Retry, max(?LEDGER_FIRST_RETRY_MS, 2 * Delay)),
+                        {L, Skip(Ledger, S), U#{ Ledger => {Now + Next, Next} }}
                 end
         end
     end, {#{}, St, Unread}, Allowed),
@@ -4681,10 +4688,18 @@ dead_ledger_is_one_read() ->
         St2 = relay_fast_ledgers(Info, [], [], Receipts, 2, St1#{ skipped := #{} }),
         ?assertEqual([<<"ledger:", Dead/binary>>], maps:keys(maps:get(skipped, St2))),
         ?assertEqual(Before, counters:get(Calls, 1)),
-        % Past it, it is read once more.
-        Past = maps:map(fun(_, _) -> erlang:monotonic_time(millisecond) - 1 end,
-            maps:get(unread_ledgers, St2)),
-        _ = relay_fast_ledgers(Info, [], [], Receipts, 2, St2#{ skipped := #{}, unread_ledgers := Past }),
-        ?assert(counters:get(Calls, 1) > Before)
+        #{ Dead := {_, First} } = maps:get(unread_ledgers, St2),
+        ?assertEqual(?LEDGER_FIRST_RETRY_MS, First),
+        % Past it, it is read once more, and a second failure waits twice as
+        % long, never more than the retry.
+        Past = fun(S) -> maps:map(fun(_, {_, D}) -> {erlang:monotonic_time(millisecond) - 1, D} end,
+            maps:get(unread_ledgers, S)) end,
+        St3 = relay_fast_ledgers(Info, [], [], Receipts, 2, St2#{ skipped := #{}, unread_ledgers := Past(St2) }),
+        ?assert(counters:get(Calls, 1) > Before),
+        ?assertMatch(#{ Dead := {_, 10000} }, maps:get(unread_ledgers, St3)),
+        Capped = maps:map(fun(_, {_, _}) -> {erlang:monotonic_time(millisecond) - 1, ?LEDGER_RETRY_MS} end,
+            maps:get(unread_ledgers, St3)),
+        St4 = relay_fast_ledgers(Info, [], [], Receipts, 2, St3#{ skipped := #{}, unread_ledgers := Capped }),
+        ?assertMatch(#{ Dead := {_, ?LEDGER_RETRY_MS} }, maps:get(unread_ledgers, St4))
     after hb_mock_server:stop(Handle)
     end.
