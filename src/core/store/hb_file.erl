@@ -21,11 +21,18 @@
 %%% it holds a dirty IO thread until the kernel gives up, and those threads
 %%% also serve every local file and LMDB call. The bound keeps a hung share
 %%% from taking them all.
+%%%
+%%% Two kinds of caller share the bound (`bounded/3'). A `background' one (a
+%%% shipper) waits for a place, and never takes the last `?FOREGROUND_RESERVE'
+%%% of them. A `foreground' one (anything a request waits on) never waits: a
+%%% place now, or `{error, busy}' at once. So a shipper that saturates a slow
+%%% link, or a hung share holding every place it may take, makes no request
+%%% wait for a place.
 -module(hb_file).
 -export([read_file/1, read_file_uncached/1, write_file/2, write_file/3, list_dir/1, list_dir_all/1]).
 -export([rename/2, delete/1, make_dir/1, ensure_dir/1]).
 -export([read_file_info/1, read_link_info/1, is_file/1, is_regular/1, file_size/1]).
--export([bounded/2, in_flight/0]).
+-export([bounded/2, bounded/3, in_flight/0, hang/1]).
 -ifdef(TEST).
 -export([without_file_server/2]).
 -endif.
@@ -38,6 +45,8 @@
 %% Bounded calls in flight, at most. The VM has 10 dirty IO threads unless
 %% `+SDio' says otherwise; a hung share may hold this many of them.
 -define(MAX_SLOW, 4).
+%% The places a `background' call never takes.
+-define(FOREGROUND_RESERVE, 2).
 -define(WAIT_STEP_MS, 5).
 
 init() ->
@@ -154,9 +163,14 @@ name(N) when is_list(N) -> filename:flatten(N).
 %% (waiting for a free place counts). A call still running at the timeout is
 %% killed; it ends when its system call returns, and only then frees its
 %% place.
-bounded(Fun, TimeoutMs) ->
+bounded(Fun, TimeoutMs) -> bounded(Fun, TimeoutMs, background).
+
+%% @doc `bounded/2' for a `background' or a `foreground' caller (above): a
+%% foreground call with no place free is `{error, busy}', at once.
+bounded(Fun, TimeoutMs, Kind) ->
     Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
-    case acquire(Deadline) of
+    case acquire(Kind, Deadline) of
+        false when Kind =:= foreground -> {error, busy};
         false -> {error, timeout};
         true -> run(Fun, Deadline)
     end.
@@ -164,16 +178,21 @@ bounded(Fun, TimeoutMs) ->
 %% @doc Bounded calls in flight now, abandoned ones included.
 in_flight() -> atomics:get(persistent_term:get(?SLOW), 1).
 
-acquire(Deadline) ->
+acquire(Kind, Deadline) ->
     Ref = persistent_term:get(?SLOW),
-    case atomics:add_get(Ref, 1, 1) =< ?MAX_SLOW of
+    Limit =
+        case Kind of
+            foreground -> ?MAX_SLOW;
+            background -> ?MAX_SLOW - ?FOREGROUND_RESERVE
+        end,
+    case atomics:add_get(Ref, 1, 1) =< Limit of
         true -> true;
         false ->
             atomics:sub(Ref, 1, 1),
             case Deadline - erlang:monotonic_time(millisecond) of
-                Left when Left > 0 ->
+                Left when Left > 0, Kind =:= background ->
                     timer:sleep(min(?WAIT_STEP_MS, Left)),
-                    acquire(Deadline);
+                    acquire(Kind, Deadline);
                 _ -> false
             end
     end.
@@ -185,13 +204,13 @@ run(Fun, Deadline) ->
     Ref = make_ref(),
     Worker =
         spawn(fun() ->
-            receive {Ref, go} -> Parent ! {Ref, catch Fun()} end
+            receive {Ref, go} -> hung(), Parent ! {Ref, catch Fun()} end
         end),
     Mon = erlang:monitor(process, Worker),
     spawn(fun() ->
         WMon = erlang:monitor(process, Worker),
         Worker ! {Ref, go},
-        receive {'DOWN', WMon, process, _, _} -> atomics:sub(Slow, 1, 1) end
+        receive {'DOWN', WMon, process, _, _} -> hung(), atomics:sub(Slow, 1, 1) end
     end),
     Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
@@ -204,6 +223,16 @@ run(Fun, Deadline) ->
         % A reply sent just before the kill is dropped.
         receive {Ref, _} -> ok after 0 -> ok end,
         {error, timeout}
+    end.
+
+%% @doc For tests: every bounded call hangs, as on a hung mount, while
+%% `hang(true)': it makes no progress, and its place stays taken even once it
+%% is killed, until `hang(false)'.
+hang(On) -> persistent_term:put({?MODULE, hang}, On).
+hung() ->
+    case persistent_term:get({?MODULE, hang}, false) of
+        true -> timer:sleep(20), hung();
+        false -> ok
     end.
 
 %%% Tests
@@ -271,7 +300,9 @@ file_server_not_used_test() ->
     os:cmd("rm -rf " ++ Dir).
 
 %% @doc A bounded call answers, or times out; a hung call keeps its place
-%% until it ends, and no more than `?MAX_SLOW' are in flight at once.
+%% until it ends, and no more than `?MAX_SLOW' are in flight at once. A
+%% background call never takes the foreground's reserve; a foreground call
+%% never waits.
 bounded_test() ->
     ?assertEqual({ok, 3}, bounded(fun() -> 1 + 2 end, 1000)),
     ?assertMatch({error, {'EXIT', _}}, bounded(fun() -> error(boom) end, 1000)),
@@ -279,16 +310,30 @@ bounded_test() ->
     ?assertEqual(ok, wait_in_flight(0, 100)),
     Self = self(),
     Hang = fun() -> Self ! {hung, self()}, receive release -> ok end end,
-    [ spawn(fun() -> Self ! {res, bounded(Hang, 60000)} end) || _ <- lists:seq(1, ?MAX_SLOW) ],
-    Hung = [ receive {hung, P} -> P after 5000 -> error(not_hung) end
-           || _ <- lists:seq(1, ?MAX_SLOW) ],
-    try
-        ?assertEqual(?MAX_SLOW, in_flight()),
-        % Every place is taken: the next waits for one, and gives up.
-        ?assertEqual({error, timeout}, bounded(fun() -> ok end, 100))
-    after
-        [ P ! release || P <- Hung ]
-    end,
+    Back = ?MAX_SLOW - ?FOREGROUND_RESERVE,
+    [ spawn(fun() -> Self ! {res, bounded(Hang, 60000)} end) || _ <- lists:seq(1, Back) ],
+    Hung0 = [ receive {hung, P} -> P after 5000 -> error(not_hung) end || _ <- lists:seq(1, Back) ],
+    Hung =
+        try
+            % The background's places are taken: the next waits, and gives up...
+            ?assertEqual({error, timeout}, bounded(fun() -> ok end, 100)),
+            % ...while a foreground call still runs, at once.
+            ?assertEqual({ok, ok}, bounded(fun() -> ok end, 100, foreground)),
+            [ spawn(fun() -> Self ! {res, bounded(Hang, 60000, foreground)} end)
+            || _ <- lists:seq(1, ?FOREGROUND_RESERVE) ],
+            Fg = [ receive {hung, P} -> P after 5000 -> error(not_hung) end
+                 || _ <- lists:seq(1, ?FOREGROUND_RESERVE) ],
+            ?assertEqual(?MAX_SLOW, in_flight()),
+            % Every place is taken: a foreground call is refused without waiting.
+            T0 = erlang:monotonic_time(millisecond),
+            ?assertEqual({error, busy}, bounded(fun() -> ok end, 5000, foreground)),
+            ?assert(erlang:monotonic_time(millisecond) - T0 < 50),
+            Hung0 ++ Fg
+        catch C:E:St ->
+            [ P ! release || P <- Hung0 ],
+            erlang:raise(C, E, St)
+        end,
+    [ P ! release || P <- Hung ],
     [ receive {res, R} -> ?assertEqual({ok, ok}, R) after 5000 -> error(no_result) end
     || _ <- Hung ],
     ?assertEqual(ok, wait_in_flight(0, 100)),

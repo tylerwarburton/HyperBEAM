@@ -231,6 +231,34 @@ writes cold data only to its own folder, `hyperbeam/<node>/`, which is
 mounted at `/app/export`. The other nodes' folders are mounted read-only at
 `/app/cold-peers/<node>`.
 
+### Mount it soft
+
+Mount the share `soft`, never `hard` (the NFS default). On a hard mount a
+call on a dead link never returns: its thread stays in D state, it holds a
+dirty IO scheduler thread, and load climbs without bound. A soft mount fails
+the call with `EIO` after `timeo` x (`retrans` + 1):
+
+```
+10.77.0.1:/srv/remote-backup/hyperbeam  /mnt/pxe-backup  nfs4  soft,timeo=50,retrans=2,nconnect=4,noatime,_netdev,x-systemd.automount  0 0
+```
+
+That is 15 s at most per call, longer than `io-timeout-ms`, so the node has
+always given up first. A soft mount does not bound everything: an `fsync`
+can still block for minutes, which is why no request path ever waits on the
+share.
+
+Give every node its own NFSv4 client identity. Nodes built from the same
+image share a hostname, and with an empty `nfs4_unique_id` the server sees
+one client at two addresses. Each mount then revokes the other's lease, and
+both hang (RNG and public, 2026-11-29). Set it before mounting:
+
+```
+echo "options nfs nfs4_unique_id=<node name>" > /etc/modprobe.d/nfs-client-id.conf
+echo <node name> > /sys/module/nfs/parameters/nfs4_unique_id
+``` A soft mount can return `EIO` on a write the server
+took. The cold tier tolerates that: a file counts only once verified, and a
+range that failed is written again under the same name.
+
 ### What lands where
 
 | Data | Local (hot) | Share, own folder |
@@ -248,8 +276,17 @@ Each file starts with `HBC1` and the SHA-256 of the rest. It is written to
 
 1. **Never block on NFS.** A server ships on a timer (`interval-ms`, 60 s).
    Every filesystem call runs in a process of its own and is abandoned after
-   `io-timeout-ms` (10 s), so a hung mount costs a timeout, never a blocked
-   request. A failed tick marks the share unavailable: `status/0` reports
+   `io-timeout-ms` (10 s). At most 4 such calls are in flight node-wide
+   (`hb_file:bounded/3`), and the shipper never takes the last 2. A call a
+   request waits on (a read by ID, an old slot, a checkpoint to restore) never
+   waits for a place, gives up after `read-timeout-ms` (2 s), and is not tried
+   at all while the share is unavailable or for 30 s after one timed out. The
+   scheduler never touches the share: a message the dedupe filters cannot
+   rule out waits (503, retry in 1 s) while the IDs of its range file are
+   fetched by a process of their own, and is answered from memory on the
+   retry. Shipping keeps to `ship-link-percent` (50%) of the time, so a
+   catch-up after an outage leaves half the link free. A failed tick marks
+   the share unavailable: `status/0` reports
    `available` false with `unavailable_since` and `last_error`, and the
    `hb_cold_available` gauge drops to 0. Retries back off to 10 minutes.
    Local slots are deleted only after their file is confirmed **and** they
