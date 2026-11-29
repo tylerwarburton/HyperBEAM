@@ -1461,7 +1461,10 @@ outbox_of(_Results, _Opts) ->
     none.
 
 %% @doc The entries of a decoded `o' row, as the slot's state holds its
-%% outbox: lowered when the row says so, private keys dropped, keys
+%% outbox: lowered when the row says so, private keys and the outbox map's
+%% own `commitments' dropped (a signed outbox is not an entry named
+%% `commitments': delivering it recorded a `no_target' receipt under that
+%% key, and a push result carrying it fails normalization, HTTP 500), keys
 %% normalized and every value loaded.
 outbox_entries(#{ <<"lower">> := Lower, <<"outbox">> := Raw }, Opts) ->
     Lowered =
@@ -1478,7 +1481,8 @@ outbox_entries(#{ <<"lower">> := Lower, <<"outbox">> := Raw }, Opts) ->
             hb_cache:ensure_all_loaded(hb_ao:normalize_keys(List), Opts);
         Map when is_map(Map) ->
             hb_cache:ensure_all_loaded(
-                hb_ao:normalize_keys(hb_private:reset(Map)), Opts);
+                hb_ao:normalize_keys(
+                    maps:remove(<<"commitments">>, hb_private:reset(Map))), Opts);
         _ -> #{}
     end.
 
