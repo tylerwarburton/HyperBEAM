@@ -118,7 +118,7 @@
 -export([notify/3, ensure/2, await_delivered/3, sweep/1]).
 -export([pending/1, pending/2, pending_keys/3]).
 -export([delivers/2, delivers/3, metrics/0]).
--export([read_target/2, recently_missing/2, remember_missing/2]).
+-export([read_target/2, recently_missing/2, remember_missing/2, proven_missing/2]).
 -export([augment_message/3, apply_security/4, normalize_message/2, origin/3]).
 -export([remote_schedule_result/3, find_type/2, parse_redirect/2]).
 -export([classify/3, is_scheduler/2, sign_opts/2]).
@@ -141,6 +141,8 @@
 -define(SOFT_MISSES, dev_push_soft_misses).
 %% How long after a first miss a second must come to prove it.
 -define(DEFAULT_MISS_CONFIRM_MS, 600000).
+%% How long one trusted peer is given to say a target is a proven miss.
+-define(PEER_MISS_TIMEOUT_MS, 2000).
 
 %% Who is waiting for which slot to be delivered: `{{ProcID, Slot, Ref}, Pid}'.
 -define(WAITERS, lib_process_delivery_waiters).
@@ -1749,14 +1751,64 @@ read_target(Target, Opts) ->
                 _ -> {error, recently_not_found}
             end;
         false ->
-            case hb_cache:read(Target, Opts#{ <<"gateway-report-unavailable">> => true }) of
-                {error, not_found} -> confirm_miss(Target, TTL, Opts);
-                not_found -> confirm_miss(Target, TTL, Opts);
-                {ok, _} = Found ->
+            case hb_cache:read(Target, hb_store:scope(Opts, local)) of
+                {ok, _} = Local ->
                     forget_soft_miss(Target),
-                    Found;
-                Other -> Other
+                    Local;
+                _ ->
+                    case peer_proven_missing(Target, Opts) of
+                        true ->
+                            forget_soft_miss(Target),
+                            remember_missing(Target, TTL, Opts),
+                            {error, not_found};
+                        false -> read_chain(Target, TTL, Opts)
+                    end
             end
+    end.
+
+read_chain(Target, TTL, Opts) ->
+    case hb_cache:read(Target, Opts#{ <<"gateway-report-unavailable">> => true }) of
+        {error, not_found} -> confirm_miss(Target, TTL, Opts);
+        not_found -> confirm_miss(Target, TTL, Opts);
+        {ok, _} = Found ->
+            forget_soft_miss(Target),
+            Found;
+        Other -> Other
+    end.
+
+%% @doc Whether `Target' is a proven miss (`missing/3'): what
+%% `push@1.0/missing' answers a peer.
+proven_missing(Target, Opts) ->
+    ?IS_ID(Target) andalso
+        missing(Target, hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts), Opts).
+
+%% A trusted peer's proven miss is a proof here too (`push-miss-peers': the
+%% nodes this node's scheduler trusts, trust.json). The peer proved it as this
+%% node would, two misses `push-missing-confirm-ms' apart, so one peer read
+%% stands in for two gateway lookups (a wallet that every node is sent notices
+%% for is asked of a gateway once, not once per node). It is asked before the
+%% gateways, as a gateway that is rate limited answers no miss at all. Only an
+%% explicit `missing: true' counts: an error, a timeout or a body that is not
+%% that answer (an HTML page at 200) is no proof, and the chain is read.
+peer_proven_missing(Target, Opts) ->
+    case hb_opts:get(<<"push-miss-peers">>, [], Opts) of
+        Peers when is_list(Peers), Peers =/= [] ->
+            AskOpts = Opts#{ http_client_connect_timeout => ?PEER_MISS_TIMEOUT_MS,
+                             http_client_send_timeout => ?PEER_MISS_TIMEOUT_MS },
+            lists:any(fun(Peer) -> peer_says_missing(Peer, Target, AskOpts) end, Peers);
+        _ -> false
+    end.
+
+peer_says_missing(Peer, Target, Opts) ->
+    try hb_http:get(hb_util:bin(Peer), <<"/~push@1.0/missing?id=", Target/binary>>, Opts) of
+        {ok, Res} when is_map(Res) ->
+            case hb_maps:get(<<"missing">>, Res, false, Opts) of
+                true -> true;
+                <<"true">> -> true;
+                _ -> false
+            end;
+        _ -> false
+    catch _:_ -> false
     end.
 
 %% A miss is proven only by a second one at least `push-missing-confirm-ms'

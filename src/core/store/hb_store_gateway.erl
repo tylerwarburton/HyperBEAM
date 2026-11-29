@@ -511,6 +511,23 @@ unreachable_gateway_reads_not_found_test() ->
         hb_cache:read(ID, Opts#{ <<"gateway-report-unavailable">> => true })
     ).
 
+%% @doc A default gateway cooling after a 429 hands GraphQL to the next one
+%% (`hb_opts' GraphQL route): a wallet is answered not found, a proof the
+%% delivery can use, rather than unavailable until the cooldown ends.
+cooling_gateway_falls_through_test_() ->
+    {timeout, 60, fun() ->
+        ok = hb_http_gate:observe(<<"https://arweave.net">>,
+            {ok, 429, [{<<"retry-after">>, <<"30">>}], <<>>}, #{}),
+        try
+            ID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+            Opts = #{ <<"store">> => [#{ <<"store-module">> => hb_store_gateway }] },
+            ?assertEqual({error, not_found},
+                hb_cache:read(ID, Opts#{ <<"gateway-report-unavailable">> => true }))
+        after
+            hb_http_gate:reset()
+        end
+    end}.
+
 %% @doc Test to verify store opts is being set for Data-Protocol ao
 store_opts_test() ->
     Opts = #{

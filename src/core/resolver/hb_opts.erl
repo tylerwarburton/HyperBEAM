@@ -125,6 +125,10 @@
             "&offset-size=49&commitment-device=ans104@1.0">>
 }).
 -define(DEFAULT_GATEWAY, <<"https://arweave.net">>).
+%% GraphQL's gateways, in the order they are asked: the default, then the
+%% others, each only when the one before it does not answer 200.
+-define(GRAPHQL_GATEWAYS, [?DEFAULT_GATEWAY, <<"https://ardrive.net">>,
+    <<"https://ar-io.dev">>, <<"https://turbo-gateway.com">>]).
 -define(
     DEFAULT_HTTP_OPTS,
     #{ <<"http-client">> => ?DEFAULT_HTTP_CLIENT, <<"protocol">> => http2 }
@@ -381,15 +385,19 @@ raw_default_message() ->
         <<"name-resolvers">> => ?DEFAULT_NAME_RESOLVERS,
         <<"name-reserved-host-labels">> => [],
         <<"routes">> => [
-            % GraphQL: send queries to the default gateway.
+            % GraphQL: the default gateway, and the others only in its place.
+            % They are asked in order and only a 200 is taken, so a healthy
+            % default gateway is the only one ever asked; one that is cooling
+            % after a 429 (`hb_http_gate' refuses it locally, at once) or
+            % failing hands the query to the next, instead of every lookup
+            % waiting out its rate limit (2026-11-29: public's wallet notices).
             #{
                 <<"template">> => <<"/graphql">>,
+                <<"admissible-status">> => 200,
                 <<"nodes">> =>
                     [
-                        #{
-                            <<"prefix">> => ?DEFAULT_GATEWAY,
-                            <<"opts">> => ?DEFAULT_HTTP_OPTS
-                        }
+                        #{ <<"prefix">> => Gateway, <<"opts">> => ?DEFAULT_HTTP_OPTS }
+                    || Gateway <- ?GRAPHQL_GATEWAYS
                     ]
             },
             % The routes to Arweave nodes, given once under `arweave-routes'.

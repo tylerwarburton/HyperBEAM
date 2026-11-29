@@ -19,9 +19,22 @@
 -specification("../../../specs/push@1.0.md").
 -device_libraries([lib_process, lib_process_cache, lib_process_delivery]).
 %%% Public API
--export([push/3, schedule/3, pending/3]).
+-export([push/3, schedule/3, pending/3, missing/3]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
+
+%% @doc Whether this node has proven `id' is not a process (a wallet): two
+%% misses `push-missing-confirm-ms' apart, within `push-missing-target-ttl'
+%% (`lib_process_delivery:proven_missing/2'). A node that trusts this one
+%% takes the answer as its own proof (`push-miss-peers'). It reads nothing
+%% but this node's own record: an ID this node never looked up is `false'.
+missing(_Base, Req, Opts) ->
+    ID = hb_maps:get(<<"id">>, Req, undefined, Opts),
+    {ok, #{
+        <<"id">> => hb_util:bin(ID),
+        <<"missing">> => is_binary(ID) andalso lib_process_delivery:proven_missing(ID, Opts),
+        <<"cache-control">> => <<"no-store">>
+    }}.
 
 %% @doc List the outbox entries this node has computed and not delivered: the
 %% deliverer's own `o' rows without an `x' receipt (`lib_process_delivery').
@@ -1747,6 +1760,33 @@ missing_target_terminal_test_() ->
         ?assert(wait_until(fun() -> delivered(SID, [0], Opts) end, 5000)),
         % The stored receipt is the proven terminal.
         ?assertEqual(<<"terminal">>, Push())
+    end}.
+
+%% @doc A trusted peer's proven miss is a proof here: a node with no gateway
+%% that would otherwise hold a first miss soft for `push-missing-confirm-ms'
+%% takes the peer's `push@1.0/missing' answer and proves it at once. An ID the
+%% peer never proved stays a soft miss.
+peer_proven_miss_test_() ->
+    {timeout, 60, fun() ->
+        Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        Unknown = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        PeerOpts = delivery_opts(#{ <<"push-missing-confirm-ms">> => 0 }),
+        Peer = hb_util:bin(string:trim(hb_util:list(hb_http_server:start_node(PeerOpts)), trailing, "/")),
+        % The peer proves the wallet (one miss, confirm 0), durably.
+        ?assertEqual({error, not_found}, lib_process_delivery:read_target(Wallet, PeerOpts)),
+        {ok, Said} = hb_http:get(Peer, <<"/~push@1.0/missing?id=", Wallet/binary>>, PeerOpts),
+        ?assert(lists:member(hb_maps:get(<<"missing">>, Said, false, PeerOpts), [true, <<"true">>])),
+        % Both nodes share this VM's table: what is left is the peer's store.
+        ets:delete(dev_push_missing_targets, Wallet),
+        Opts = delivery_opts(#{ <<"push-miss-peers">> => [Peer],
+                                <<"push-missing-confirm-ms">> => 600000 }),
+        ?assertEqual({error, not_found}, lib_process_delivery:read_target(Wallet, Opts)),
+        ?assertMatch({error, {soft_miss, _}}, lib_process_delivery:read_target(Unknown, Opts)),
+        % Without the peer, the same first miss is soft.
+        ets:delete(dev_push_missing_targets, Wallet),
+        Alone = delivery_opts(#{ <<"push-missing-confirm-ms">> => 600000 }),
+        ?assertMatch({error, {soft_miss, _}},
+            lib_process_delivery:read_target(hb_util:human_id(crypto:strong_rand_bytes(32)), Alone))
     end}.
 
 %% @doc With the gateway unreachable, a target the node does not hold is
