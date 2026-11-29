@@ -1728,11 +1728,13 @@ entries_are_independent_test_() ->
         )
     end}.
 
-%% @doc A target nobody has, with no gateway to ask: a proven terminal. The
-%% slot is delivered with a terminal receipt; nothing waits on it forever.
+%% @doc A target nobody has, with no gateway to ask: a proven terminal once its
+%% miss is confirmed (here at once, `push-missing-confirm-ms' 0; a first miss
+%% is otherwise soft, `lib_process_delivery:confirm_miss/3'). The slot is
+%% delivered with a terminal receipt; nothing waits on it forever.
 missing_target_terminal_test_() ->
     {timeout, 60, fun() ->
-        {Sender, SID, _, _, Opts} = delivery_setup(#{}),
+        {Sender, SID, _, _, Opts} = delivery_setup(#{ <<"push-missing-confirm-ms">> => 0 }),
         Nobody = hb_util:human_id(crypto:strong_rand_bytes(32)),
         send(Sender, 1, #{ <<"sendto">> => Nobody }, Opts),
         {ok, Pushed} = hb_ao:resolve(Sender, #{ <<"path">> => <<"push">>, <<"slot">> => 0 }, Opts),
