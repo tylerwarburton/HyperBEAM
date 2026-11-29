@@ -405,6 +405,26 @@ start_delivery_sweep(NodeMsg) ->
         end
     end).
 
+%% @doc Once the node is up, start the server and uploader of every process
+%% that joined the fingerprinted set and is owed a window
+%% (`scheduler@1.0/fingerprints'): a restart between a durable mark and its
+%% wake must not leave the process's verifiers waiting. In the background,
+%% never failing the start.
+start_fingerprint_sweep(NodeMsg) ->
+    spawn(fun() ->
+        timer:sleep(1000),
+        try
+            hb_ao:raw(
+                <<"scheduler@1.0">>,
+                #{},
+                #{ <<"path">> => <<"fingerprints">> },
+                NodeMsg#{ <<"scheduler-fingerprint-sweep">> => true }
+            )
+        catch Class:Reason ->
+            ?event(warning, {fingerprint_sweep_failed, {class, Class}, {reason, Reason}})
+        end
+    end).
+
 %% @doc Keep the node's Arweave index at the confirmed tip in the background,
 %% and every process in `arweave-scheduler-follow-processes' computed to its
 %% head (`arweave-scheduler@1.0/follow').
@@ -463,6 +483,7 @@ new_server(RawNodeMsg) ->
                 _ = hb_store_retention:maybe_start(NodeMsgIrr),
                 _ = hb_store_cold:maybe_start(NodeMsgIrr),
                 _ = start_delivery_sweep(NodeMsgIrr),
+                _ = start_fingerprint_sweep(NodeMsgIrr),
                 _ = start_arweave_follow(NodeMsgIrr),
                 NodeMsgIrr;
             Unexpected ->

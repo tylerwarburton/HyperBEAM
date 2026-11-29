@@ -22,7 +22,7 @@
 %%% Local scheduling functions:
 -export([schedule/3, router/4, direct/3]).
 %%% CU-flow functions:
--export([slot/3, status/3, next/3, assigned/3]).
+-export([slot/3, status/3, next/3, assigned/3, fingerprints/3]).
 -export([start/0, checkpoint/1]).
 %%% Utility functions:
 -export([parse_schedulers/1]).
@@ -58,7 +58,8 @@ device_info() ->
                 <<"assigned">>,
                 <<"init">>,
                 <<"checkpoint">>,
-                <<"direct">>
+                <<"direct">>,
+                <<"fingerprints">>
             ],
         excludes => [committers, set, keys],
         default => fun router/4
@@ -75,6 +76,18 @@ parse_schedulers(SchedLoc) when is_binary(SchedLoc) ->
             [global, trim_all]
         )
     ).
+
+%% @doc At boot the node calls this with `scheduler-fingerprint-sweep' set,
+%% and every joined process owed a window gets its server and uploader
+%% (`dev_scheduler_uploader:sweep/1'). A request cannot set a node option,
+%% so anyone else is told nothing was started.
+fingerprints(_Base, _Req, Opts) ->
+    Started =
+        case hb_opts:get(<<"scheduler-fingerprint-sweep">>, false, Opts) of
+            true -> dev_scheduler_uploader:sweep(Opts);
+            _ -> 0
+        end,
+    {ok, #{ <<"started">> => Started }}.
 
 %% @doc The default handler for the scheduler device.
 -spec router(binary(), #{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->

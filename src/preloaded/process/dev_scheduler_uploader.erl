@@ -68,7 +68,7 @@
 %%% uncompressed archive item; windows persisted in it still post and confirm.
 -module(dev_scheduler_uploader).
 -export([start/2, start/4, cursor/2, posted/2, allowed/2, mode/2, list_option/2]).
--export([origin/2, mark/2, wake/2]).
+-export([origin/2, mark/2, wake/2, sweep/1]).
 -export([archive_bundle/2, prepare_window/6, status/0, paid_by/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -168,6 +168,25 @@ wake(ProcID, Opts) ->
             {class, Class}, {reason, Reason}}),
         ok
     end.
+
+%% @doc At boot, wake every joined process with a slot not confirmed on
+%% Arweave yet; how many. A mark is durable before its wake, so a restart
+%% between the two left the process without an uploader until something
+%% scheduled on it, and its verifiers waiting. A joined process is woken
+%% whatever woke it before: waking twice is nothing. `Opts' are the node's.
+sweep(Opts) ->
+    Joined =
+        case hb_store:list(store(Opts),
+                hb_path:to_binary([<<"~scheduler@1.0">>, <<"fingerprint-joined">>]), Opts) of
+            {ok, IDs} -> [ ID || ID <- IDs, ?IS_ID(ID) ];
+            _ -> []
+        end,
+    Owed =
+        [ ID || ID <- Joined,
+            {Latest, _} <- [dev_scheduler_cache:latest(ID, Opts)],
+            cursor(ID, Opts) < Latest ],
+    lists:foreach(fun(ID) -> wake(ID, Opts) end, Owed),
+    length(Owed).
 
 %% @doc A list-valued node option as a list of binaries (`hb_util:list_option/2').
 list_option(Value, Opts) -> hb_util:list_option(Value, Opts).
@@ -1494,6 +1513,72 @@ mode_test() ->
     ?assertEqual(none, mode(A, maps:without([<<"scheduler-upload-processes">>,
         <<"scheduler-fingerprint-processes">>], Opts))),
     ?assertEqual(none, mode(hb_util:human_id(crypto:strong_rand_bytes(32)), Opts)).
+
+%% @doc A process marked durably whose wake was lost (the node stopped
+%% between the two: no server, no uploader) is woken by the boot sweep, and
+%% its uploader posts its windows from its cursor. Sweeping again starts no
+%% second uploader.
+boot_sweep_wakes_joined_test_() ->
+    {timeout, 60, fun boot_sweep_wakes_joined/0}.
+boot_sweep_wakes_joined() ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Listen),
+    ok = gen_tcp:close(Listen),
+    Bundler = stub_bundler(Port, [200], self()),
+    Store = (hb_test_utils:test_store(hb_store_lmdb, <<"fingerprint-boot">>))#{
+        <<"capacity">> => 1 bsl 30 },
+    Opts = #{ <<"priv-wallet">> => hb:wallet(), <<"store">> => [Store],
+        <<"scheduling-mode">> => local_confirmation,
+        <<"process-compute-on-schedule">> => false,
+        <<"scheduler-upload-spawns">> => false,
+        <<"scheduler-fingerprint-latency-ms">> => 0,
+        <<"scheduler-upload-gateway">> => <<"http://127.0.0.1:1">>,
+        <<"bundler-ans104">> => <<"http://localhost:", (integer_to_binary(Port))/binary>> },
+    ok = hb_store:start([Store], #{}, Opts),
+    Proc = hb_message:commit(#{
+        <<"device">> => <<"process@1.0">>, <<"type">> => <<"Process">>,
+        <<"scheduler-device">> => <<"scheduler@1.0">>,
+        <<"scheduler-location">> => hb_util:human_id(ar_wallet:to_address(hb:wallet())),
+        <<"test-random-seed">> => rand:uniform(1 bsl 40) }, Opts),
+    D = hb_util:human_id(hb_message:id(Proc, all, Opts)),
+    Server = dev_scheduler_server:start(D, Proc, Opts),
+    [ dev_scheduler_server:schedule(Server,
+        hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => N }, Opts))
+    || N <- [1, 2, 3] ],
+    % The crash: the mark is durable, the wake never ran.
+    dev_scheduler_server:stop(Server),
+    Stopped = fun() -> dev_scheduler_registry:find(D, false, Opts) =:= not_found end,
+    Wait = fun Wait(F, 0) -> ?assert(F());
+               Wait(F, N) -> case F() of true -> ok; false -> timer:sleep(50), Wait(F, N - 1) end
+           end,
+    Wait(Stopped, 100),
+    ok = mark(D, Opts),
+    ok = hb_store:flush(store(Opts), Opts),
+    receive {posted, _, _} -> error(posted_before_the_sweep) after 300 -> ok end,
+    Sweep = fun() ->
+        hb_ao:raw(<<"scheduler@1.0">>, #{}, #{ <<"path">> => <<"fingerprints">> },
+            Opts#{ <<"scheduler-fingerprint-sweep">> => true })
+    end,
+    {ok, #{ <<"started">> := 1 }} = Sweep(),
+    Item =
+        receive {posted, 200, Body} -> ar_bundles:deserialize_item_wrapper(Body)
+        after 15000 -> error(no_window_posted)
+        end,
+    Tag = fun(Name) -> proplists:get_value(Name, Item#tx.tags) end,
+    ?assertEqual(D, Tag(<<"Process">>)),
+    ?assertEqual(<<"0">>, Tag(<<"From-Slot">>)),
+    ?assertEqual(<<"2">>, Tag(<<"To-Slot">>)),
+    ?assertEqual(<<"fingerprint">>, Tag(<<"Archive-Data">>)),
+    Wait(fun() -> posted(D, Opts) =:= 2 end, 100),
+    Running = dev_scheduler_registry:find(D, false, Opts),
+    #{ uploader := Uploader } = dev_scheduler_server:info(Running),
+    ?assert(is_pid(Uploader)),
+    {ok, _} = Sweep(),
+    timer:sleep(200),
+    ?assertMatch(#{ uploader := Uploader }, dev_scheduler_server:info(Running)),
+    dev_scheduler_server:stop(Running),
+    unlink(Bundler),
+    exit(Bundler, kill).
 
 %% @doc Only a sender admitted under `local' policy is a process this node
 %% schedules: a trusted or verified peer's sender, or a message admitted from
