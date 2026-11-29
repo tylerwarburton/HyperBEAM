@@ -1891,9 +1891,9 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
     Since = maps:from_list([{K, maps:get(K, maps:get(open_since, St1, #{}), Now)}
         || {Plan, _} <- maps:get(committee, St1, []), K <- [Key(Plan)]]),
     St = St1#{ open_since => Since },
-    Due = [P || P = {Plan, _} <- maps:get(committee, St, []),
+    Due = [P || P = {Plan, Tags} <- maps:get(committee, St, []),
         Now - maps:get(Key(Plan), Sent, 0) >= repost_ms(Cfg),
-        author(Key(Plan), St) orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
+        author(Key(Plan), Tags, St) orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
     case Due of
         [] -> St;
         _ ->
@@ -1903,11 +1903,35 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
     end.
 
 %% @doc Is this member the author of the record `Key' names? One member per
-%% record, the same on every member: the key's hash over the member count,
-%% against this member's place in the set its view holds.
+%% record, the same on every member: the key's hash over the members who can
+%% author it, in the set's order. Every member plans a deposit, a release or
+%% a lane decision from its own view, so any of them can; only a member whose
+%% operator approved a proposal plans its Attestor-Apply. Drawn over all the
+%% members, the author of an apply was the one member who could not author
+%% it as often as not, and the decision waited out another member's takeover
+%% window (30 min on an Arweave root; it is one of the 2026-11-29 waits).
+author(Key, Tags, St = #{ me := Me, root_certificate_info := Info }) ->
+    case authors(Tags, Info) of
+        [] -> author(Key, St);
+        Authors -> lists:nth(erlang:phash2(Key, length(Authors)) + 1, Authors) =:= Me
+    end;
+author(Key, _Tags, St) -> author(Key, St).
+
 author(Key, #{ index := Index, root_certificate_info := Info }) ->
     erlang:phash2(Key, max(1, length(maps:get(<<"attestors">>, Info, [])))) =:= Index;
 author(_, _) -> true.
+
+%% The members, in the set's order, who plan the decision `Tags' names.
+authors(#{ <<"action">> := <<"Attestor-Apply">>, <<"proposal-id">> := Id }, Info) ->
+    case [P || P <- maps:get(<<"proposals">>, Info, []), is_map(P),
+            (catch integer_to_binary(hb_util:int(maps:get(<<"id">>, P)))) =:= Id] of
+        [P] ->
+            Approvals = maps:get(<<"approvals">>, P, #{}),
+            [Ao || M <- maps:get(<<"attestors">>, Info, []), Ao <- [maps:get(<<"ao">>, M, <<>>)],
+                maps:get(Ao, Approvals, false) =:= true];
+        _ -> []
+    end;
+authors(_Tags, Info) -> [maps:get(<<"ao">>, M, <<>>) || M <- maps:get(<<"attestors">>, Info, [])].
 
 committee_action(A) ->
     lists:member(A, [<<"Bridge-Mint">>, <<"Ledger-Exit">>, <<"Ledger-Move-Root">>,
@@ -4384,6 +4408,23 @@ behind_the_head_endorses_and_publishes_nothing_test() ->
     St1 = start_root_publication(<<"root-cert:2:mint:base:2">>, #{}, St),
     ?assertNot(maps:is_key(root_publication, St1)),
     ?assertEqual([<<"root-cert:2:mint:base:2">>], maps:get(planned, St1)).
+
+%% An Attestor-Apply's author is one of the members whose operators approved
+%% it, the same on every member, so it never falls to the member that does
+%% not plan it.
+apply_author_is_an_approver_test() ->
+    [A, B, C] = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 3)],
+    lists:foreach(fun(N) ->
+        Id = integer_to_binary(N),
+        Info = #{ <<"attestors">> => [#{ <<"ao">> => X } || X <- [A, B, C]],
+            <<"proposals">> => [#{ <<"id">> => N, <<"approvals">> => #{ A => true, C => true } }] },
+        Key = <<"root-cert:2:apply:", Id/binary>>,
+        Tags = #{ <<"action">> => <<"Attestor-Apply">>, <<"proposal-id">> => Id },
+        Authors = [Me || {I, Me} <- [{0, A}, {1, B}, {2, C}],
+            author(Key, Tags, #{ me => Me, index => I, root_certificate_info => Info })],
+        ?assertEqual(1, length(Authors)),
+        ?assertNotEqual([B], Authors)
+    end, lists:seq(1, 50)).
 
 %% Each record has one author among the members, the same on every member.
 one_author_per_record_test() ->
