@@ -18,8 +18,8 @@
 %%%
 %%% A committee action is never a per-member vote: each is ONE inline root
 %%% certificate (pusd.lua Root-Execute) this member signs, a strict majority
-%%% endorses through `root-endorse', and one data-free carrier lands, at most
-%%% one in flight per member at its next root sequence;
+%%% endorses through `root-endorse', and one data-free carrier lands; every
+%%% due record is in flight at once, each at most once;
 %%%   7. votes on each open membership proposal its operator approved
 %%%      (`Attestor-Approve' on PUSD), signing the new set for every chain.
 %%%
@@ -380,10 +380,10 @@ loop(St) ->
                     end
             end;
         {root_publication_done, Pid, Result} ->
-            case maps:get(root_publication, St, undefined) of
-                {Pid, Monitor, Key} ->
+            case in_flight(Pid, St) of
+                {Key, Monitor} ->
                     erlang:demonitor(Monitor, [flush]),
-                    Cleared = maps:remove(root_publication, St),
+                    Cleared = landed_publication(Key, St),
                     Next = case Result of
                         {ok, _} -> Cleared#{sent := (maps:get(sent, St))#{Key => os:system_time(millisecond)},
                             root_publication_error => null};
@@ -392,9 +392,9 @@ loop(St) ->
                     loop(Next);
                 _ -> loop(St)
             end;
-        {'DOWN', Monitor, process, _Pid, _Reason} ->
-            case maps:get(root_publication, St, undefined) of
-                {_, Monitor, _} -> loop((maps:remove(root_publication, St))#{
+        {'DOWN', Monitor, process, Pid, _Reason} ->
+            case in_flight(Pid, St) of
+                {Key, Monitor} -> loop((landed_publication(Key, St))#{
                     root_publication_error => <<"Root certificate publisher stopped; retained for retry">>});
                 _ -> loop(St)
             end
@@ -1473,7 +1473,7 @@ root_publisher_lifecycle_check(St) ->
                 end
             end),
             Parent ! {publisher_ready, LoopPid, Worker},
-            loop(St#{root_publication => {Worker, Monitor, <<"test-job">>},
+            loop(St#{root_publications => #{<<"test-job">> => {Worker, Monitor}},
                 root_publication_error => <<"prior failure">>})
         end),
         receive {publisher_ready, Loop, Worker} ->
@@ -1656,10 +1656,7 @@ found_work(Found, Before, After) ->
 %% skipped) is the whole plan; the publication in flight keeps its own.
 sweep_root_journals(St = #{ cfg := Cfg, skipped := Skipped }) when map_size(Skipped) =:= 0 ->
     Root = maps:get(<<"pusd">>, Cfg),
-    InFlight = case maps:get(root_publication, St, undefined) of
-        {_, _, Key} -> [Key];
-        undefined -> []
-    end,
+    InFlight = maps:keys(maps:get(root_publications, St, #{})),
     Keep = [root_journal(Cfg, Root, K) || K <- InFlight ++ maps:get(planned, St, []), is_binary(K)],
     Prefix = <<(root_journal_prefix(Cfg))/binary>>,
     Dir = filename:dirname(Prefix),
@@ -1870,15 +1867,19 @@ chain_sig_answer(Kind, Id, St = #{ me := Me }) ->
 committee_plan(Key, Tags, St) ->
     St#{ committee => maps:get(committee, St, []) ++ [{Key, Tags}] }.
 
-%% @doc At most one committee certificate in flight. A committee action decides
-%% one record and the record keys it: the plan key (with the epoch the intent
-%% states) is the journal key, so what was journalled first for a record is
-%% what that record publishes until it lands, and a second member's copy, or
-%% this member's replay, decides nothing at the root and spends no sequence.
-%% One that cannot be endorsed is forgotten (publish_root_certificate) and the
-%% next pass plans it afresh; plans take turns, so one this member's peers
-%% will not endorse yet (a deposit they have not scanned) never blocks the
-%% rest.
+%% @doc At most one certificate in flight per record, and every due record at
+%% once. A committee action decides one record and the record keys it: the
+%% plan key (with the epoch the intent states) is the journal key, so what was
+%% journalled first for a record is what that record publishes until it lands,
+%% and a second member's copy, or this member's replay, decides nothing at the
+%% root and spends no sequence: the root runs committee certificates in any
+%% order (pusd.lua Root-Execute). One that cannot be endorsed is forgotten
+%% (publish_root_certificate) and the next pass plans it afresh, without
+%% holding back the rest.
+%%
+%% One certificate in flight per member made each member publish one record
+%% a pass, whatever the backlog: live cross-ledger moves settled at under one
+%% a minute, 100 waiting and the oldest 39 minutes old (2026-11-29).
 %%
 %% Every member plans the same records, and each used to land its own carrier
 %% for each: every prod mint of 2026-11-16 was carried three times (one
@@ -1897,13 +1898,7 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
     Due = [P || P = {Plan, Tags} <- maps:get(committee, St, []),
         Now - maps:get(Key(Plan), Sent, 0) >= repost_ms(Cfg),
         author(Key(Plan), Tags, St) orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
-    case Due of
-        [] -> St;
-        _ ->
-            Turn = maps:get(committee_turn, St, 0),
-            {Plan, Tags} = lists:nth(Turn rem length(Due) + 1, Due),
-            start_root_publication(Key(Plan), Tags, St#{ committee_turn => Turn + 1 })
-    end.
+    lists:foldl(fun({Plan, Tags}, S) -> start_root_publication(Key(Plan), Tags, S) end, St, Due).
 
 %% @doc Is this member the author of the record `Key' names? One member per
 %% record, the same on every member: the key's hash over the members who can
@@ -2048,7 +2043,7 @@ move_receipts(Receipts) ->
 %%
 %% Only the oldest `?MOVE_PLAN_LIMIT' per lane, each with the lane's lock time
 %% (`move-at') so the root can expire it. Every move is its own Arweave
-%% carrier, one in flight per member; planning all of them (2,641 on L1,
+%% carrier, all of a pass's in flight together; planning all of them (2,641 on L1,
 %% 2026-11-16) scattered carriers across the whole backlog, held the root's
 %% move watermark still and sent ids past its 1,000-id window, which the root
 %% refuses without a receipt. Every member plans the same oldest set from its
@@ -2221,8 +2216,8 @@ release_batch([], _Operation, _Budget, Entries) -> join_moves(Entries).
 
 join_moves(Reversed) -> iolist_to_binary(lists:join(<<",">>, lists:reverse(Reversed))).
 
-%% @doc One publisher per loop leaves the loop free to endorse requests from
-%% its own worker and from peers. Only a successful POST starts the resend
+%% @doc One publisher per record, off the loop, leaves the loop free to endorse
+%% requests from its own workers and from peers. Only a successful POST starts the resend
 %% delay; the canonical root receipt, not that POST, settles the source move.
 %%
 %% Nothing is published from a root view that is not at the root's head. A
@@ -2233,7 +2228,7 @@ join_moves(Reversed) -> iolist_to_binary(lists:join(<<",">>, lists:reverse(Rever
 %% read "publication failed; retained for retry" (2026-11-16).
 start_root_publication(Key, Tags, St0 = #{cfg := Cfg, sent := Sent}) ->
     St = planned(Key, St0),
-    case maps:is_key(root_publication, St) orelse not at_head(St) orelse
+    case maps:is_key(Key, maps:get(root_publications, St, #{})) orelse not at_head(St) orelse
             os:system_time(millisecond) - maps:get(Key, Sent, 0) < repost_ms(Cfg) of
         true -> St;
         false ->
@@ -2250,8 +2245,18 @@ start_root_publication(Key, Tags, St0 = #{cfg := Cfg, sent := Sent}) ->
                 end,
                 Parent ! {root_publication_done, self(), Result}
             end),
-            St#{root_publication => {Pid, Ref, Key}}
+            St#{root_publications => (maps:get(root_publications, St, #{}))#{Key => {Pid, Ref}}}
     end.
+
+%% The record a publisher worker is publishing, and its monitor.
+in_flight(Pid, St) ->
+    case [{K, M} || {K, {P, M}} <- maps:to_list(maps:get(root_publications, St, #{})), P =:= Pid] of
+        [Found] -> Found;
+        [] -> none
+    end.
+
+landed_publication(Key, St) ->
+    St#{root_publications => maps:remove(Key, maps:get(root_publications, St, #{}))}.
 
 %% Is the root view this pass acts on at the root's head?
 at_head(St) -> maps:get(stopped, maps:get(replica, St, #{}), null) =:= null.
@@ -3161,7 +3166,8 @@ status_view(St) ->
         <<"waiting-acks">> => maps:size(maps:get(releases, St)),
         <<"last-pass">> => maps:get(last_pass, St),
         <<"last-error">> => maps:get(last_error, St),
-        <<"root-publication-running">> => maps:is_key(root_publication, St),
+        <<"root-publication-running">> => map_size(maps:get(root_publications, St, #{})) > 0,
+        <<"root-publications-running">> => map_size(maps:get(root_publications, St, #{})),
         <<"root-publication-error">> => maps:get(root_publication_error, St, null),
         <<"replica">> => maps:get(replica, St, null),
         <<"skipped">> => [#{ <<"item">> => K, <<"reason">> => V }
@@ -3344,7 +3350,7 @@ root_journal_sweep_test() ->
         <<Dir/binary, "/keys.json">>],
     [ok = file:write_file(F, <<"x">>) || F <- Files],
     St = #{ cfg => Cfg, planned => [<<"planned">>, <<"once-key">>],
-        root_publication => {self(), make_ref(), <<"flight">>} },
+        root_publications => #{<<"flight">> => {self(), make_ref()}} },
     sweep_root_journals(St#{ skipped => #{ <<"ledger:x">> => <<"down">> } }),
     ?assert(lists:all(fun filelib:is_regular/1, Files)),
     sweep_root_journals(St#{ skipped => #{} }),
@@ -4423,7 +4429,7 @@ behind_the_head_endorses_and_publishes_nothing_test() ->
         endorse(#{}, {#{}, #{}}, Behind, #{})),
     St = #{ cfg => #{}, sent => #{}, replica => Behind },
     St1 = start_root_publication(<<"root-cert:2:mint:base:2">>, #{}, St),
-    ?assertNot(maps:is_key(root_publication, St1)),
+    ?assertEqual(#{}, maps:get(root_publications, St1, #{})),
     ?assertEqual([<<"root-cert:2:mint:base:2">>], maps:get(planned, St1)).
 
 %% An Attestor-Apply's author is one of the members whose operators approved
@@ -4442,6 +4448,24 @@ apply_author_is_an_approver_test() ->
         ?assertEqual(1, length(Authors)),
         ?assertNotEqual([B], Authors)
     end, lists:seq(1, 50)).
+
+%% Every due record this member authors is in flight after one pass, each
+%% once: a second pass starts none of them again.
+every_due_record_in_flight_test() ->
+    Me = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Plans = [{<<"ledger-move-root:L|", (integer_to_binary(N))/binary>>,
+        #{ <<"action">> => <<"Ledger-Move-Root">>, <<"move-id">> => integer_to_binary(N) }}
+        || N <- lists:seq(1, 20)],
+    St = #{ cfg => #{}, sent => #{}, replica => #{ stopped => null }, me => Me, index => 0,
+        root_certificate_info => #{ <<"attestors">> => [#{ <<"ao">> => Me }] },
+        committee => Plans },
+    St1 = committee_certificate(2, St),
+    ?assertEqual(20, map_size(maps:get(root_publications, St1))),
+    St2 = committee_certificate(2, St1),
+    ?assertEqual(maps:get(root_publications, St1), maps:get(root_publications, St2)),
+    % The workers fail (no root is configured); each answers for itself.
+    [receive {root_publication_done, Pid, _} -> ok after 5000 -> error(no_answer) end
+        || {_, {Pid, _}} <- maps:to_list(maps:get(root_publications, St1))].
 
 %% Each record has one author among the members, the same on every member.
 one_author_per_record_test() ->
