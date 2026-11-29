@@ -136,6 +136,8 @@
 %% if none have expired a new miss is not remembered.
 -define(MISSING_TARGETS, dev_push_missing_targets).
 -define(MISSING_TARGETS_MAX, 100000).
+%% The targets being read right now, node-wide (`shared_read/3').
+-define(READING, lib_process_delivery_reading).
 -define(DEFAULT_MISSING_TARGET_TTL, 3600).
 
 %% Who is waiting for which slot to be delivered: `{{ProcID, Slot, Ref}, Pid}'.
@@ -1704,14 +1706,64 @@ read_target(Target, Opts) ->
                 _ -> {error, recently_not_found}
             end;
         false ->
-            case hb_cache:read(Target, Opts#{ <<"gateway-report-unavailable">> => true }) of
-                {error, not_found} ->
-                    remember_missing(Target, TTL),
-                    {error, not_found};
-                not_found ->
-                    remember_missing(Target, TTL),
-                    {error, not_found};
-                Other -> Other
+            shared_read(Target, Opts, fun() ->
+                case hb_cache:read(Target, Opts#{ <<"gateway-report-unavailable">> => true }) of
+                    {error, not_found} ->
+                        remember_missing(Target, TTL),
+                        {error, not_found};
+                    not_found ->
+                        remember_missing(Target, TTL),
+                        {error, not_found};
+                    Other -> Other
+                end
+            end)
+    end.
+
+%% A target is read by one caller at a time, node-wide, and every other caller
+%% asking for it meanwhile gets that read's answer. A wallet is notified by
+%% every process an action passes through -- the token it pays with, the pair,
+%% the token it buys -- and each of their deliverers asks for it within a few
+%% milliseconds, before any answer is remembered; each read walks every store
+%% down to the gateway, where they queue together behind its rate (2026-11-29:
+%% two reads of each wallet halved what the public node could push).
+%%
+%% The reader holds `{Target, Pid}'; a waiter writes `{{Target, Pid}}', checks
+%% the reader is still there, and waits for its answer or its exit. A reader
+%% removes its row before it answers the waiters it finds, so a waiter that
+%% wrote after that finds no reader and reads again: the answer is remembered
+%% by then, or it reads it itself.
+shared_read(Target, Opts, Read) ->
+    ensure_table(?READING, set),
+    Me = self(),
+    case ets:insert_new(?READING, {Target, Me}) of
+        true ->
+            Outcome = try {ok, Read()} catch Class:Reason:Stack -> {raised, Class, Reason, Stack} end,
+            ets:delete_object(?READING, {Target, Me}),
+            % A read that raised is, to its waiters, one to try again later.
+            Answer = case Outcome of {ok, R} -> R; _ -> {error, read_failed} end,
+            [ begin ets:delete(?READING, {Target, W}), W ! {target_read, Target, Answer} end
+            || [W] <- ets:match(?READING, {{Target, '$1'}}) ],
+            case Outcome of
+                {ok, Result} -> Result;
+                {raised, C, Why, St} -> erlang:raise(C, Why, St)
+            end;
+        false ->
+            ets:insert(?READING, {{Target, Me}}),
+            case ets:lookup(?READING, Target) of
+                [{Target, Reader}] when Reader =/= Me ->
+                    Mon = erlang:monitor(process, Reader),
+                    receive
+                        {target_read, Target, Result} ->
+                            erlang:demonitor(Mon, [flush]),
+                            Result;
+                        {'DOWN', Mon, process, Reader, _} ->
+                            ets:delete(?READING, {Target, Me}),
+                            read_target(Target, Opts)
+                    end;
+                _ ->
+                    ets:delete(?READING, {Target, Me}),
+                    receive {target_read, Target, _} -> ok after 0 -> ok end,
+                    read_target(Target, Opts)
             end
     end.
 
@@ -2024,6 +2076,39 @@ told_backoff_test() ->
     ?assertEqual(60000, Delay(backoff(3, Key, backoff(3, Key, 30000, State)))).
 
 %% @doc Receipts stored before outbox_entries skipped `commitments' carry a
+
+%% @doc Readers of one target at once make one gateway read between them, and
+%% all get its answer; readers of different targets still read each.
+concurrent_reads_share_one_lookup_test() ->
+    Calls = counters:new(1, []),
+    {ok, URL, Handle} = hb_mock_server:start([{"/graphql", gql,
+        fun(_) ->
+            counters:add(Calls, 1, 1),
+            timer:sleep(300),
+            {200, <<"{\"data\":{\"transactions\":{\"edges\":[]}}}">>}
+        end}]),
+    try
+        Local = hb_test_utils:test_store(),
+        hb_store:start(Local),
+        Opts = #{ <<"store">> => [Local,
+            #{ <<"store-module">> => hb_store_gateway,
+                <<"routes">> => [#{ <<"template">> => <<"/graphql">>,
+                    <<"node">> => #{ <<"prefix">> => URL } }] }] },
+        ReadAll =
+            fun(IDs) ->
+                Self = self(),
+                [ spawn(fun() -> Self ! {read, ID, read_target(ID, Opts)} end) || ID <- IDs ],
+                [ receive {read, ID, R} -> R after 10000 -> timeout end || ID <- IDs ]
+            end,
+        Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        ?assertEqual(lists:duplicate(5, {error, not_found}), ReadAll(lists:duplicate(5, Wallet))),
+        ?assertEqual(1, counters:get(Calls, 1)),
+        Others = [ hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 3) ],
+        ?assertEqual(lists:duplicate(3, {error, not_found}), ReadAll(Others)),
+        ?assertEqual(4, counters:get(Calls, 1)),
+        ?assertEqual([], ets:tab2list(?READING))
+    after hb_mock_server:stop(Handle)
+    end.
 %% `no_target' receipt under that key; reading them drops it and keeps the rest.
 stored_commitments_receipt_dropped_test() ->
     Store = hb_test_utils:test_store(hb_store_lmdb),
