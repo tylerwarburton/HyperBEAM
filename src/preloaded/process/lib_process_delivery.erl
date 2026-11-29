@@ -2487,7 +2487,7 @@ signer_settles_without_lookup_test() ->
     ?assertMatch({error, _}, read_target(Signer, Opts)),
     ?assertNotEqual({error, not_found}, read_target(Signer, Opts)),
     Spawn = hb_message:commit(#{ <<"type">> => <<"Process">>,
-        <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, #{ priv_wallet => W }),
+        <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, #{ <<"priv-wallet">> => W }),
     hb_signers:note(Spawn, Opts),
     ?assertEqual({error, not_found}, read_target(Signer, Opts)),
     ?assert(proven_missing(Signer, Opts)),
