@@ -366,7 +366,22 @@ families(Cfg) ->
     true = length(lists:usort(Roots)) =:= length(Roots)
         andalso length(lists:usort(Files)) =:= length(Files),
     lists:foreach(fun chains/1, Fams),
+    % A chain contract serves exactly one root. Two families naming the same
+    % contract is a node pointed at the wrong root for it: refuse to start
+    % rather than sign one family's releases against another's vault.
+    Contracts = [{N, Id} || F <- Fams, {N, C} <- maps:to_list(chains(F)), Id <- [contract_id(C)], Id =/= none],
+    true = length(lists:usort(Contracts)) =:= length(Contracts),
     Fams.
+
+%% The one contract a chain block names (EVM `contract', Solana `program',
+%% Sui `bridge'), case-folded for EVM; `none' when it names none.
+contract_id(C = #{ <<"kind">> := <<"evm">> }) ->
+    case maps:get(<<"contract">>, C, none) of none -> none; A -> string:lowercase(hb_util:bin(A)) end;
+contract_id(C) ->
+    case [V || K <- [<<"program">>, <<"bridge">>, <<"contract">>], V <- [maps:get(K, C, none)], V =/= none] of
+        [V | _] -> hb_util:bin(V);
+        [] -> none
+    end.
 
 family(Shared, F) ->
     Name = maps:get(<<"name">>, F, none),
@@ -3396,7 +3411,21 @@ families_config_test() ->
         #{ <<"root">> => <<"a">>, <<"name">> => <<"y">> }]))),
     ?assertError(_, families(Two([#{ <<"root">> => <<"a">>, <<"name">> => <<"../x">> }]))),
     ?assertError({unknown_chain_kind, _, _}, families(Two([#{ <<"root">> => <<"a">>,
-        <<"chains">> => #{ <<"aptos">> => #{} } }]))).
+        <<"chains">> => #{ <<"aptos">> => #{} } }]))),
+    % A node pointed at the wrong root for a contract fails closed: two
+    % families naming one contract (any case) never start.
+    ?assertError(_, families(Two([
+        #{ <<"root">> => <<"a">>, <<"chains">> => #{ <<"base">> => #{ <<"contract">> => <<"0xAbC">> } } },
+        #{ <<"root">> => <<"b">>, <<"name">> => <<"b">>, <<"chains">> => #{ <<"base">> => #{ <<"contract">> => <<"0xabc">> } } }]))),
+    ?assertError(_, families(Two([
+        #{ <<"root">> => <<"a">>, <<"chains">> => #{ <<"sui">> => #{ <<"bridge">> => <<"0x5">> } } },
+        #{ <<"root">> => <<"b">>, <<"name">> => <<"b">>, <<"chains">> => #{ <<"sui">> => #{ <<"bridge">> => <<"0x5">> } } }]))),
+    % The same address on two DIFFERENT chains is two contracts.
+    ?assertMatch([_, _], families(Two([
+        #{ <<"root">> => <<"a">>, <<"chains">> => #{ <<"base">> => #{ <<"contract">> => <<"0xabc">> } } },
+        #{ <<"root">> => <<"b">>, <<"name">> => <<"b">>, <<"chains">> => #{ <<"ethereum">> => #{ <<"contract">> => <<"0xabc">> } } }]))),
+    % And a chain signature asked of a root this node does not serve is not served.
+    ?assertEqual({error, not_found}, served_chain_sig({withdrawal, <<"1">>}, <<"not-a-family-root">>)).
 
 %% Chains by kind: Ethereum signs as an EVM chain with its own chain id and
 %% contract, under the member's one EVM key, and its admin signature is

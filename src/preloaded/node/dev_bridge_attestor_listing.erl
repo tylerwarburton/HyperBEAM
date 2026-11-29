@@ -23,10 +23,12 @@
 
 -define(TOKEN_PROGRAMS, [<<"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA">>,
     <<"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb">>]).
-%% Token-2022 extensions that let an issuer take, tax, hook or hide a
-%% transfer: a vault holding such a mint is not ours alone.
+%% Token-2022 extensions that let an issuer take, tax, hook, hide, pause or
+%% pin a transfer: a vault holding such a mint is not ours alone, and a
+%% paused or non-transferable mint could never be released.
 -define(REFUSED_EXTENSIONS, [<<"transferFeeConfig">>, <<"transferHook">>,
-    <<"permanentDelegate">>, <<"confidentialTransferMint">>]).
+    <<"permanentDelegate">>, <<"confidentialTransferMint">>, <<"pausableConfig">>,
+    <<"nonTransferable">>]).
 -define(SUI_GRAPHQL, <<"https://graphql.mainnet.sui.io/graphql">>).
 
 %% @doc `ok', `{refused, Why}' (a verdict: the chain says no), or
@@ -221,6 +223,16 @@ solana_verdict_test() ->
     Fee = Mint(#{ <<"freezeAuthority">> => null, <<"extensions">> =>
         [#{ <<"extension">> => <<"transferFeeConfig">> }, #{ <<"extension">> => <<"metadataPointer">> }] }),
     ?assertEqual({refused, <<"mint has the transferFeeConfig extension">>}, verdict(6, [], Fee)),
+    % Every refused extension, one at a time; a display-only one passes.
+    [?assertEqual({refused, <<"mint has the ", E/binary, " extension">>},
+        verdict(6, [], Mint(#{ <<"freezeAuthority">> => null, <<"extensions">> => [#{ <<"extension">> => E }] })))
+        || E <- ?REFUSED_EXTENSIONS],
+    [?assertEqual(ok, verdict(6, [], Mint(#{ <<"freezeAuthority">> => null,
+        <<"extensions">> => [#{ <<"extension">> => E }] })))
+        || E <- [<<"metadataPointer">>, <<"tokenMetadata">>, <<"interestBearingConfig">>, <<"mintCloseAuthority">>]],
+    % `accept' never waives an extension: only a freeze authority or regulation.
+    ?assertMatch({refused, _}, verdict(6, accepts(<<"freeze-authority,regulated">>),
+        Mint(#{ <<"freezeAuthority">> => null, <<"extensions">> => [#{ <<"extension">> => <<"pausableConfig">> }] }))),
     Frozen = Mint(#{ <<"freezeAuthority">> => null, <<"extensions">> =>
         [#{ <<"extension">> => <<"defaultAccountState">>, <<"state">> => #{ <<"accountState">> => <<"frozen">> } }] }),
     ?assertEqual({refused, <<"mint's new accounts start frozen">>}, verdict(6, [], Frozen)),
