@@ -150,6 +150,8 @@
 -define(WAITERS, lib_process_delivery_waiters).
 %% Whether this node schedules a process: `{{ProcID, Address}, boolean()}'.
 -define(SCHEDULES, lib_process_delivery_schedules).
+%% How long a "this node does not schedule it" answer stands (`schedules/3`).
+-define(SCHEDULES_FALSE_MS, 30000).
 %% Each deliverer's backlog and last beat:
 %% `{ProcID, Pid, Entries, OldestSince, BeatMs}'.
 -define(BACKLOG, lib_process_delivery_backlog).
@@ -185,18 +187,25 @@ delivers(ProcID, Opts) -> delivers(ProcID, undefined, Opts).
 delivers(ProcID, Process, Opts) ->
     store(Opts) =/= none andalso schedules(hb_util:human_id(ProcID), Process, Opts).
 
-%% Known once per process and node address: the definition never changes.
+%% Known once per process and node address when it is true: the definition
+%% never changes. A false is asked again after `?SCHEDULES_FALSE_MS': the
+%% keys a node schedules with can arrive after its first checks (paralith,
+%% 2026-11-29: right after a restart the watchdog asked before the Ed25519
+%% scheduling key was held, and a false kept forever stopped thirteen
+%% processes' outboxes, every slot of theirs written with no `o' row).
 schedules(ProcID, Process, Opts) ->
     ensure_table(?SCHEDULES, set),
     Key = {ProcID, hb_opts:address(Opts)},
+    Now = erlang:monotonic_time(millisecond),
     case ets:lookup(?SCHEDULES, Key) of
-        [{_, Known}] -> Known;
-        [] ->
+        [{_, true}] -> true;
+        [{_, {false, At}}] when Now - At < ?SCHEDULES_FALSE_MS -> false;
+        _ ->
             case definition(ProcID, Process, Opts) of
                 not_found -> false;
                 Definition ->
                     Known = is_scheduler(Definition, Opts),
-                    ets:insert(?SCHEDULES, {Key, Known}),
+                    ets:insert(?SCHEDULES, {Key, case Known of true -> true; false -> {false, Now} end}),
                     Known
             end
     end.

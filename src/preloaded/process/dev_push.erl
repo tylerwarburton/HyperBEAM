@@ -2198,6 +2198,14 @@ definition_in_irreplaceable_store_delivers_test_() ->
         ets:delete(lib_process_delivery_schedules, {SID, hb_opts:address(Opts)}),
         ?assertNotMatch({ok, _}, hb_cache:read(SID, hb_store:scope(Restarted, local))),
         ?assert(lib_process_delivery:delivers(SID, Restarted)),
+        % A "not mine" answered before the node held its keys does not stand:
+        % stale, it is asked again; fresh, it is kept.
+        Key = {SID, hb_opts:address(Opts)},
+        Now = erlang:monotonic_time(millisecond),
+        ets:insert(lib_process_delivery_schedules, {Key, {false, Now - 31000}}),
+        ?assert(lib_process_delivery:delivers(SID, Restarted)),
+        ets:insert(lib_process_delivery_schedules, {Key, {false, Now}}),
+        ?assertNot(lib_process_delivery:delivers(SID, Restarted)),
         % Without it, nothing else names the definition: not delivered.
         ets:delete(lib_process_delivery_schedules, {SID, hb_opts:address(Opts)}),
         ?assertNot(lib_process_delivery:delivers(SID, maps:remove(<<"irreplaceable-store">>, Restarted)))
