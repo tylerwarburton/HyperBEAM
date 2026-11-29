@@ -2563,6 +2563,95 @@ read_by_id_after_prune_test_() ->
             read(#{}, #{ <<"read">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Reader))
     end}.
 
+%% @doc A process past its hot window, its ranges proven by the share's host
+%% (`coldcheck'), keeps only its window, its spawn and its definition
+%% locally; the node restarted (store closed and opened, every in-memory
+%% cold state gone), every slot is still local or read back verified from
+%% the share, no message can be assigned again, and later rounds carry on
+%% from the marks on disk.
+past_window_survives_restart_test_() ->
+    {timeout, 180, fun() ->
+        Env = #{ irr := Irr, opts := Opts0, p := P } = test_env("restart"),
+        Cold = maps:get(<<"cold-tier">>, Opts0),
+        Share = share(Opts0),
+        Opts = Opts0#{ <<"cold-tier">> => Cold#{ <<"verify">> => <<"coldcheck">>,
+            <<"range-slots">> => 10, <<"ranges-per-round">> => 50,
+            <<"verify-url">> => stub_coldcheck(filename:dirname(Share), ets:new(no_lies, [public])),
+            <<"verify-prefix">> => list_to_binary(filename:basename(Share)) } },
+        assign_spawn(Env),
+        assign(Env, lists:seq(1, 79), 3600000),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 5)),
+        ?assertNot(local(Env, 50)),
+        ?assert(local(Env, 0)),
+        ?assert(local(Env, 79)),
+        ?assertMatch({ok, _}, raw(Irr, P)),
+        Pruned = maps:get(pruned_slots, status()),
+        ?assert(Pruned >= 50),
+        % The restart.
+        _ = hb_store:stop(Irr),
+        persistent_term:erase(?STATUS),
+        [ catch ets:delete_all_objects(T) || T <- [?SEEN, ?READ_CACHE] ],
+        ok = hb_store:start([Irr]),
+        ?assertMatch({ok, _}, hb_cache:read(P, Opts#{ <<"store">> => [Irr] })),
+        nothing_lost(Env, Opts, 79),
+        {ok, A5} = read_assignment(P, 5, Opts),
+        ?assert(hb_message:verify(A5, all, Opts)),
+        ?assertEqual(<<"5">>, hb_ao:get(<<"body/n">>, A5, Opts)),
+        % Nothing is shipped or deleted twice, and the window moves on.
+        ok = tick(Opts),
+        ?assertMatch(#{ last_failures := [] }, status()),
+        assign(Env, lists:seq(80, 119), 3600000),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 85)),
+        ?assert(local(Env, 119)),
+        ?assert(local(Env, 0)),
+        nothing_lost(Env, Opts, 119)
+    end}.
+
+%% @doc At a steady rate the local store stops growing once processes pass
+%% their windows: each round adds `Rate' slots and prunes as many. What is
+%% left growing is the dedupe filters (`hb_store_dedupe'), a few bytes an ID
+%% for the whole history by design, against the kilobytes a slot that leave.
+steady_rate_flattens_test_() ->
+    {timeout, 300, fun() ->
+        Env = #{ irr := Irr, opts := Opts0 } = test_env("steady"),
+        Cold = maps:get(<<"cold-tier">>, Opts0),
+        Opts = Opts0#{ <<"cold-tier">> => Cold#{ <<"hot-slots">> => 100,
+            <<"hot-slots-floor">> => 100, <<"range-slots">> => 10,
+            <<"ranges-per-round">> => 50 } },
+        Rate = 50,
+        Rounds = 20,
+        #{ <<"db">> := DB } = hb_store:find(Irr),
+        % Row bytes held locally: the filters, and everything else.
+        Held = fun() ->
+            {ok, {F, O}} = elmdb:fold(DB, fun(K, V, {F, O}) ->
+                B = byte_size(K) + byte_size(V),
+                case K of
+                    <<"~cold@1.0/dedupe/", _/binary>> -> {F + B, O};
+                    _ -> {F, O + B}
+                end end, {0, 0}),
+            {O, F} end,
+        Sizes =
+            [ begin
+                  assign(Env, lists:seq(R * Rate, R * Rate + Rate - 1), 3600000),
+                  ok = tick(Opts),
+                  Held()
+              end
+            || R <- lists:seq(0, Rounds - 1) ],
+        io:format(user, "~nheld bytes per round, {rows, filters} (~p slots a round, window 100):~n~p~n",
+            [Rate, Sizes]),
+        Rows = [ O || {O, _} <- Sizes ],
+        % Everything but the filters stays within one round of the window's.
+        Plateau = lists:nth(4, Rows),
+        PerRound = lists:nth(2, Rows) - lists:nth(1, Rows),
+        [ ?assert(O =< Plateau + PerRound) || O <- lists:nthtail(4, Rows) ],
+        % The filters: a few bytes a slot of history, against `PerRound'.
+        {_, F} = lists:last(Sizes),
+        ?assert(F < PerRound * Rounds div 10),
+        nothing_lost(Env, Opts, Rounds * Rate - 1)
+    end}.
+
 %% @doc A replica's verified store follows the scheduler's rules: registered,
 %% its ranges ship to the process's folder under their own tag (never over
 %% the scheduler's files for the same slots), leave local disk below the hot
