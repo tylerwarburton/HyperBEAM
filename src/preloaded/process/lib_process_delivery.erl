@@ -1296,14 +1296,15 @@ join_cross_node(ProcID, Opts) ->
         true -> true;
         _ ->
             try
-                case hb_opts:get(scheduler_publish_remote, true, Opts) =/= false
-                        andalso schedules(ProcID, undefined, Opts)
-                        andalso dev_scheduler_uploader:mode(ProcID, Opts) =:= none of
+                case schedules(ProcID, undefined, Opts) of
                     true ->
-                        ok = dev_scheduler_uploader:mark(ProcID, Opts),
-                        ok = dev_scheduler_cache:flush(Opts),
-                        _ = dev_scheduler_uploader:wake(ProcID, Opts),
-                        record(delivery_cross_node_join);
+                        % The scheduler device owns the archived set: the join
+                        % goes through it, as the boot sweep does.
+                        {ok, #{ <<"joined">> := Joined }} =
+                            hb_ao:raw(<<"scheduler@1.0">>, #{},
+                                #{ <<"path">> => <<"fingerprint-join">> },
+                                Opts#{ <<"scheduler-fingerprint-join">> => ProcID }),
+                        Joined andalso record(delivery_cross_node_join);
                     false -> ok
                 end,
                 % Only a check that ran is remembered: a failed one is tried
@@ -2108,16 +2109,27 @@ cross_node_sender_joins_test() ->
         {ok, _} = hb_cache:write(P, Opts),
         hb_util:human_id(hb_message:id(P, all, Opts))
     end,
+    % Asking the scheduler device to join a process answers `joined' true
+    % only the first time: so a `false' proves the process had joined.
+    JoinedNow = fun(ID) ->
+        {ok, #{ <<"joined">> := J }} = hb_ao:raw(<<"scheduler@1.0">>, #{},
+            #{ <<"path">> => <<"fingerprint-join">> },
+            Opts#{ <<"scheduler-fingerprint-join">> => ID }),
+        J
+    end,
     Ours = Proc(hb_util:human_id(ar_wallet:to_address(Wallet))),
     Theirs = Proc(hb_util:human_id(crypto:strong_rand_bytes(32))),
-    ?assertEqual(none, dev_scheduler_uploader:mode(Ours, Opts)),
     join_cross_node(Ours, Opts),
-    ?assertEqual(fingerprint, dev_scheduler_uploader:mode(Ours, Opts)),
+    ?assertNot(JoinedNow(Ours)),
     join_cross_node(Theirs, Opts),
-    ?assertEqual(none, dev_scheduler_uploader:mode(Theirs, Opts)),
+    ?assert(JoinedNow(Theirs)),
     Silent = Proc(hb_util:human_id(ar_wallet:to_address(Wallet))),
     join_cross_node(Silent, Opts#{ <<"scheduler-publish-remote">> => false }),
-    ?assertEqual(none, dev_scheduler_uploader:mode(Silent, Opts)).
+    ?assert(JoinedNow(Silent)),
+    % A request cannot name a process to join: no node option, no join.
+    ?assertMatch({ok, #{ <<"joined">> := false }},
+        hb_ao:raw(<<"scheduler@1.0">>, #{}, #{ <<"path">> => <<"fingerprint-join">>,
+            <<"scheduler-fingerprint-join">> => Ours }, Opts)).
 
 %% @doc Receipts stored before outbox_entries skipped `commitments' carry a
 %% `no_target' receipt under that key; reading them drops it and keeps the rest.

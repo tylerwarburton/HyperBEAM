@@ -22,7 +22,7 @@
 %%% Local scheduling functions:
 -export([schedule/3, router/4, direct/3]).
 %%% CU-flow functions:
--export([slot/3, status/3, next/3, assigned/3, fingerprints/3]).
+-export([slot/3, status/3, next/3, assigned/3, fingerprints/3, fingerprint_join/3]).
 -export([start/0, checkpoint/1]).
 %%% Utility functions:
 -export([parse_schedulers/1]).
@@ -59,7 +59,8 @@ device_info() ->
                 <<"init">>,
                 <<"checkpoint">>,
                 <<"direct">>,
-                <<"fingerprints">>
+                <<"fingerprints">>,
+                <<"fingerprint-join">>
             ],
         excludes => [committers, set, keys],
         default => fun router/4
@@ -88,6 +89,27 @@ fingerprints(_Base, _Req, Opts) ->
             _ -> 0
         end,
     {ok, #{ <<"started">> => Started }}.
+
+%% @doc The deliverer calls this with `scheduler-fingerprint-join' set to a
+%% process this node schedules whose outbox is posted to another node's
+%% scheduler: that node verifies the push against the sender's archived
+%% schedule, so the sender joins the fingerprinted set (once), the join is
+%% flushed, and its server's uploader is woken. A request cannot set a node
+%% option, so nobody else can make this node pay to archive a process.
+fingerprint_join(_Base, _Req, Opts) ->
+    case hb_opts:get(<<"scheduler-fingerprint-join">>, undefined, Opts) of
+        ProcID when ?IS_ID(ProcID) ->
+            case hb_opts:get(scheduler_publish_remote, true, Opts) =/= false
+                    andalso dev_scheduler_uploader:mode(ProcID, Opts) =:= none of
+                true ->
+                    ok = dev_scheduler_uploader:mark(ProcID, Opts),
+                    ok = dev_scheduler_cache:flush(Opts),
+                    _ = dev_scheduler_uploader:wake(ProcID, Opts),
+                    {ok, #{ <<"joined">> => true }};
+                false -> {ok, #{ <<"joined">> => false }}
+            end;
+        _ -> {ok, #{ <<"joined">> => false }}
+    end.
 
 %% @doc The default handler for the scheduler device.
 -spec router(binary(), #{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
