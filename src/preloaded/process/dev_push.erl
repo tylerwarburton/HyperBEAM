@@ -1737,9 +1737,16 @@ missing_target_terminal_test_() ->
         {Sender, SID, _, _, Opts} = delivery_setup(#{ <<"push-missing-confirm-ms">> => 0 }),
         Nobody = hb_util:human_id(crypto:strong_rand_bytes(32)),
         send(Sender, 1, #{ <<"sendto">> => Nobody }, Opts),
-        {ok, Pushed} = hb_ao:resolve(Sender, #{ <<"path">> => <<"push">>, <<"slot">> => 0 }, Opts),
-        ?assertEqual(<<"terminal">>, hb_util:deep_get(<<"1/status">>, Pushed, Opts)),
-        ?assert(wait_until(fun() -> delivered(SID, [0], Opts) end, 5000))
+        Push = fun() ->
+            {ok, P} = hb_ao:resolve(Sender, #{ <<"path">> => <<"push">>, <<"slot">> => 0 }, Opts),
+            hb_util:deep_get(<<"1/status">>, P, Opts)
+        end,
+        % Answered as soon as only its lookup remains (`early_wake'), or
+        % already proven: either way, never held for the lookup itself.
+        ?assert(lists:member(Push(), [<<"pending">>, <<"terminal">>])),
+        ?assert(wait_until(fun() -> delivered(SID, [0], Opts) end, 5000)),
+        % The stored receipt is the proven terminal.
+        ?assertEqual(<<"terminal">>, Push())
     end}.
 
 %% @doc With the gateway unreachable, a target the node does not hold is
