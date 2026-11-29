@@ -44,7 +44,7 @@
 %%%                                      `fast-window'
 %%%   GET  /~bridge-attestor@1.0/chain-sig?withdrawal=ID | ?proposal=ID
 %%%                                      this node's chain signature for a
-%%%                                      record its last pass verified
+%%%                                      record its verified replica holds
 %%%   POST /~bridge-attestor@1.0/root-endorse signs an author-signed root
 %%%                                      certificate after local verification
 %%%
@@ -56,10 +56,16 @@
 %%% pass that finds nothing new makes nudges wait for the next timed pass, so
 %%% a stream of them costs at most one extra pass per `interval'.
 %%%
-%%% `keys' and `status' are answered, like `chain-sig', from rows the loop
-%%% publishes, never by the loop: only `root-endorse' reaches it, and only a
-%%% signed request of bounded size, dropped unanswered once its caller has
-%%% stopped waiting.
+%%% `keys' and `status' are answered from rows the loop publishes, never by
+%%% the loop. `root-endorse' and a `chain-sig' the last pass did not make go
+%%% to the endorser, a process of the loop's own that holds the member's keys
+%%% and never waits on a pass: it judges a request against the root replica
+%%% as it is when the request arrives (`fresh_view/1'), so a peer endorses a
+%%% decision as soon as its own replica shows it, not after its next pass. The
+%%% replica has one owner (`replica_owner/0'); the loop and the endorser each
+%%% ask it for a bounded slice, so a request waits one slice of a catch-up at
+%%% most. Only a signed request of bounded size reaches the endorser, and one
+%%% is dropped unanswered once its caller has stopped waiting.
 %%%
 %%% The cursors and the deposits and releases still waiting are kept in the
 %%% `state-file', so a restart picks up where the node left off.
@@ -78,7 +84,9 @@
 %%%   state-file, follow-file,
 %%%   fast-ledgers => #{ LedgerProcess => #{ node => SchedulerURL } },
 %%%   scheduler-device (`scheduler@1.0' or `arweave-scheduler@1.0'),
-%%%   arweave-resend-ms (default 30 minutes),
+%%%   arweave-resend-ms (default 18 minutes: when a member publishes a record
+%%%   in its author's place), arweave-repost-ms (default 2 minutes: when it
+%%%   re-POSTs its own journalled carrier), replica-slice-ms (default 2 s),
 %%%   replica-budget-ms (default 20 s: what one pass spends catching replicas up),
 %%%   base => #{ rpc | rpc-file, contract, chain-id, from-block, log-range },
 %%%   solana => #{ rpc | rpc-file, program, commitment }, sui => #{ rpc, package, bridge }
@@ -100,12 +108,33 @@
 %% (or delays) a pass.
 -define(SERVED, dev_bridge_attestor_served).
 -define(RESEND_MS, 60000).
--define(ARWEAVE_RESEND_MS, 1800000).
+%% Arweave-scheduled root, measured over 1,000 blocks (2051347-2052346,
+%% 2026-11-29): a carrier is in the index once it is in a block and two more
+%% blocks confirm it, three block intervals: p50 341 s, p90 668 s, p99 1,055 s;
+%% plus the 20 s follow. A member that is not a record's author publishes it
+%% in the author's place only after that p99 (18 min, was 30): sooner, it
+%% would usually land a second carrier beside the author's.
+-define(ARWEAVE_RESEND_MS, 1080000).
+%% A member re-POSTs its own journalled carrier, the same signed bytes and so
+%% the same TXID (`publish_root_certificate/3'), after this: a second POST of
+%% one transaction can never land a second carrier, so waiting the takeover
+%% window for it only delayed a carrier the gateway had dropped.
+-define(ARWEAVE_REPOST_MS, 120000).
+%% How long a fast ledger whose process could not be read is left unread
+%% (`live_ledgers/2').
+-define(LEDGER_RETRY_MS, 600000).
 %% Root move certificates planned per lane per pass (`move_root_plans/5').
 -define(MOVE_PLAN_LIMIT, 64).
 %% How long a caller waits for the loop, and so how long a queued request
 %% stays worth answering: the loop drops one older than this unanswered.
 -define(CALL_MS, 60000).
+%% The most one call to the root replica's owner works before it answers: a
+%% pass catching up asks again, slice after slice, so a request queued
+%% behind it waits one slice at most.
+-define(REPLICA_SLICE_MS, 2000).
+%% How long the endorser answers from the view it last fetched: a burst of
+%% requests costs one replica call per this, not one each.
+-define(VIEW_FRESH_MS, 1000).
 %% The largest root-endorse request the loop will see, as the decoded
 %% message's external term size. A real one is an ANS-104 intent whose
 %% operation fits a carrier (bridge-root caps it at 2,048 bytes): with its
@@ -231,12 +260,15 @@ endorsable(Message, Opts) ->
     catch _:_ -> false
     end.
 
-%% @doc This member's own chain signature for one record its last pass
-%% verified: `withdrawal=<id>' (a pending withdrawal's release on its chain) or
+%% @doc This member's own chain signature for one record its verified replica
+%% holds: `withdrawal=<id>' (a pending withdrawal's release on its chain) or
 %% `proposal=<id>' (an applied membership, migration or administration change
-%% it was a prior member for, one signature per chain). Never computed for a
-%% request: answered only from what the pass already signed, so a claimer can
-%% neither make the node sign anything nor make it work for an answer.
+%% it was a prior member for, one signature per chain). What the last pass
+%% signed is served from its row; a record it did not have yet is signed by
+%% the endorser from the replica as it is now (`chain_sig_now/3'), with the
+%% pass's own functions, once per record. A claimer cannot make the node sign
+%% anything its pass would not, and a record the replica does not hold costs
+%% a lookup.
 chain_sig(_Base, Req, Opts) ->
     Query = fun(K) -> hb_maps:get(K, Req, undefined, Opts) end,
     Lookup = case {Query(<<"withdrawal">>), Query(<<"proposal">>)} of
@@ -249,14 +281,19 @@ chain_sig(_Base, Req, Opts) ->
         _ ->
             case served_chain_sig(Lookup) of
                 {ok, Answer} -> {ok, json(Answer)};
-                _ -> {error, #{<<"status">> => 404, <<"body">> => <<"No chain signature for that record">>}}
+                _ ->
+                    {Kind, Id} = Lookup,
+                    case call({chain_sig, Kind, Id}) of
+                        {ok, Answer} -> {ok, json(Answer)};
+                        _ -> {error, #{<<"status">> => 404, <<"body">> => <<"No chain signature for that record">>}}
+                    end
             end
     end.
 
-%% The request carries the moment its caller stops waiting, so the loop never
-%% spends work on an answer nobody will read.
+%% A request to the endorser. It carries the moment its caller stops waiting,
+%% so the endorser never spends work on an answer nobody will read.
 call(Msg) ->
-    case hb_name:lookup(?NAME) of
+    case endorser() of
         Pid when is_pid(Pid) ->
             Ref = make_ref(),
             Pid ! {Msg, self(), Ref, erlang:monotonic_time(millisecond) + ?CALL_MS},
@@ -267,6 +304,14 @@ call(Msg) ->
 
 json(Term) ->
     #{ <<"content-type">> => <<"application/json">>, <<"body">> => hb_json:encode(Term) }.
+
+%% The running loop's endorser, as the loop publishes it.
+endorser() ->
+    try ets:lookup(?SERVED, endorser) of
+        [{endorser, Pid}] -> Pid;
+        [] -> undefined
+    catch error:badarg -> undefined
+    end.
 
 config(Opts) ->
     case hb_opts:get(bridge, #{}, Opts) of
@@ -281,7 +326,7 @@ init(Cfg0, Opts) ->
     ?event(bridge, {started, {ao, maps:get(me, St)}}),
     serve({keys, maps:get(public, St)}),
     self() ! pass,
-    loop(St).
+    loop(attach(St)).
 
 initial_state(Cfg0, Opts) ->
     Cfg = rpc_files(load_follow(Cfg0)),
@@ -314,6 +359,7 @@ loop(St) ->
             Now = os:system_time(millisecond),
             St3 = pass_done(Now, St2),
             publish_chain_sigs(St3),
+            send_ctx(St3),
             Next = next_interval(maps:get(cfg, St3), maps:get(fast_until, St3), Now),
             loop(St3#{ timer => erlang:send_after(Next, self(), pass) });
         nudge ->
@@ -333,12 +379,6 @@ loop(St) ->
                             loop(St)
                     end
             end;
-        {{root_endorse, Message}, From, Ref, Deadline} ->
-            endorse_reply(Message, #{}, From, Ref, Deadline, St),
-            loop(St);
-        {{root_endorse, Message, Spawns}, From, Ref, Deadline} ->
-            endorse_reply(Message, Spawns, From, Ref, Deadline, St),
-            loop(St);
         {root_publication_done, Pid, Result} ->
             case maps:get(root_publication, St, undefined) of
                 {Pid, Monitor, Key} ->
@@ -360,23 +400,177 @@ loop(St) ->
             end
     end.
 
-endorse_reply(Message, Spawns, From, Ref, Deadline, St) ->
-    case erlang:monotonic_time(millisecond) > Deadline of
-        % Its caller has stopped waiting: no answer, and no work.
-        true -> ok;
-        false -> From ! {Ref, endorse(Message, St#{ ledger_spawns => Spawns })}
+%%% The replica owner and the endorser ---------------------------------------
+
+%% @doc Start the loop's two helpers, linked to it so they stop with it: the
+%% one owner of the root replica, and the endorser. Called once, before the
+%% first pass.
+attach(St) ->
+    Owner = spawn_link(fun replica_owner/0),
+    St1 = St#{ replica_owner => Owner },
+    Endorser = spawn_link(fun() ->
+        endorser((maps:with([me, keys, opts, replica_owner], St1))#{
+            ctx => none, fresh => none, sigs => #{} })
+    end),
+    serve({endorser, Endorser}),
+    St2 = St1#{ endorser => Endorser },
+    send_ctx(St2),
+    St2.
+
+%% @doc Every view of a root goes through here, one call at a time, so the
+%% loop and the endorser never compute the same replica at once. A call
+%% brings the replica forward until its own deadline (`view/2' sets at most
+%% `?REPLICA_SLICE_MS' from now) and answers.
+replica_owner() ->
+    receive
+        {view, Pusd, Url, Args, From, Ref} ->
+            Reply = try lib_bridge_replica:view(Pusd, Url, Args)
+                catch C:R:T -> {not_yet, element(1, failure(C, R, T))}
+                end,
+            From ! {Ref, Reply},
+            replica_owner()
     end.
 
-%% Only the view the last pass verified: a request never moves the replica,
-%% so it cannot make the loop fetch or compute.
-endorse(Message, St) ->
+replica_call(Pusd, Url, Args, St) ->
+    case maps:get(replica_owner, St, undefined) of
+        Owner when is_pid(Owner), Owner =/= self() ->
+            Ref = erlang:monitor(process, Owner),
+            Owner ! {view, Pusd, Url, Args, self(), Ref},
+            receive
+                {Ref, Reply} -> erlang:demonitor(Ref, [flush]), Reply;
+                {'DOWN', Ref, process, Owner, _} -> {not_yet, <<"The root replica's owner stopped">>}
+            end;
+        _ -> lib_bridge_replica:view(Pusd, Url, Args)
+    end.
+
+%% What the endorser needs of the loop's state, sent after every pass: the
+%% configuration (the root it follows), the deposits and releases its own
+%% chain scans found, and the lane decisions its lane replicas planned.
+send_ctx(St = #{ endorser := Endorser }) ->
+    Endorser ! {ctx, #{
+        cfg => maps:get(cfg, St), deposits => maps:get(deposits, St),
+        releases => maps:get(releases, St),
+        lane_committee => [P || P = {_, #{ <<"action">> := A }} <- maps:get(committee, St, []),
+            not lists:member(A, [<<"Bridge-Mint">>, <<"Attestor-Apply">>, <<"Bridge-Released">>])]
+    }},
+    ok;
+send_ctx(_St) -> ok.
+
+%% @doc The endorser: `root-endorse', and a `chain-sig' the last pass had not
+%% made, each answered against the replica as it is when it arrives. It holds
+%% the member's keys in its own memory; nothing it holds is published.
+endorser(E) ->
+    receive
+        {ctx, Ctx} -> endorser(E#{ ctx := newest_ctx(Ctx) });
+        {Request, From, Ref, Deadline} ->
+            case erlang:monotonic_time(millisecond) > Deadline of
+                % Its caller has stopped waiting: no answer, and no work.
+                true -> endorser(E);
+                false ->
+                    {Reply, E1} =
+                        try answer(Request, E)
+                        catch _:_ -> {{error, <<"Root certificate endorsement failed">>}, E}
+                        end,
+                    From ! {Ref, Reply},
+                    endorser(E1)
+            end
+    end.
+
+newest_ctx(Ctx) ->
+    receive {ctx, Newer} -> newest_ctx(Newer) after 0 -> Ctx end.
+
+answer({root_endorse, Message}, E) -> answer({root_endorse, Message, #{}}, E);
+answer({root_endorse, Message, Spawns}, E) ->
+    case fresh_view(E) of
+        {none, E1} -> {{error, <<"Verified root state is not available">>}, E1};
+        {{View, Replica}, E1} ->
+            {endorse(Message, View, Replica, (endorser_st(E1))#{ ledger_spawns => Spawns }), E1}
+    end;
+answer({chain_sig, Kind, Id}, E) ->
+    case fresh_view(E) of
+        {none, E1} -> {{error, not_found}, E1};
+        {{View, _Replica}, E1} -> chain_sig_now(Kind, Id, View, E1)
+    end.
+
+%% The loop-shaped state the pass's own functions read.
+endorser_st(#{ ctx := Ctx } = E) -> maps:merge(Ctx, maps:with([me, keys, opts], E)).
+
+%% @doc The root as the replica holds it now: `{{View, Replica}, E}', or
+%% `{none, E}' while no slot of it has verified. One replica call serves the
+%% requests of `?VIEW_FRESH_MS'.
+fresh_view(E = #{ ctx := none }) -> {none, E};
+fresh_view(E = #{ ctx := #{ cfg := Cfg } }) ->
+    Pusd = maps:get(<<"pusd">>, Cfg),
+    Now = erlang:monotonic_time(millisecond),
+    case maps:get(fresh, E) of
+        {At, Pusd, Fresh} when Now - At < ?VIEW_FRESH_MS -> {Fresh, E};
+        _ ->
+            St = (endorser_st(E))#{ replica_owner => maps:get(replica_owner, E),
+                replica_deadline => Now + cfg_ms(Cfg, <<"replica-slice-ms">>, ?REPLICA_SLICE_MS) },
+            case view(Pusd, St) of
+                {ok, View, Replica} ->
+                    {{View, Replica}, E#{ fresh := {Now, Pusd, {View, Replica}} }};
+                {not_yet, _} -> {none, E}
+            end
+    end.
+
+%% A decision is endorsed only from a root view at the root's head: a view
+%% behind it still holds records the root has decided.
+endorse(Message, View, Replica, St) ->
     try
-        case {maps:get(root_view, St, none), maps:get(replica, St, none)} of
-            {none, _} -> {error, <<"Verified root state is not available">>};
-            {View, #{stopped := null}} -> root_certificate_approval(Message, View, St);
+        case Replica of
+            #{ stopped := null } ->
+                root_certificate_approval(Message, View,
+                    St#{ committee => request_plans(View, St) });
             _ -> {error, <<"Verified root state is still catching up">>}
         end
     catch _:_ -> {error, <<"Root certificate endorsement failed">>}
+    end.
+
+%% @doc The committee decisions this member would author now: what the root
+%% view shows as the request arrives (a proposal its operator approved, a
+%% deposit its own chain scan found that the root has not minted, a release
+%% it saw of a withdrawal still pending), by the pass's own planners, and the
+%% lane decisions its last pass planned from its lane replicas. Endorsement
+%% used to need the decision in the member's last pass: a peer whose pass had
+%% not reached the root slot holding the approvals answered no, and one whose
+%% pass was running answered nothing, for up to a pass each (2026-11-29).
+request_plans(View, St) ->
+    Info = key(<<"bridgeinfo">>, View),
+    Withdrawals = case key(<<"withdrawals">>, View) of L when is_list(L) -> L; _ -> [] end,
+    Planned = acknowledge(Withdrawals,
+        apply_proposals(Info, attest_deposits(Info, St#{ committee => [] }))),
+    maps:get(committee, Planned) ++ maps:get(lane_committee, St, []).
+
+%% @doc This member's chain signature for `Kind'/`Id' from `View', made by the
+%% pass's own `chain_signatures/4' and kept per record: a record the replica
+%% does not hold is not found, and one already signed is not signed again.
+chain_sig_now(Kind, Id, View, E = #{ sigs := Sigs }) ->
+    St = endorser_st(E),
+    Info = key(<<"bridgeinfo">>, View),
+    Epoch = hb_util:int(maps:get(<<"epoch">>, Info, 0)),
+    Member = lists:any(fun(A) -> maps:get(<<"ao">>, A, <<>>) =:= maps:get(me, St) end,
+        maps:get(<<"attestors">>, Info, [])),
+    Record = case Kind of
+        withdrawal when Member ->
+            Ws = case key(<<"withdrawals">>, View) of L when is_list(L) -> L; _ -> [] end,
+            [W || W <- Ws, is_map(W), hb_util:bin(maps:get(<<"id">>, W, <<>>)) =:= Id];
+        withdrawal -> [];
+        proposal ->
+            [P || P <- maps:get(<<"proposals">>, Info, []), is_map(P),
+                (catch integer_to_binary(hb_util:int(maps:get(<<"id">>, P)))) =:= Id]
+    end,
+    case {Record, maps:find({Kind, Id}, Sigs)} of
+        {[], _} -> {{error, not_found}, E};
+        {[R], {ok, {R, Answer}}} -> {Answer, E};
+        {[R], _} ->
+            Signed = case Kind of
+                withdrawal -> chain_signatures(Info, [R], Epoch, St);
+                proposal -> chain_signatures(Info#{ <<"proposals">> => [R] }, [], Epoch, St)
+            end,
+            Answer = chain_sig_answer(Kind, Id, Signed),
+            {Answer, E#{ sigs := Sigs#{ {Kind, Id} => {R, Answer} } }};
+        _ -> {{error, not_found}, E}
     end.
 
 %% @doc Check the author, committee epoch, actor and next sequence against
@@ -1137,8 +1331,10 @@ root_endorse_endpoint() ->
         <<"replica-dir">> => <<Dir/binary, "/replica">>},
     St = initial_state(Cfg, Opts),
     schedule_as(AuthorWallet, #{<<"action">> => <<"Ping">>}, Root, Opts),
-    Loop = spawn(fun() -> loop(St) end),
+    % The loop with its helpers, and no pass: none is ever sent to it.
+    Loop = spawn(fun() -> loop(attach(St)) end),
     hb_name:register(?NAME, Loop),
+    hb_util:wait_until(fun() -> is_pid(endorser()) end, 2000),
     try
         Payload = #{<<"certificate-version">> => <<"pusd-root/v1">>,
             <<"target">> => Root, <<"author">> => Author,
@@ -1151,11 +1347,9 @@ root_endorse_endpoint() ->
                 #{<<"path">> => <<"root-endorse">>, <<"certificate">> => Signed,
                     <<"balances">> => #{Author => <<"1000000">>}}, Opts)
         end,
-        % Before a pass has verified the root, a request cannot move the
-        % replica: it is refused, and nothing was replayed.
-        ?assertEqual({error, <<"Verified root state is not available">>}, Run(Payload)),
+        % No pass has run: the endorser verifies the root itself, as the
+        % request arrives, and endorses from that.
         ?assertNot(filelib:is_dir(<<Dir/binary, "/replica">>)),
-        Loop ! pass,
         % The JSON answer resolves to the proof alone: no AO-wallet certificate.
         % Packaged, the answer stays the JSON body; loose, it resolves to a map.
         Endorsement = case Run(Payload) of
@@ -1237,6 +1431,9 @@ root_publisher_retry_check(Root, St, Info, Opts) ->
     try
         ?assertMatch({error, _}, publish_root_certificate(<<"retry-check">>, Tags, Publisher)),
         [First] = hb_mock_server:get_requests(tx, 1, Gateway),
+        % The fixture's 429 cools the gateway node-wide (`hb_http_gate'); this
+        % checks the journal's reuse, not the cooldown.
+        hb_http_gate:reset(),
         Fresh = (initial_state(maps:get(cfg, St), PublisherOpts))#{root_certificate_info => Info},
         ?assertMatch({ok, _}, publish_root_certificate(<<"retry-check">>, Tags, Fresh)),
         [First, Second] = hb_mock_server:get_requests(tx, 2, Gateway),
@@ -1376,9 +1573,10 @@ pass_done(Now, St = #{ cfg := Cfg, nudge := Nudge }) ->
 %% twice a pass: once for the root, and again for the lanes, counted from when
 %% the lanes start. The chain scans in between never spend it: on 2026-11-18
 %% they did, so the lanes got 25 slots a pass, and the budget was raised to
-%% ten minutes, which made every pass ten minutes long; a member mid-pass
-%% answers no `root-endorse', and its chain scan and signatures were ten
-%% minutes old. A replica the budget cut short keeps the loop fast
+%% ten minutes, which made every pass ten minutes long, and its chain scan and
+%% signatures were ten minutes old (a member mid-pass answered no
+%% `root-endorse' either, until the endorser took those off the loop). A
+%% replica the budget cut short keeps the loop fast
 %% (`replica_cut/2'), so a far-behind one catches up over many short passes.
 pass(St0 = #{ cfg := Cfg }) ->
     St = replica_budget(St0#{ replicas_behind => false }),
@@ -1696,9 +1894,9 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
     Since = maps:from_list([{K, maps:get(K, maps:get(open_since, St1, #{}), Now)}
         || {Plan, _} <- maps:get(committee, St1, []), K <- [Key(Plan)]]),
     St = St1#{ open_since => Since },
-    Due = [P || P = {Plan, _} <- maps:get(committee, St, []),
-        Now - maps:get(Key(Plan), Sent, 0) >= resend_ms(Cfg),
-        author(Key(Plan), St) orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
+    Due = [P || P = {Plan, Tags} <- maps:get(committee, St, []),
+        Now - maps:get(Key(Plan), Sent, 0) >= repost_ms(Cfg),
+        author(Key(Plan), Tags, St) orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
     case Due of
         [] -> St;
         _ ->
@@ -1708,11 +1906,35 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
     end.
 
 %% @doc Is this member the author of the record `Key' names? One member per
-%% record, the same on every member: the key's hash over the member count,
-%% against this member's place in the set its view holds.
+%% record, the same on every member: the key's hash over the members who can
+%% author it, in the set's order. Every member plans a deposit, a release or
+%% a lane decision from its own view, so any of them can; only a member whose
+%% operator approved a proposal plans its Attestor-Apply. Drawn over all the
+%% members, the author of an apply was the one member who could not author
+%% it as often as not, and the decision waited out another member's takeover
+%% window (30 min on an Arweave root; it is one of the 2026-11-29 waits).
+author(Key, Tags, St = #{ me := Me, root_certificate_info := Info }) ->
+    case authors(Tags, Info) of
+        [] -> author(Key, St);
+        Authors -> lists:nth(erlang:phash2(Key, length(Authors)) + 1, Authors) =:= Me
+    end;
+author(Key, _Tags, St) -> author(Key, St).
+
 author(Key, #{ index := Index, root_certificate_info := Info }) ->
     erlang:phash2(Key, max(1, length(maps:get(<<"attestors">>, Info, [])))) =:= Index;
 author(_, _) -> true.
+
+%% The members, in the set's order, who plan the decision `Tags' names.
+authors(#{ <<"action">> := <<"Attestor-Apply">>, <<"proposal-id">> := Id }, Info) ->
+    case [P || P <- maps:get(<<"proposals">>, Info, []), is_map(P),
+            (catch integer_to_binary(hb_util:int(maps:get(<<"id">>, P)))) =:= Id] of
+        [P] ->
+            Approvals = maps:get(<<"approvals">>, P, #{}),
+            [Ao || M <- maps:get(<<"attestors">>, Info, []), Ao <- [maps:get(<<"ao">>, M, <<>>)],
+                maps:get(Ao, Approvals, false) =:= true];
+        _ -> []
+    end;
+authors(_Tags, Info) -> [maps:get(<<"ao">>, M, <<>>) || M <- maps:get(<<"attestors">>, Info, [])].
 
 committee_action(A) ->
     lists:member(A, [<<"Bridge-Mint">>, <<"Ledger-Exit">>, <<"Ledger-Move-Root">>,
@@ -2012,7 +2234,7 @@ join_moves(Reversed) -> iolist_to_binary(lists:join(<<",">>, lists:reverse(Rever
 start_root_publication(Key, Tags, St0 = #{cfg := Cfg, sent := Sent}) ->
     St = planned(Key, St0),
     case maps:is_key(root_publication, St) orelse not at_head(St) orelse
-            os:system_time(millisecond) - maps:get(Key, Sent, 0) < resend_ms(Cfg) of
+            os:system_time(millisecond) - maps:get(Key, Sent, 0) < repost_ms(Cfg) of
         true -> St;
         false ->
             Parent = self(),
@@ -2181,9 +2403,10 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
     Root = maps:get(<<"pusd">>, Cfg),
     Allowed = fast_ledgers(maps:get(<<"ledgers">>, Info, #{}),
         maps:get(<<"fast-ledgers">>, Cfg, #{})),
+    {Live, St0} = live_ledgers(Allowed, St),
     St1 = dispatch_move_plans(
-        move_receipt_plans(Root, MoveReceipts, Allowed),
-        St#{ fast_ledgers => Allowed }
+        [P || P <- move_receipt_plans(Root, MoveReceipts, Allowed), lane_live(P, Live)],
+        St0#{ fast_ledgers => Allowed }
     ),
     maps:fold(
         fun(Ledger, Spec, S) ->
@@ -2214,7 +2437,7 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                                             end;
                                        ({lane, RetryKey, Tags}, Acc) ->
                                         guard(RetryKey, Acc, fun() ->
-                                            once(RetryKey, Acc, fun() ->
+                                            once(RetryKey, Acc, ?RESEND_MS, fun() ->
                                                 send_lane(Ledger, Node, Tags, Acc)
                                             end)
                                         end)
@@ -2239,8 +2462,42 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                     end)
         end,
         St1,
-        Allowed
+        Live
     ).
+
+%% @doc The ledgers whose process this node can read, one read each: only
+%% they are replicated or sent to this pass. A ledger the root still lists
+%% but whose process is gone (an old lane after a wipe) is one skipped item,
+%% `ledger:<id>'. Every record naming it used to be tried and skipped alone:
+%% 216 move receipts of the old L2 QuaMw, each a send its node answered after
+%% a cold read, made every pass of the 2026-11-29 handover minutes long.
+%%
+%% A ledger whose process could not be read is not read again for
+%% `ledger-retry-ms' (10 min): the read of a process that is gone ends in a
+%% cold-tier timeout (rng, 2026-11-29: `cold_arweave_read_failed QuaMw..
+%% timeout'), and two such ledgers cost every pass two timeouts. One that
+%% comes back is found within the retry.
+live_ledgers(Allowed, St = #{ cfg := Cfg, opts := Opts }) ->
+    Now = erlang:monotonic_time(millisecond),
+    Retry = cfg_ms(Cfg, <<"ledger-retry-ms">>, ?LEDGER_RETRY_MS),
+    Unread = maps:get(unread_ledgers, St, #{}),
+    Skip = fun(Ledger, S) -> S#{ skipped := (maps:get(skipped, S))#{
+        <<"ledger:", Ledger/binary>> => <<"its process cannot be read">> } } end,
+    {Live, St1, Unread1} = maps:fold(fun(Ledger, Spec, {L, S, U}) ->
+        case maps:get(Ledger, U, Now) > Now of
+            true -> {L, Skip(Ledger, S), U};
+            false ->
+                case catch lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts) of
+                    Proc when is_map(Proc) -> {L#{ Ledger => Spec }, S, maps:remove(Ledger, U)};
+                    _ -> {L, Skip(Ledger, S), U#{ Ledger => Now + Retry }}
+                end
+        end
+    end, {#{}, St, Unread}, Allowed),
+    {Live, St1#{ unread_ledgers => maps:with(maps:keys(Allowed), Unread1) }}.
+
+%% A plan sends to a lane only if that lane is live.
+lane_live({{lane, Ledger}, _, _}, Live) -> maps:is_key(Ledger, Live);
+lane_live(_, _Live) -> true.
 
 %% Note a replica the budget cut short (`replica_cut/2').
 replica_behind(Stopped, St) ->
@@ -2320,7 +2577,7 @@ dispatch_move_plans(Plans, St = #{ cfg := Cfg }) ->
             committee_plan(RetryKey, Tags, Acc);
         ({Target, RetryKey, Tags}, Acc) ->
             guard(RetryKey, Acc, fun() ->
-                once(RetryKey, Acc, fun() ->
+                once(RetryKey, Acc, case Target of root -> resend_ms(Cfg); _ -> ?RESEND_MS end, fun() ->
                     case Target of
                         root -> send(Tags, Acc);
                         {lane, Ledger} ->
@@ -2353,13 +2610,14 @@ item_id(_) -> <<"?">>.
 %% (for root certificates) the journals it keeps.
 planned(Key, St) -> St#{ planned => [Key | maps:get(planned, St, [])] }.
 
-%% Send at most once per RESEND_MS per key: PUSD is idempotent, but every
-%% message is a slot.
-once(Key, St0 = #{ sent := Sent }, Fun) ->
+%% Send at most once per resend window per key: PUSD is idempotent, but
+%% every message is a slot. A message to the root waits the root's window
+%% (`resend_ms/1'); one to a lane, scheduled by its own node, the minute a
+%% `scheduler@1.0' process takes (it used to wait the root's 30 minutes).
+once(Key, St, Fun) -> once(Key, St, resend_ms(maps:get(cfg, St)), Fun).
+once(Key, St0 = #{ sent := Sent }, Resend, Fun) ->
     St = planned(Key, St0),
     Now = os:system_time(millisecond),
-    Cfg = maps:get(cfg, St),
-    Resend = resend_ms(Cfg),
     case Now - maps:get(Key, Sent, 0) < Resend of
         true -> St;
         false ->
@@ -2373,6 +2631,14 @@ resend_ms(Cfg) ->
     case maps:get(<<"scheduler-device">>, Cfg, <<"scheduler@1.0">>) of
         <<"arweave-scheduler@1.0">> ->
             cfg_ms(Cfg, <<"arweave-resend-ms">>, ?ARWEAVE_RESEND_MS);
+        _ -> ?RESEND_MS
+    end.
+
+%% How soon a member re-POSTs its own journalled root carrier.
+repost_ms(Cfg) ->
+    case maps:get(<<"scheduler-device">>, Cfg, <<"scheduler@1.0">>) of
+        <<"arweave-scheduler@1.0">> ->
+            min(resend_ms(Cfg), cfg_ms(Cfg, <<"arweave-repost-ms">>, ?ARWEAVE_REPOST_MS));
         _ -> ?RESEND_MS
     end.
 
@@ -2700,13 +2966,38 @@ l1_unsigned(Process, Tags) ->
 %% PUSD (`Pusd', the configured one or a successor) as this node computed it:
 %% `{ok, View, Replica}' with the replica's slot and where it stopped, if it
 %% did; `{not_yet, Why}' while no slot has verified.
+%%
+%% Through the replica's owner (`replica_owner/0'), a slice at a time until
+%% the replica is at its head or the pass's deadline has passed, so a request
+%% to the endorser waits one slice of a catch-up, never all of it.
 view(Pusd, St = #{ cfg := Cfg, opts := Opts }) ->
     Dir = hb_util:bin(maps:get(<<"replica-dir">>, Cfg, <<"bridge-replica">>)),
-    case lib_bridge_replica:view(Pusd, maps:get(<<"scheduler-url">>, Cfg),
-            replica_args(Opts, Dir, St)) of
-        {ok, State, ROpts, Replica} -> {ok, {State, ROpts}, Replica};
-        {not_yet, Why} -> {not_yet, Why}
+    sliced_view(Pusd, maps:get(<<"scheduler-url">>, Cfg), Opts, Dir,
+        maps:get(replica_deadline, St, infinity),
+        cfg_ms(Cfg, <<"replica-slice-ms">>, ?REPLICA_SLICE_MS), St).
+
+sliced_view(Pusd, Url, Opts, Dir, Deadline, Slice, St) ->
+    Until = min(Deadline, erlang:monotonic_time(millisecond) + Slice),
+    Result = replica_call(Pusd, Url, #{ opts => Opts, dir => Dir, deadline => Until }, St),
+    Now = erlang:monotonic_time(millisecond),
+    Why = case Result of
+        {ok, _, _, #{ stopped := Stopped }} -> Stopped;
+        {not_yet, Text} -> Text
+    end,
+    % Cut short by this slice, with the deadline still ahead: another slice.
+    case Now >= Until andalso Now < Deadline andalso catching(Why) of
+        true -> sliced_view(Pusd, Url, Opts, Dir, Deadline, Slice, St);
+        false ->
+            case Result of
+                {ok, State, ROpts, Replica} -> {ok, {State, ROpts}, Replica};
+                {not_yet, _} -> Result
+            end
     end.
+
+%% A replica's `stopped' that says it is behind (`lib_bridge_replica'
+%% `catching_up/1'), not stopped on a slot it refused.
+catching(<<"catching up", _/binary>>) -> true;
+catching(_) -> false.
 
 lane_view(Ledger, Node, St = #{ cfg := Cfg, opts := Opts }) ->
     BaseDir = hb_util:bin(maps:get(<<"replica-dir">>, Cfg, <<"bridge-replica">>)),
@@ -2927,7 +3218,15 @@ resend_interval_test() ->
     ?assertEqual(900000, resend_ms(#{
         <<"scheduler-device">> => <<"arweave-scheduler@1.0">>,
         <<"arweave-resend-ms">> => 900000
-    })).
+    })),
+    ?assertEqual(18 * 60000, ?ARWEAVE_RESEND_MS),
+    ?assertEqual(?RESEND_MS, repost_ms(#{})),
+    ?assertEqual(?ARWEAVE_REPOST_MS,
+        repost_ms(#{ <<"scheduler-device">> => <<"arweave-scheduler@1.0">> })),
+    % A re-POST never waits longer than a takeover would.
+    ?assertEqual(60000, repost_ms(#{
+        <<"scheduler-device">> => <<"arweave-scheduler@1.0">>,
+        <<"arweave-resend-ms">> => 60000 })).
 
 %% A nudge brings one idle pass forward; only a pass that finds new work
 %% makes the node fast. A stream of nudges costs at most one extra pass per
@@ -4121,11 +4420,28 @@ behind_the_head_endorses_and_publishes_nothing_test() ->
     Behind = #{ slot => 7, head => 207, stopped => <<"catching up to the canonical ",
         "Arweave schedule: slot 7 of 207">> },
     ?assertEqual({error, <<"Verified root state is still catching up">>},
-        endorse(#{}, #{ root_view => {#{}, #{}}, replica => Behind })),
+        endorse(#{}, {#{}, #{}}, Behind, #{})),
     St = #{ cfg => #{}, sent => #{}, replica => Behind },
     St1 = start_root_publication(<<"root-cert:2:mint:base:2">>, #{}, St),
     ?assertNot(maps:is_key(root_publication, St1)),
     ?assertEqual([<<"root-cert:2:mint:base:2">>], maps:get(planned, St1)).
+
+%% An Attestor-Apply's author is one of the members whose operators approved
+%% it, the same on every member, so it never falls to the member that does
+%% not plan it.
+apply_author_is_an_approver_test() ->
+    [A, B, C] = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 3)],
+    lists:foreach(fun(N) ->
+        Id = integer_to_binary(N),
+        Info = #{ <<"attestors">> => [#{ <<"ao">> => X } || X <- [A, B, C]],
+            <<"proposals">> => [#{ <<"id">> => N, <<"approvals">> => #{ A => true, C => true } }] },
+        Key = <<"root-cert:2:apply:", Id/binary>>,
+        Tags = #{ <<"action">> => <<"Attestor-Apply">>, <<"proposal-id">> => Id },
+        Authors = [Me || {I, Me} <- [{0, A}, {1, B}, {2, C}],
+            author(Key, Tags, #{ me => Me, index => I, root_certificate_info => Info })],
+        ?assertEqual(1, length(Authors)),
+        ?assertNotEqual([B], Authors)
+    end, lists:seq(1, 50)).
 
 %% Each record has one author among the members, the same on every member.
 one_author_per_record_test() ->
@@ -4183,7 +4499,8 @@ served_rows_test_() ->
     {timeout, 60, fun served_rows/0}.
 
 %% `keys' and `status' are answered with the loop suspended: they never
-%% queue on it. The keys' possession proof is made once, at start. A queued
+%% queue on it, and neither does an endorse request, which the endorser
+%% answers. The keys' possession proof is made once, at start. A queued
 %% endorse request whose caller has stopped waiting gets no answer.
 served_rows() ->
     hb:init(),
@@ -4207,14 +4524,15 @@ served_rows() ->
         {ok, #{ <<"body">> := KeysJSON }} = keys(#{}, #{}, #{}),
         ?assertEqual(hb_json:decode(hb_json:encode(maps:get(public, St))), hb_json:decode(KeysJSON)),
         ?assertMatch({ok, #{ <<"body">> := _ }}, status(#{}, #{}, #{})),
+        Endorser = endorser(),
         Late = make_ref(),
-        Loop ! {{root_endorse, #{}}, self(), Late, erlang:monotonic_time(millisecond) - 1},
+        Endorser ! {{root_endorse, #{}}, self(), Late, erlang:monotonic_time(millisecond) - 1},
         Live = make_ref(),
-        Loop ! {{root_endorse, #{}}, self(), Live, erlang:monotonic_time(millisecond) + 5000},
-        erlang:resume_process(Loop),
+        Endorser ! {{root_endorse, #{}}, self(), Live, erlang:monotonic_time(millisecond) + 5000},
         receive {Live, Reply} -> ?assertMatch({error, _}, Reply)
         after 5000 -> error(no_answer_in_time)
         end,
+        erlang:resume_process(Loop),
         receive {Late, _} -> error(answered_after_deadline)
         after 200 -> ok
         end
@@ -4222,3 +4540,127 @@ served_rows() ->
         stop_and_wait(Loop)
     end,
     ?assertMatch({error, _}, status(#{}, #{}, #{})).
+
+%% Endorsement is judged against the root as the request finds it, by the
+%% pass's own planners, with nothing planned by any pass: an Attestor-Apply
+%% this member's operator approved, a mint of a deposit its chain scan found.
+%% A view without the approval, a minted deposit, or a view behind the
+%% root's head endorses none of them.
+request_driven_endorsement_test() ->
+    [MeWallet, PeerWallet] = [ar_wallet:new() || _ <- lists:seq(1, 2)],
+    Address = fun(W) -> hb_util:human_id(ar_wallet:to_address(W)) end,
+    Me = Address(MeWallet), Peer = Address(PeerWallet),
+    Root = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Holder = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Opts = #{<<"priv-wallet">> => MeWallet, <<"store">> => hb_test_utils:test_store()},
+    Hex = fun(B) -> <<"0x", (binary:encode_hex(B, lowercase))/binary>> end,
+    MyBls = blst_nif:keygen(<<42:256>>),
+    Members = [#{<<"ao">> => Me, <<"bls">> => Hex(element(2, MyBls))},
+        #{<<"ao">> => Peer, <<"bls">> => Hex(element(2, blst_nif:keygen(<<9:256>>)))}],
+    Token = <<"0x2222222222222222222222222222222222222222">>,
+    Proposal = #{<<"id">> => 3, <<"status">> => <<"open">>, <<"op">> => <<"migrate">>},
+    InfoOf = fun(Approvals, Floor) -> #{<<"epoch">> => 2, <<"attestors">> => Members,
+        <<"ledgers">> => #{}, <<"proposals">> => [Proposal#{<<"approvals">> => Approvals}],
+        <<"processed">> => #{<<"base">> => #{<<"floor">> => Floor, <<"above">> => []}}} end,
+    ViewOf = fun(Info) -> {#{<<"bridgeinfo">> => hb_json:encode(Info),
+        <<"rootintents">> => <<"{}">>, <<"withdrawals">> => <<"[]">>}, Opts} end,
+    St = #{cfg => #{<<"pusd">> => Root}, opts => Opts, me => Me,
+        keys => #{bls => MyBls}, releases => #{}, lane_committee => [],
+        deposits => #{<<"base:4">> => #{kind => deposit, chain => <<"base">>, nonce => 4,
+            token => Token, recipient => Holder, amount => <<"9">>}}},
+    Base = #{<<"certificate-version">> => <<"pusd-root/v1">>, <<"target">> => Root,
+        <<"author">> => Peer, <<"attestor-epoch">> => <<"2">>},
+    Sign = fun(P) -> hb_message:commit(P, #{<<"priv-wallet">> => PeerWallet}, <<"ans104@1.0">>) end,
+    Apply = Sign(Base#{<<"action">> => <<"Attestor-Apply">>, <<"proposal-id">> => <<"3">>}),
+    Mint = Sign(Base#{<<"action">> => <<"Bridge-Mint">>, <<"chain">> => <<"base">>,
+        <<"deposit-id">> => <<"base:4">>, <<"token">> => Token, <<"recipient">> => Holder,
+        <<"quantity">> => <<"9">>}),
+    Head = #{slot => 9, head => 9, stopped => null},
+    Approved = ViewOf(InfoOf(#{Me => true}, 3)),
+    ?assertMatch({ok, #{<<"signer">> := Me}}, endorse(Apply, Approved, Head, St)),
+    ?assertMatch({ok, #{<<"signer">> := Me}}, endorse(Mint, Approved, Head, St)),
+    % The operator has not approved: the same request is refused.
+    ?assertMatch({error, _}, endorse(Apply, ViewOf(InfoOf(#{Peer => true}, 3)), Head, St)),
+    % The root has minted the deposit: no mint plan, no endorsement.
+    ?assertMatch({error, _}, endorse(Mint, ViewOf(InfoOf(#{Me => true}, 4)), Head, St)),
+    Behind = #{slot => 7, head => 9, stopped => <<"catching up to the schedule: slot 7 of 9">>},
+    ?assertEqual({error, <<"Verified root state is still catching up">>},
+        endorse(Apply, Approved, Behind, St)).
+
+%% A chain signature for a record the replica holds is made on request, once:
+%% the second request is the same answer from memory. A record it does not
+%% hold, or a withdrawal when this node is not a member, is not found.
+chain_sig_on_request_test() ->
+    Me = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Root = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    W = #{<<"id">> => <<"11">>, <<"chain">> => <<"base">>, <<"status">> => <<"pending">>,
+        <<"amount">> => <<"1">>, <<"to">> => <<"0x3333333333333333333333333333333333333333">>,
+        <<"token">> => <<"0x2222222222222222222222222222222222222222">>},
+    Info = fun(Set) -> #{<<"epoch">> => 2, <<"namespace">> => 0, <<"attestors">> => Set} end,
+    View = fun(I) -> {#{<<"bridgeinfo">> => hb_json:encode(I),
+        <<"withdrawals">> => hb_json:encode([W])}, #{}} end,
+    E = #{me => Me, keys => #{base => binary:copy(<<1>>, 32)}, opts => #{}, sigs => #{},
+        ctx => #{cfg => #{<<"pusd">> => Root, <<"base">> => #{<<"chain-id">> => 8453,
+            <<"contract">> => <<"0x1111111111111111111111111111111111111111">>}}}},
+    Member = View(Info([#{<<"ao">> => Me}])),
+    {{ok, #{<<"sig">> := <<"0x", _/binary>>} = Answer}, E1} =
+        chain_sig_now(withdrawal, <<"11">>, Member, E),
+    ?assertEqual(1, map_size(maps:get(sigs, E1))),
+    ?assertMatch({{ok, Answer}, E1}, chain_sig_now(withdrawal, <<"11">>, Member, E1)),
+    % The same signature the pass makes for it.
+    Pass = chain_signatures(Info([#{<<"ao">> => Me}]), [W], 2,
+        maps:merge(maps:get(ctx, E), maps:with([me, keys], E))),
+    ?assertEqual({ok, Answer}, chain_sig_answer(withdrawal, <<"11">>, Pass)),
+    ?assertMatch({{error, not_found}, _}, chain_sig_now(withdrawal, <<"12">>, Member, E)),
+    ?assertMatch({{error, not_found}, _}, chain_sig_now(proposal, <<"11">>, Member, E)),
+    ?assertMatch({{error, not_found}, _},
+        chain_sig_now(withdrawal, <<"11">>, View(Info([#{<<"ao">> => Root}])), E)).
+
+%% A ledger the root still lists whose process is gone: its node answers
+%% every request after a slow miss (here 100 ms). The 216 move receipts that
+%% name it cost one read of its process and one skipped item, not 216 sends
+%% skipped one by one.
+dead_ledger_is_one_read_test_() ->
+    {timeout, 120, fun dead_ledger_is_one_read/0}.
+
+dead_ledger_is_one_read() ->
+    hb:init(),
+    Calls = counters:new(1, []),
+    {ok, URL, Handle} = hb_mock_server:start([{"/[...]", dead,
+        fun(_) -> counters:add(Calls, 1, 1), timer:sleep(100), {404, <<>>} end}]),
+    Id = fun() -> hb_util:human_id(crypto:strong_rand_bytes(32)) end,
+    Root = Id(), Dead = Id(), Account = Id(),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => hb_test_utils:test_store(),
+        <<"hosts-block-internal">> => false },
+    Info = #{ <<"epoch">> => 2, <<"attestors">> => [],
+        <<"ledgers">> => #{ Dead => #{ <<"status">> => <<"active">>, <<"scheduler">> => Id() } } },
+    Receipts = [#{ <<"key">> => <<Dead/binary, "|", (integer_to_binary(N))/binary>>,
+        <<"root">> => Root, <<"source">> => Dead, <<"destination">> => Root,
+        <<"moveId">> => integer_to_binary(N), <<"account">> => Account,
+        <<"quantity">> => <<"1">>, <<"status">> => <<"rejected">>, <<"error">> => <<"x">>,
+        <<"epoch">> => 2 } || N <- lists:seq(1, 216)],
+    St = #{ cfg => #{ <<"pusd">> => Root, <<"scheduler-url">> => URL,
+            <<"fast-ledgers">> => #{ Dead => #{ <<"node">> => URL } } },
+        opts => Opts, me => Id(), sent => #{}, skipped => #{}, root_intents => #{} },
+    try
+        T0 = erlang:monotonic_time(millisecond),
+        St1 = relay_fast_ledgers(Info, [], [], Receipts, 2, St),
+        Ms = erlang:monotonic_time(millisecond) - T0,
+        ?debugFmt("216 receipts naming a dead ledger: ~p ms, ~p requests to its node",
+            [Ms, counters:get(Calls, 1)]),
+        ?assertEqual([<<"ledger:", Dead/binary>>], maps:keys(maps:get(skipped, St1))),
+        ?assert(counters:get(Calls, 1) =< 2),
+        ?assert(Ms < 5000),
+        % The next pass, within the retry, does not read it again: still one
+        % skipped item, no request.
+        Before = counters:get(Calls, 1),
+        St2 = relay_fast_ledgers(Info, [], [], Receipts, 2, St1#{ skipped := #{} }),
+        ?assertEqual([<<"ledger:", Dead/binary>>], maps:keys(maps:get(skipped, St2))),
+        ?assertEqual(Before, counters:get(Calls, 1)),
+        % Past it, it is read once more.
+        Past = maps:map(fun(_, _) -> erlang:monotonic_time(millisecond) - 1 end,
+            maps:get(unread_ledgers, St2)),
+        _ = relay_fast_ledgers(Info, [], [], Receipts, 2, St2#{ skipped := #{}, unread_ledgers := Past }),
+        ?assert(counters:get(Calls, 1) > Before)
+    after hb_mock_server:stop(Handle)
+    end.

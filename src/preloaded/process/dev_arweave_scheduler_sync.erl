@@ -26,7 +26,8 @@
 %%% is a message to nobody, so a stranger's odd transaction cannot stop the
 %%% index. The
 %%% blocks that confirm a batch open the next one, so are not fetched twice;
-%%% a gateway's `retry-after' is waited out; and one call advances the index
+%%% a gateway's `retry-after' is waited out; every listed gateway shares the
+%%% reads (the soonest free one is asked first); and one call advances the index
 %%% for at most `arweave-scheduler-sync-budget-ms', so a read returns the
 %%% committed (older, still complete) schedule instead of waiting out a
 %%% catch-up.
@@ -1129,10 +1130,13 @@ retry_after(_) -> undefined.
 %% any gateway will do: `arweave-scheduler-gateways' lists several, asked in
 %% order until one answers 200. A gateway cooling down after a `429' answers
 %% locally at once (`hb_http_gate'), so the next one is asked immediately.
+%% Each request asks first the gateway whose paced turn comes soonest
+%% (`hb_http_gate:soonest/2'), so the workers spread over every gateway listed
+%% and the index reads at the sum of their rates, not the first one's.
 fetch_opts(Opts) ->
     Opts#{
         <<"arweave-index-blocks">> => false,
-        <<"routes">> => [gateway_route(gateways(Opts))]
+        <<"routes">> => [gateway_route(hb_http_gate:soonest(gateways(Opts), Opts))]
     }.
 
 gateways(Opts) ->
@@ -2447,7 +2451,9 @@ gateway_fallback() ->
         ?assertMatch({ok, #tx{}}, fetch_header_remote(maps:get(<<"id">>, Header), Opts)),
         ?assertMatch({ok, #tx{}}, fetch_header_remote(maps:get(<<"id">>, Second), Opts)),
         ?assert(erlang:monotonic_time(millisecond) - Start < 30000),
-        ?assertEqual(1, counters:get(Busy, 1)),
+        % Asked at most once: first only if the rotation put it first, and
+        % never again once it refused (`hb_http_gate:soonest/2').
+        ?assert(counters:get(Busy, 1) =< 1),
         ?assertEqual(2, counters:get(Good, 1))
     after
         hb_store:stop(Store),
@@ -2464,3 +2470,63 @@ gateways_test() ->
     ?assertMatch(#{ <<"node">> := _ }, gateway_route([<<"https://a">>])),
     ?assertMatch(#{ <<"nodes">> := [_, _], <<"parallel">> := false },
         gateway_route([<<"https://a">>, <<"https://b">>])).
+
+%% Three honest gateways, each paced at 10 requests/s: one sync (3 blocks, 78
+%% headers) reads from all three, at about their summed rate. Asked in written
+%% order, the first gateway's pace (5 s of waiting is within the gate's
+%% patience) took every request, so a fallback list read at one gateway's
+%% rate: the 2026-11-29 catch-up read 6.6 headers/s against arweave.net's
+%% 8/s gate with two more gateways listed and idle.
+gateways_share_a_sync_test_() ->
+    {timeout, 120, fun gateways_share_a_sync/0}.
+
+gateways_share_a_sync() ->
+    Files = honest_files(),
+    Start = fun(Name) ->
+        Calls = counters:new(1, []),
+        {ok, URL, Handle} = hb_mock_server:start([{"/[...]", Name,
+            fun(#{ <<"path">> := <<"/", Path/binary>> }) ->
+                counters:add(Calls, 1, 1),
+                case maps:find(Path, Files) of
+                    {ok, Body} -> {200, Body};
+                    error -> {404, <<>>}
+                end
+            end}]),
+        {URL, Handle, Calls}
+    end,
+    Sync = fun(Gateways) ->
+        hb_http_gate:reset(),
+        Store = hb_test_utils:test_store(hb_store_volatile, <<"ar-sched-share">>),
+        ok = hb_store:start(Store),
+        Opts = #{
+            <<"store">> => [Store],
+            <<"arweave-scheduler-gateways">> => [U || {U, _, _} <- Gateways],
+            <<"http-gate-rates">> =>
+                maps:from_list([{hb_http_gate:host(U), 10} || {U, _, _} <- Gateways]),
+            <<"arweave-scheduler-from">> => 2002970,
+            <<"arweave-scheduler-from-hash">> =>
+                maps:get(<<"indep-hash">>, fixture_block(2002970)),
+            <<"arweave-scheduler-block-batch">> => 1,
+            <<"arweave-scheduler-header-workers">> => 16,
+            <<"arweave-scheduler-fetch-attempts">> => 3
+        },
+        try
+            T0 = erlang:monotonic_time(millisecond),
+            {ok, #{ <<"to">> := 2002970 }, _} = do_sync(not_found, [], Opts),
+            erlang:monotonic_time(millisecond) - T0
+        after hb_store:stop(Store)
+        end
+    end,
+    Gateways = [Start(G) || G <- [g1, g2, g3]],
+    try
+        One = Sync([hd(Gateways)]),
+        [counters:put(C, 1, 0) || {_, _, C} <- Gateways],
+        Three = Sync(Gateways),
+        Served = [counters:get(C, 1) || {_, _, C} <- Gateways],
+        ?debugFmt("one gateway ~p ms, three ~p ms, served ~p", [One, Three, Served]),
+        % 82 requests (current, 3 blocks, 78 headers): ~8 s at 10/s, ~3 s at 30/s.
+        ?assert(One >= 7000),
+        ?assert(Three < One div 2),
+        ?assert(lists:all(fun(N) -> N >= 20 end, Served))
+    after [hb_mock_server:stop(H) || {_, H, _} <- Gateways]
+    end.
