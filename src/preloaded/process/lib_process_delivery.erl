@@ -496,8 +496,16 @@ table_size(Name) ->
 
 %% A deliverer is started from inside its process's worker, so it starts
 %% from the worker's options: hand on the node's (`hb_persistent:outside_worker/1').
+%%
+%% And it runs under the node's scheduling identity, whatever those held: it
+%% signs with it (`sign_opts/2'), and a target on this node judges the push
+%% under the deliverer's own options, admitting a `from-process' only from a
+%% signer they hold (`dev_scheduler_admission:policy/2'). Paralith,
+%% 2026-11-30: two shards' workers lacked it, so their deliverers signed with
+%% the scheduling key and posted without it, every push to a token here was
+%% assigned with no `admit-*', and the token refused each withdrawal's mint.
 deliverer_opts(Opts) ->
-    (hb_persistent:outside_worker(Opts))#{
+    (with_scheduler_identity(hb_persistent:outside_worker(Opts)))#{
         <<"await-inprogress">> => false,
         <<"hashpath">> => ignore,
         <<"spawn-worker">> => false
@@ -2477,6 +2485,22 @@ scheduler_identity_from_key_file_test() ->
         ?assertNot(lists:member(Sched, [hb_util:human_id(hb_opts:address(Opts))])),
         ?assert(is_scheduler(Process, Opts)),
         ?assertEqual(Sched, hb_util:human_id(hb_opts:address(sign_opts(Process, Opts))))
+    after
+        file:delete(Location)
+    end.
+
+%% ...and runs under it: the options a deliverer posts with can act as the
+%% scheduling key, so a door on this node admits its pushes.
+deliverer_posts_under_scheduler_identity_test() ->
+    Location = <<"cache-test-scheduler-key-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary, ".json">>,
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(),
+              <<"scheduler-key-type">> => <<"ed25519">>,
+              <<"scheduler-key-location">> => Location,
+              <<"scheduler-default-commitment-spec">> => <<"ans104@1.0">> },
+    try
+        Sched = hb_util:human_id(ar_wallet:to_address(hb:scheduler_wallet(Opts))),
+        ?assertEqual({error, not_found}, hb_opts:as(Sched, Opts)),
+        ?assertMatch({ok, _}, hb_opts:as(Sched, deliverer_opts(Opts)))
     after
         file:delete(Location)
     end.
