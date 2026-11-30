@@ -651,9 +651,37 @@ root_name(K) ->
 %% root has not minted, a lane exit, move or credit its own lane replica
 %% shows, a release its chain scan saw, a proposal its operator approved. One rule for every committee
 %% action. Execution at the root rechecks everything in canonical order.
+committee_evidence(<<"Ledger-Move-Root">>, P, Info, _View, _St) ->
+    lane_move_evidence(P, Info);
 committee_evidence(_Action, P, _Info, _View, St) ->
     Want = committee_fields(P),
     lists:any(fun({_, Tags}) -> committee_fields(Tags) =:= Want end, maps:get(committee, St, [])).
+
+%% @doc A move out of a lane is its operator's word: a fast ledger is 100%
+%% its operator's, and the root decides only what crosses ledgers. A move is
+%% endorsed when the source lane's registered authority authored it and the
+%% destination accepts the source; the root rechecks the status, escrow and
+%% cap of both. No member replays the lane to see the move. On 2026-11-30
+%% every member's replica of L2 (27 slots a second under the swarm) ran
+%% 82,000 slots behind, replaying under one a second, so a majority never saw
+%% a move less than about fifty minutes old and moves waited up to 94.
+lane_move_evidence(P, Info) ->
+    true = only_fields(P, [<<"action">>, <<"source">>, <<"destination">>, <<"moveid">>,
+        <<"account">>, <<"quantity">>, <<"moveat">>]),
+    Ledgers = maps:get(<<"ledgers">>, Info),
+    Source = root_field(<<"source">>, P),
+    Destination = root_field(<<"destination">>, P),
+    SourceRow = maps:get(Source, Ledgers),
+    DestinationRow = maps:get(Destination, Ledgers),
+    true = Source =/= Destination,
+    true = root_field(<<"author">>, P) =:= lane_authority(SourceRow),
+    true = lists:member(maps:get(<<"status">>, SourceRow), [<<"active">>, <<"draining">>]),
+    true = maps:get(<<"status">>, DestinationRow) =:= <<"active">>,
+    true = lists:member(Source, maps:get(<<"accepts">>, DestinationRow, [])),
+    _ = root_positive_integer(root_field(<<"moveid">>, P)),
+    _ = root_positive_integer(root_field(<<"quantity">>, P)),
+    true = valid_root_address(root_field(<<"account">>, P)),
+    true.
 
 %% @doc An operation's record fields, names normalised: everything but the
 %% certificate's own envelope.
@@ -860,7 +888,8 @@ committee_certificate_approval_test() ->
         #{<<"ao">> => Peer, <<"bls">> => Hex(element(2, blst_nif:keygen(<<9:256>>))),
             <<"base">> => dev_bridge_attestor_sign:base_address(PeerBase)}],
     Info = #{<<"epoch">> => 7, <<"namespace">> => 3, <<"attestors">> => Members,
-        <<"ledgers">> => #{Lane => #{<<"status">> => <<"active">>}, Lane2 => #{<<"status">> => <<"active">>}},
+        <<"ledgers">> => #{Lane => #{<<"status">> => <<"active">>, <<"authority">> => Peer},
+            Lane2 => #{<<"status">> => <<"active">>, <<"authority">> => Me, <<"accepts">> => [Lane]}},
         <<"processed">> => #{<<"base">> => #{<<"floor">> => 2, <<"above">> => []}}},
     W = #{<<"id">> => <<"5">>, <<"chain">> => <<"base">>, <<"status">> => <<"pending">>,
         <<"token">> => Token, <<"to">> => To, <<"amount">> => <<"100">>, <<"sigs">> => #{}},
@@ -913,12 +942,27 @@ committee_certificate_approval_test() ->
     ?assertMatch({ok, _}, Approve(Exit)),
     lists:foreach(Refused, [Exit#{<<"quantity">> => <<"2000001">>}, Exit#{<<"exit-id">> => <<"5">>},
         Exit#{<<"recipient">> => Token}, Exit#{<<"ledger">> => Lane2}]),
+    % A move out of a lane is its operator's word: endorsed when the source
+    % lane's authority (Peer) authored it and the destination accepts the
+    % source, with no replica of the lane and no plan of this member's own.
     Move = Base#{<<"action">> => <<"Ledger-Move-Root">>, <<"source">> => Lane,
-        <<"destination">> => Lane2, <<"move-id">> => <<"9">>, <<"account">> => Holder,
-        <<"quantity">> => <<"30">>},
-    ?assertMatch({ok, _}, Approve(Move)),
-    lists:foreach(Refused, [Move#{<<"destination">> => Root}, Move#{<<"quantity">> => <<"31">>},
-        Move#{<<"move-id">> => <<"10">>}]),
+        <<"destination">> => Lane2, <<"move-id">> => <<"19">>, <<"account">> => Holder,
+        <<"quantity">> => <<"31">>, <<"move-at">> => <<"1796006000000">>},
+    ?assertMatch({ok, _}, root_certificate_approval(Sign(Move, PeerWallet), View,
+        St#{committee => []})),
+    lists:foreach(Refused, [Move#{<<"destination">> => Root}, Move#{<<"destination">> => Lane},
+        Move#{<<"source">> => Lane2, <<"destination">> => Lane},
+        Move#{<<"move-id">> => <<"x">>}, Move#{<<"quantity">> => <<"0">>},
+        Move#{<<"account">> => <<"short">>}, Move#{<<"ledger">> => Lane}]),
+    % Only the source's own operator speaks for it: Lane2's authority is Me.
+    Refused(Move#{<<"source">> => Lane2, <<"destination">> => Lane2}),
+    ?assertMatch({error, _}, root_certificate_approval(Sign(Move#{<<"author">> => Me}, MeWallet),
+        View, St)),
+    % A destination that does not accept the source takes nothing.
+    Closed = Info#{<<"ledgers">> => #{Lane => #{<<"status">> => <<"active">>, <<"authority">> => Peer},
+        Lane2 => #{<<"status">> => <<"active">>, <<"authority">> => Me}}},
+    ?assertMatch({error, _}, root_certificate_approval(Sign(Move, PeerWallet),
+        {State#{<<"bridgeinfo">> => hb_json:encode(Closed)}, Opts}, St)),
     _ = {PeerBase, W},
     % A proposal is endorsed only once this node's operator approved it.
     Proposal = #{<<"id">> => 12, <<"status">> => <<"open">>, <<"approvals">> => #{Peer => true}},
@@ -1696,9 +1740,10 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
     Since = maps:from_list([{K, maps:get(K, maps:get(open_since, St1, #{}), Now)}
         || {Plan, _} <- maps:get(committee, St1, []), K <- [Key(Plan)]]),
     St = St1#{ open_since => Since },
-    Due = [P || P = {Plan, _} <- maps:get(committee, St, []),
+    Due = [P || P = {Plan, Tags} <- maps:get(committee, St, []),
         Now - maps:get(Key(Plan), Sent, 0) >= resend_ms(Cfg),
-        author(Key(Plan), St) orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
+        operator_record(Tags) orelse author(Key(Plan), St)
+            orelse Now - maps:get(Key(Plan), Since) >= resend_ms(Cfg)],
     case Due of
         [] -> St;
         _ ->
@@ -1713,6 +1758,11 @@ committee_certificate(Epoch, St0 = #{ cfg := Cfg, sent := Sent }) ->
 author(Key, #{ index := Index, root_certificate_info := Info }) ->
     erlang:phash2(Key, max(1, length(maps:get(<<"attestors">>, Info, [])))) =:= Index;
 author(_, _) -> true.
+
+%% A lane move is planned only by its source lane's operator
+%% (`own_lane_plans/9'), so the planner is its one author.
+operator_record(#{ <<"action">> := <<"Ledger-Move-Root">> }) -> true;
+operator_record(_) -> false.
 
 committee_action(A) ->
     lists:member(A, [<<"Bridge-Mint">>, <<"Ledger-Exit">>, <<"Ledger-Move-Root">>,
@@ -1949,7 +1999,7 @@ root_release_plans(Root, Ledger, Registry, Moves, Receipts, Epoch, Committee, Ro
     Row = case Rows of RowsMap when is_map(RowsMap) -> maps:get(Ledger, RowsMap, #{}); _ -> #{} end,
     Busy = maps:get(<<"status">>, Row, <<>>) =:= <<"pending">>
         andalso maps:get(<<"epoch">>, Row, -1) =:= Epoch,
-    case maps:get(<<"scheduler">>, Registry, undefined) =:= Me andalso not Busy of
+    case (catch lane_authority(Registry)) =:= Me andalso not Busy of
         false -> [];
         true ->
             Settled = move_receipts(Receipts),
@@ -2186,9 +2236,13 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
         St#{ fast_ledgers => Allowed }
     ),
     maps:fold(
-        fun(Ledger, Spec, S) ->
-                    guard(<<"ledger:", Ledger/binary>>, S, fun() ->
+        fun(Ledger, Spec, S0) ->
+                    guard(<<"ledger:", Ledger/binary>>, S0, fun() ->
                         Node = fast_ledger_node(Spec, Cfg),
+                        S = own_lane_plans(Root, Ledger, Node,
+                            maps:get(Ledger, maps:get(<<"ledgers">>, Info, #{}), #{}),
+                            MoveReceipts, Epoch, length(maps:get(<<"attestors">>, Info)),
+                            Allowed, S0),
                         Needed = lane_needed(Ledger, Deposits,
                             lane_hint(Ledger, Node, maps:get(opts, S))),
                         case Needed andalso lane_view(Ledger, Node, S) of
@@ -2199,13 +2253,9 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                                     L when is_list(L) -> L;
                                     _ -> []
                                 end,
-                                LaneMoves = case key(<<"lanemoves">>, LaneView) of
-                                    L2 when is_list(L2) -> L2;
-                                    _ -> []
-                                end,
                                 Plans = credit_plans(Root, Ledger, LaneInfo, Deposits)
                                     ++ exit_plans(Ledger, LaneExits, Receipts),
-                                S2 = lists:foldl(
+                                lists:foldl(
                                     fun({root, RetryKey, Tags = #{<<"action">> := A}}, Acc) ->
                                             case committee_action(A) of
                                                 true -> committee_plan(RetryKey, Tags, Acc);
@@ -2221,15 +2271,6 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                                     end,
                                     replica_behind(maps:get(stopped, Replica, null), S),
                                     Plans
-                                ),
-                                dispatch_move_plans(
-                                    move_root_plans(Epoch, Ledger, LaneMoves,
-                                        MoveReceipts, Allowed)
-                                    ++ root_release_plans(Root, Ledger,
-                                        maps:get(Ledger, maps:get(<<"ledgers">>, Info, #{}), #{}),
-                                        LaneMoves, MoveReceipts, Epoch,
-                                        length(maps:get(<<"attestors">>, Info)),
-                                        maps:get(root_intents, St, #{}), maps:get(me, St)), S2
                                 );
                             {not_yet, Why} ->
                                 (replica_behind(Why, S))#{ skipped := (maps:get(skipped, S))#{
@@ -2241,6 +2282,26 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
         St1,
         Allowed
     ).
+
+%% @doc The moves out of a lane this member operates (the root's registered
+%% authority for it), read from the lane as its own node computes it: what
+%% leaves a lane is its operator's word (`lane_move_evidence/2'). No other
+%% member plans them, and none replays the lane for them. A lane that cannot
+%% be read plans nothing this pass.
+own_lane_plans(Root, Ledger, Node, Registry, MoveReceipts, Epoch, Committee, Allowed,
+        St = #{ me := Me, opts := Opts }) ->
+    case (catch lane_authority(Registry)) =:= Me of
+        false -> St;
+        true ->
+            case catch lane_rows(Node, Ledger, <<"lanemoves">>, Opts) of
+                Moves when is_list(Moves) ->
+                    dispatch_move_plans(
+                        move_root_plans(Epoch, Ledger, Moves, MoveReceipts, Allowed)
+                        ++ root_release_plans(Root, Ledger, Registry, Moves, MoveReceipts,
+                            Epoch, Committee, maps:get(root_intents, St, #{}), Me), St);
+                _ -> St
+            end
+    end.
 
 %% Note a replica the budget cut short (`replica_cut/2').
 replica_behind(Stopped, St) ->
@@ -2271,8 +2332,7 @@ lane_needed(Ledger, Deposits, Hint) ->
 %% not have, and so unreadable.
 lane_hint(Ledger, Node, Opts) ->
     try
-        {ok, lists:append([lane_rows(Node, Ledger, K, Opts)
-            || K <- [<<"laneexits">>, <<"lanemoves">>]])}
+        {ok, lane_rows(Node, Ledger, <<"laneexits">>, Opts)}
     catch _:_ -> {error, unreadable}
     end.
 
@@ -3282,6 +3342,11 @@ root_release_retry_sequence_test() ->
     ?assertNotEqual(Key, NewKey),
     ?assertEqual(Tags#{<<"rootsequence">> := <<"6">>}, NewTags),
     ?assertEqual([], root_release_plans(Root, Ledger, Registry, [Move], [], 7, 3, Rows, <<"stranger">>)),
+    % A ledger on its node's Ed25519 scheduling key names the node's RSA
+    % wallet as its authority: that wallet is who releases, not the key.
+    Keyed = #{<<"scheduler">> => <<"ed25519-key">>, <<"authority">> => Me},
+    ?assertMatch([{root, _, _}], root_release_plans(Root, Ledger, Keyed, [Move], [], 7, 3, Rows, Me)),
+    ?assertEqual([], root_release_plans(Root, Ledger, Keyed, [Move], [], 7, 3, Rows, <<"ed25519-key">>)),
     lists:foreach(fun(Status) ->
         Receipt = #{<<"key">> => <<"lane|8">>, <<"status">> => Status},
         ?assertEqual([], root_release_plans(Root, Ledger, Registry, [Move], [Receipt], 7, 3, Rows, Me))
