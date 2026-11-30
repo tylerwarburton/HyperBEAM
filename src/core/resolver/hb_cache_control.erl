@@ -899,3 +899,20 @@ process_cached_state_not_stored_test() ->
             Always
         )
     ).
+
+%% ...and never looked up: reading a result on one computes no ID of the
+%% state, and a request that asks for a cached result only gets the miss.
+process_cached_state_not_looked_up_test() ->
+    Cached =
+        #{
+            <<"count">> => <<"1">>,
+            <<"priv">> => #{ <<"process-cached-state">> => true }
+        },
+    Req = #{ <<"path">> => <<"count">> },
+    Opts = #{ <<"store">> => hb_test_utils:test_store() },
+    ?assertEqual(miss, read_resolved(Cached, Req, Opts)),
+    ?assertEqual({continue, Cached, Req},
+        maybe_lookup(Cached, Req, Cached, Req, Opts)),
+    ?assertMatch({error, _},
+        maybe_lookup(Cached, Req, Cached,
+            Req#{ <<"cache-control">> => [<<"only-if-cached">>] }, Opts)).
