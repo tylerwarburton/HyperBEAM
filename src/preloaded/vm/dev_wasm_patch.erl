@@ -191,12 +191,24 @@ lib_abi(Base, Opts) ->
         Abi -> catch hb_util:int(Abi)
     end.
 
-%% A fuel budget from the process (`Key'), else the default. A module without
-%% the pass's fuel global (allowed only with `wasm-patch-allow-uninstrumented')
-%% runs unmetered.
+%% A fuel budget from the process (`Key'), else the node's `wasm-patch-<Key>',
+%% else the default. A module without the pass's fuel global (allowed only
+%% with `wasm-patch-allow-uninstrumented') runs unmetered.
+%%
+%% The node's value is a consensus parameter for every process that does not
+%% name its own: a slot that traps under one budget completes under a larger
+%% one, so every node computing such a process must run the same value, and
+%% a replay from before a slot that needed more must not run with less.
+%% Paralith, 2026-11-30: seven order-book pairs ran out of fuel on a one-time
+%% index conversion that runs before any handler, so no message -- not even
+%% the upgrade that would have skipped it -- could land under the default.
 fuel(Key, Default, Base, #{ fuel := true }, Opts) ->
     case find([Key], Base, Opts) of
-        not_found -> Default;
+        not_found ->
+            case hb_opts:get(<<"wasm-patch-", Key/binary>>, not_found, Opts) of
+                not_found -> Default;
+                NodeFuel -> hb_util:int(NodeFuel)
+            end;
         F -> hb_util:int(F)
     end;
 fuel(_Key, _Default, _Base, #{ fuel := false }, _Opts) ->
@@ -1738,3 +1750,14 @@ bench_summary(Times) ->
         p95_us => lists:nth(max(1, (Len * 95) div 100), Sorted),
         phase_mean_us => Phases
     }.
+
+%% The fuel budget: the process's own, else the node's, else the default.
+node_fuel_fallback_test() ->
+    Info = #{ fuel => true },
+    ?assertEqual(?DEFAULT_FUEL, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, Info, #{})),
+    ?assertEqual(5, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, Info,
+        #{ <<"wasm-patch-fuel-per-slot">> => 5 })),
+    ?assertEqual(7, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{ <<"fuel-per-slot">> => 7 }, Info,
+        #{ <<"wasm-patch-fuel-per-slot">> => 5 })),
+    ?assertEqual(-1, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, #{ fuel => false },
+        #{ <<"wasm-patch-fuel-per-slot">> => 5 })).
