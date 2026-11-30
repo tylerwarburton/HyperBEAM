@@ -659,12 +659,17 @@ committee_evidence(_Action, P, _Info, _View, St) ->
 
 %% @doc A move out of a lane is its operator's word: a fast ledger is 100%
 %% its operator's, and the root decides only what crosses ledgers. A move is
-%% endorsed when the source lane's registered authority authored it and the
-%% destination accepts the source; the root rechecks the status, escrow and
-%% cap of both. No member replays the lane to see the move. On 2026-11-30
-%% every member's replica of L2 (27 slots a second under the swarm) ran
-%% 82,000 slots behind, replaying under one a second, so a majority never saw
-%% a move less than about fifty minutes old and moves waited up to 94.
+%% endorsed when the source lane's registered authority authored it, between
+%% two registered ledgers. Whether it is accepted is the root's decision, and
+%% a refusal is a decision too: the root settles a move from a dead source, to
+%% an inactive destination or to one whose `accepts' does not name the source
+%% as REJECTED, and the lane refunds the holder. A member that refused to
+%% endorse those instead left them locked for good (2026-11-30: every move to
+%% or from L3, whose acceptance graph is empty, 98 of them). No member replays
+%% the lane to see the move. On 2026-11-30 every member's replica of L2 (27
+%% slots a second under the swarm) ran 82,000 slots behind, replaying under
+%% one a second, so a majority never saw a move less than about fifty minutes
+%% old and moves waited up to 94.
 lane_move_evidence(P, Info) ->
     true = only_fields(P, [<<"action">>, <<"source">>, <<"destination">>, <<"moveid">>,
         <<"account">>, <<"quantity">>, <<"moveat">>]),
@@ -672,12 +677,9 @@ lane_move_evidence(P, Info) ->
     Source = root_field(<<"source">>, P),
     Destination = root_field(<<"destination">>, P),
     SourceRow = maps:get(Source, Ledgers),
-    DestinationRow = maps:get(Destination, Ledgers),
+    true = maps:is_key(Destination, Ledgers),
     true = Source =/= Destination,
     true = root_field(<<"author">>, P) =:= lane_authority(SourceRow),
-    true = lists:member(maps:get(<<"status">>, SourceRow), [<<"active">>, <<"draining">>]),
-    true = maps:get(<<"status">>, DestinationRow) =:= <<"active">>,
-    true = lists:member(Source, maps:get(<<"accepts">>, DestinationRow, [])),
     _ = root_positive_integer(root_field(<<"moveid">>, P)),
     _ = root_positive_integer(root_field(<<"quantity">>, P)),
     true = valid_root_address(root_field(<<"account">>, P)),
@@ -943,8 +945,8 @@ committee_certificate_approval_test() ->
     lists:foreach(Refused, [Exit#{<<"quantity">> => <<"2000001">>}, Exit#{<<"exit-id">> => <<"5">>},
         Exit#{<<"recipient">> => Token}, Exit#{<<"ledger">> => Lane2}]),
     % A move out of a lane is its operator's word: endorsed when the source
-    % lane's authority (Peer) authored it and the destination accepts the
-    % source, with no replica of the lane and no plan of this member's own.
+    % lane's authority (Peer) authored it, between registered ledgers, with no
+    % replica of the lane and no plan of this member's own.
     Move = Base#{<<"action">> => <<"Ledger-Move-Root">>, <<"source">> => Lane,
         <<"destination">> => Lane2, <<"move-id">> => <<"19">>, <<"account">> => Holder,
         <<"quantity">> => <<"31">>, <<"move-at">> => <<"1796006000000">>},
@@ -958,11 +960,13 @@ committee_certificate_approval_test() ->
     Refused(Move#{<<"source">> => Lane2, <<"destination">> => Lane2}),
     ?assertMatch({error, _}, root_certificate_approval(Sign(Move#{<<"author">> => Me}, MeWallet),
         View, St)),
-    % A destination that does not accept the source takes nothing.
+    % A destination that does not accept the source, or is not active, is the
+    % root's to refuse (settled REJECTED, so the lane refunds): still endorsed,
+    % or the move would stay locked with no decision ever reaching the root.
     Closed = Info#{<<"ledgers">> => #{Lane => #{<<"status">> => <<"active">>, <<"authority">> => Peer},
-        Lane2 => #{<<"status">> => <<"active">>, <<"authority">> => Me}}},
-    ?assertMatch({error, _}, root_certificate_approval(Sign(Move, PeerWallet),
-        {State#{<<"bridgeinfo">> => hb_json:encode(Closed)}, Opts}, St)),
+        Lane2 => #{<<"status">> => <<"draining">>, <<"authority">> => Me}}},
+    ?assertMatch({ok, _}, root_certificate_approval(Sign(Move, PeerWallet),
+        {State#{<<"bridgeinfo">> => hb_json:encode(Closed)}, Opts}, St#{committee => []})),
     _ = {PeerBase, W},
     % A proposal is endorsed only once this node's operator approved it.
     Proposal = #{<<"id">> => 12, <<"status">> => <<"open">>, <<"approvals">> => #{Peer => true}},
