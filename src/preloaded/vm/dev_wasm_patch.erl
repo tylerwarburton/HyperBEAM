@@ -191,25 +191,27 @@ lib_abi(Base, Opts) ->
         Abi -> catch hb_util:int(Abi)
     end.
 
-%% A fuel budget from the process (`Key'), else the node's `wasm-patch-<Key>',
-%% else the default. A module without the pass's fuel global (allowed only
-%% with `wasm-patch-allow-uninstrumented') runs unmetered.
+%% A fuel budget: the process's own (`Key'), else the default, raised to the
+%% node's `wasm-patch-<Key>' when that is larger -- a floor, never a cap. A
+%% module without the pass's fuel global (allowed only with
+%% `wasm-patch-allow-uninstrumented') runs unmetered.
 %%
-%% The node's value is a consensus parameter for every process that does not
-%% name its own: a slot that traps under one budget completes under a larger
-%% one, so every node computing such a process must run the same value, and
-%% a replay from before a slot that needed more must not run with less.
-%% Paralith, 2026-11-30: seven order-book pairs ran out of fuel on a one-time
-%% index conversion that runs before any handler, so no message -- not even
-%% the upgrade that would have skipped it -- could land under the default.
+%% The node's floor is a consensus parameter: a slot that traps under one
+%% budget completes under a larger one, so every node computing a process must
+%% run the same floor, and a replay from before a slot that needed more must
+%% not run with less. Paralith, 2026-11-30: seven order-book pairs (spawned
+%% with their own 1e11) ran out of fuel on a one-time index conversion that
+%% runs before any handler, so no message -- not even the upgrade that would
+%% have skipped it -- could land.
 fuel(Key, Default, Base, #{ fuel := true }, Opts) ->
-    case find([Key], Base, Opts) of
-        not_found ->
-            case hb_opts:get(<<"wasm-patch-", Key/binary>>, not_found, Opts) of
-                not_found -> Default;
-                NodeFuel -> hb_util:int(NodeFuel)
-            end;
-        F -> hb_util:int(F)
+    Own =
+        case find([Key], Base, Opts) of
+            not_found -> Default;
+            F -> hb_util:int(F)
+        end,
+    case hb_opts:get(<<"wasm-patch-", Key/binary>>, not_found, Opts) of
+        not_found -> Own;
+        NodeFloor -> max(Own, hb_util:int(NodeFloor))
     end;
 fuel(_Key, _Default, _Base, #{ fuel := false }, _Opts) ->
     -1.
@@ -1751,13 +1753,14 @@ bench_summary(Times) ->
         phase_mean_us => Phases
     }.
 
-%% The fuel budget: the process's own, else the node's, else the default.
-node_fuel_fallback_test() ->
+%% The fuel budget: the process's own or the default, raised to the node's floor.
+node_fuel_floor_test() ->
     Info = #{ fuel => true },
+    Node = fun(F) -> #{ <<"wasm-patch-fuel-per-slot">> => F } end,
     ?assertEqual(?DEFAULT_FUEL, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, Info, #{})),
-    ?assertEqual(5, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, Info,
-        #{ <<"wasm-patch-fuel-per-slot">> => 5 })),
-    ?assertEqual(7, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{ <<"fuel-per-slot">> => 7 }, Info,
-        #{ <<"wasm-patch-fuel-per-slot">> => 5 })),
-    ?assertEqual(-1, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, #{ fuel => false },
-        #{ <<"wasm-patch-fuel-per-slot">> => 5 })).
+    ?assertEqual(?DEFAULT_FUEL * 20,
+        fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, Info, Node(?DEFAULT_FUEL * 20))),
+    ?assertEqual(?DEFAULT_FUEL, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, Info, Node(5))),
+    ?assertEqual(9, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{ <<"fuel-per-slot">> => 7 }, Info, Node(9))),
+    ?assertEqual(7, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{ <<"fuel-per-slot">> => 7 }, Info, Node(5))),
+    ?assertEqual(-1, fuel(<<"fuel-per-slot">>, ?DEFAULT_FUEL, #{}, #{ fuel => false }, Node(9))).
