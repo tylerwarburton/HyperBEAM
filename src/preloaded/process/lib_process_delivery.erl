@@ -234,7 +234,7 @@ irreplaceable_definition(ProcID, Opts) ->
 
 %% The same test the scheduler device makes before it schedules a process
 %% here (`dev_scheduler:is_local_scheduler/4').
-is_scheduler(Process, Opts) -> held_schedulers(Process, Opts) =/= [].
+is_scheduler(Process, Opts) -> held_schedulers(Process, with_scheduler_identity(Opts)) =/= [].
 
 %% The schedulers the process names whose keys this node holds, in the order
 %% it names them.
@@ -264,12 +264,46 @@ held_schedulers(Process, Opts) ->
 %% scheduler (`dev_scheduler_admission'), and the node's own key is that only
 %% when the node schedules under it: with a scheduling key of its own
 %% (`scheduler-key-type') every cross-node push went unadmitted.
-sign_opts(Process, Opts) ->
+sign_opts(Process, RawOpts) ->
+    Opts = with_scheduler_identity(RawOpts),
     case held_schedulers(Process, Opts) of
         [Scheduler | _] ->
             {ok, SignOpts} = hb_opts:as(Scheduler, Opts),
             SignOpts;
         [] -> Opts
+    end.
+
+%% Which keys this node schedules and signs with is the node's, not whichever
+%% caller's options a deliverer was started from: options built before the
+%% server added its `scheduler' identity (paralith, 2026-11-29 22:24 on) left
+%% thirteen deliverers judging their processes not their own and signing
+%% their pushes with the node wallet, which every receiver refuses for a
+%% process its scheduling key names. The key is read once from the node's
+%% configured key file (`hb:scheduler_wallet/1') and added when missing.
+with_scheduler_identity(Opts) ->
+    Identities = hb_opts:get(identities, #{}, Opts),
+    case is_map(Identities) andalso maps:is_key(<<"scheduler">>, Identities) of
+        true -> Opts;
+        false ->
+            case node_scheduler_wallet(Opts) of
+                undefined -> Opts;
+                Wallet ->
+                    Opts#{ <<"identities">> =>
+                        (case is_map(Identities) of true -> Identities; false -> #{} end)#{
+                            <<"scheduler">> => #{ <<"priv-wallet">> => Wallet } } }
+            end
+    end.
+
+node_scheduler_wallet(Opts) ->
+    Key = {?MODULE, scheduler_wallet,
+        hb_opts:get(scheduler_key_type, undefined, Opts),
+        hb_opts:get(scheduler_key_location, undefined, Opts)},
+    case persistent_term:get(Key, unset) of
+        unset ->
+            Wallet = try hb:scheduler_wallet(Opts) catch _:_ -> undefined end,
+            Wallet =/= undefined andalso persistent_term:put(Key, Wallet),
+            Wallet;
+        Wallet -> Wallet
     end.
 
 %% @doc A slot of `ProcID' was stored with an outbox: hand it to the process's
@@ -2499,6 +2533,25 @@ stored_commitments_receipt_dropped_test() ->
 %% unavailable if it were asked) and with a miss that would otherwise take
 %% ten minutes to prove. A process's ID is never settled this way, even when
 %% its spawn was signed and noted.
+%% @doc A deliverer started from options that lack the node's `scheduler'
+%% identity still knows the process is its own and signs its pushes with the
+%% scheduling key, read from the node's key file, never with the node wallet.
+scheduler_identity_from_key_file_test() ->
+    Location = <<"cache-test-scheduler-key-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary, ".json">>,
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(),
+              <<"scheduler-key-type">> => <<"ed25519">>,
+              <<"scheduler-key-location">> => Location,
+              <<"scheduler-default-commitment-spec">> => <<"ans104@1.0">> },
+    try
+        Sched = hb_util:human_id(ar_wallet:to_address(hb:scheduler_wallet(Opts))),
+        Process = #{ <<"type">> => <<"Process">>, <<"scheduler">> => Sched },
+        ?assertNot(lists:member(Sched, [hb_util:human_id(hb_opts:address(Opts))])),
+        ?assert(is_scheduler(Process, Opts)),
+        ?assertEqual(Sched, hb_util:human_id(hb_opts:address(sign_opts(Process, Opts))))
+    after
+        file:delete(Location)
+    end.
+
 signer_settles_without_lookup_test() ->
     Store = hb_test_utils:test_store(hb_store_lmdb),
     Gateway = #{ <<"store-module">> => hb_store_gateway,
