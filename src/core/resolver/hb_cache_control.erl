@@ -72,7 +72,7 @@ maybe_lookup(Base, Req, _OriginalBase, OriginalReq, Opts) ->
                     Opts,
                     hb_opts:get(store_scope_resolved, local, Opts)
                 ),
-            case hb_cache:read_resolved(Base, Req, OutputScopedOpts) of
+            case read_resolved(Base, Req, OutputScopedOpts) of
                 {hit, not_found} ->
                     {error, not_found};
                 {hit, {ok, Res}} ->
@@ -96,6 +96,21 @@ maybe_lookup(Base, Req, _OriginalBase, OriginalReq, Opts) ->
     end.
 
 %%% Internal functions
+
+%% @doc The cached result of resolving `Req' on `Base', the mirror of
+%% `maybe_store/5': a result on a process state served from the process cache
+%% is never stored, so it is never looked up either. The lookup is not free:
+%% its key is `Base''s ID, and a process state carries no commitments, so the
+%% ID is computed over the whole published state -- every key encoded and
+%% hashed, every lazy link loaded. On Paralith (2026-11-30) that was one full
+%% ID of a 2-4k-key, 15-30 MB pair state per `compute&slot=N/results' read and
+%% per `/push' (`dev_push:slot_results'): ~180 ms of a ~190 ms read on a
+%% rehearsal node, 12 ms without it, the same body.
+read_resolved(Base, Req, Opts) ->
+    case is_process_cached_state(Base) of
+        true -> miss;
+        false -> hb_cache:read_resolved(Base, Req, Opts)
+    end.
 
 %% @doc Is this a process state served from the process cache? The process
 %% device marks such states privately with `process-cached-state'.
