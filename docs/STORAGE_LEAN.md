@@ -286,7 +286,13 @@ Each file starts with `HBC1` and the SHA-256 of the rest. It is written to
    none is once it answers. The schedule's uploader and its sender scan are not
    requests: they read old slots as `background` (`cold-read`), waiting for a
    place and for the whole range file, and the scan never moves past a slot it
-   could not read (`swept/<pid>`). The
+   could not read (`swept/<pid>`). An old slot costs the share once per range
+   file: each folder's listing is kept and read again only when it names no
+   file for a slot, and the newest 16 files read stay loaded in a fixed set of
+   stores, so the rest of a file's slots are answered locally. The sender
+   scan runs in a process of its own beside the uploader, so reading a
+   history back never holds up a window being posted, and one look at the
+   gateway confirms up to 200 posted windows. The
    scheduler never touches the share: a message the dedupe filters cannot
    rule out waits (503, retry in 1 s) while the IDs of its range file are
    fetched by a process of their own, and is answered from memory on the

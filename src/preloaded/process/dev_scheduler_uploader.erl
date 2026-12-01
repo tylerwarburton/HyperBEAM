@@ -86,9 +86,11 @@
 -define(DEFAULT_USD_PER_GIB, 47.29).
 -define(STATUS, {?MODULE, status}).
 %% Slots scanned for their senders between two writes of `swept/<pid>'.
--define(CLOSE_BATCH, 100).
+-define(CLOSE_BATCH, 1000).
 %% The pause before a scan tries again a slot it could not read.
 -define(SCAN_RETRY_MS, 60000).
+%% Posted windows confirmed in one look at the gateway, at most.
+-define(CONFIRM_WINDOWS, 200).
 
 %% @doc Start the uploader of `ProcID', linked to the caller, or `undefined'
 %% for a process in no upload mode. `Opts' sign its windows; `NodeOpts' are
@@ -186,14 +188,12 @@ start_uploader(ProcID, Mode, ScanTo, Opts, NodeOpts) ->
     NodeWallet = hb_opts:get(priv_wallet, hb:wallet(), NodeOpts),
     spawn_link(
         fun() ->
+            sweep_start(ProcID, ScanTo, Opts, NodeWallet),
             loop(#{
                 id => ProcID,
                 mode => Mode,
                 opts => Opts,
                 node_wallet => NodeWallet,
-                % Scanned for senders through `closed', up to `scan_to'.
-                closed => read_cursor(ProcID, <<"swept">>, Opts),
-                scan_to => ScanTo,
                 cursor => posted(ProcID, Opts),
                 confirmed => cursor(ProcID, Opts),
                 target => read_cursor(ProcID, <<"uploaded">>, Opts),
@@ -235,61 +235,64 @@ read_cursor(ProcID, Kind, Opts) ->
     end.
 
 loop(State0) ->
-    State = pending(confirm_window(close(take(State0, 0))), now_ms()),
+    State = pending(confirm_window(take(State0, 0)), now_ms()),
     case due(State, now_ms()) of
         true -> loop(upload_window(State));
         false -> loop(take(answer(State), wake_after(State, now_ms())))
     end.
 
-%% Scan the next slots assigned before this uploader started for the
-%% processes that sent them, and make each join, its server woken, before the
-%% cursor moves past them: a crash scans them again, and joining twice is
-%% nothing. The server marks the senders of every later slot itself. Only
-%% durable slots (`target') are read.
+%% Scan the slots assigned before this uploader started for the processes
+%% that sent them, and make each join, its server woken, before the cursor
+%% moves past them: a crash scans them again, and joining twice is nothing.
+%% The server marks the senders of every later slot itself.
 %%
-%% The cursor never passes a slot it could not read: the scan stops there and
-%% tries it again after `?SCAN_RETRY_MS', and uploading goes on meanwhile. A
-%% sender is missed only if its slot is gone everywhere. The cursor is
-%% `swept/<pid>': `closed/<pid>' was written by scans that skipped what they
-%% could not read, so every process is scanned once more from its first slot.
-close(State = #{ id := ProcID, opts := Opts, closed := Closed }) ->
-    case scanning(State) andalso scan_wait(State, now_ms()) =:= 0 of
-        false -> State;
+%% The scan is a process of its own, linked to the uploader, so reading a
+%% process's history back from the share never holds up a window being
+%% posted or confirmed. Its cursor never passes a slot it could not read
+%% (one not durable yet, or a share that does not answer): it stops there and
+%% tries again after `?SCAN_RETRY_MS'. A sender is missed only if its slot is
+%% gone everywhere. The cursor is `swept/<pid>': `closed/<pid>' was written
+%% by scans that skipped what they could not read, so every process is
+%% scanned once more from its first slot.
+sweep_start(ProcID, ScanTo, Opts, NodeWallet) ->
+    Swept = read_cursor(ProcID, <<"swept">>, Opts),
+    case Swept < ScanTo of
         true ->
-            #{ scan_to := ScanTo, target := Target, node_wallet := NodeWallet } = State,
-            Last = lists:min([ScanTo, Target, Closed + ?CLOSE_BATCH]),
-            {Swept, Origins} = origins(ProcID, Closed + 1, Last, Opts, []),
-            Self = hb_util:human_id(ProcID),
-            Senders = lists:usort([ D || D <- Origins, D =/= none, D =/= Self ]),
-            case Senders of
-                [] -> ok;
-                _ ->
-                    lists:foreach(fun(D) -> ok = mark(D, Opts) end, Senders),
-                    ok = hb_store:flush(store(Opts), Opts),
-                    lists:foreach(
-                        fun(D) -> wake(D, Opts#{ <<"priv-wallet">> => NodeWallet }) end,
-                        Senders)
-            end,
-            Stalled =
-                case Swept < Last of
-                    true -> #{ scan_retry_at => now_ms() + ?SCAN_RETRY_MS };
-                    false -> #{}
-                end,
-            case Swept > Closed of
-                true ->
-                    ok = hb_store:write(store(Opts),
-                        #{ progress_path(ProcID, <<"swept">>) => hb_util:bin(Swept) }, Opts),
-                    ok = hb_store:flush(store(Opts), Opts);
-                false -> ok
-            end,
-            maps:merge(maps:remove(scan_retry_at, State#{ closed => Swept }), Stalled)
+            spawn_link(fun() ->
+                process_flag(priority, low),
+                sweep(ProcID, Swept, ScanTo, Opts, NodeWallet)
+            end),
+            ok;
+        false -> ok
     end.
 
-scanning(#{ closed := Closed, scan_to := ScanTo, target := Target }) ->
-    Closed < ScanTo andalso Closed < Target.
-
-%% How long the scan waits still after a slot it could not read: 0 when due.
-scan_wait(State, Now) -> max(0, maps:get(scan_retry_at, State, Now) - Now).
+sweep(_ProcID, Swept, ScanTo, _Opts, _NodeWallet) when Swept >= ScanTo -> ok;
+sweep(ProcID, Swept, ScanTo, Opts, NodeWallet) ->
+    Last = min(ScanTo, Swept + ?CLOSE_BATCH),
+    {Read, Origins} = origins(ProcID, Swept + 1, Last, Opts, []),
+    Self = hb_util:human_id(ProcID),
+    Senders = lists:usort([ D || D <- Origins, D =/= none, D =/= Self ]),
+    case Senders of
+        [] -> ok;
+        _ ->
+            lists:foreach(fun(D) -> ok = mark(D, Opts) end, Senders),
+            ok = hb_store:flush(store(Opts), Opts),
+            lists:foreach(
+                fun(D) -> wake(D, Opts#{ <<"priv-wallet">> => NodeWallet }) end,
+                Senders)
+    end,
+    case Read > Swept of
+        true ->
+            ok = hb_store:write(store(Opts),
+                #{ progress_path(ProcID, <<"swept">>) => hb_util:bin(Read) }, Opts),
+            ok = hb_store:flush(store(Opts), Opts);
+        false -> ok
+    end,
+    case Read < Last of
+        true -> timer:sleep(?SCAN_RETRY_MS);
+        false -> ok
+    end,
+    sweep(ProcID, Read, ScanTo, Opts, NodeWallet).
 
 %% The senders of slots `From' to `To', in order, up to the first slot that
 %% cannot be read: `{LastRead, Origins}'.
@@ -339,7 +342,7 @@ due(State = #{ pending_since := Since, latency := Latency }, Now) ->
 %% first. Not `erlang:min/2' over `infinity': OTP's range analysis of it
 %% folded `wake_after(...) =:= 3000' to false although the value was 3000.
 wake_after(State = #{ confirmed := Confirmed, cursor := Cursor }, Now) ->
-    Check = [ 1000 || Confirmed < Cursor ] ++ [ scan_wait(State, Now) || scanning(State) ],
+    Check = [ 1000 || Confirmed < Cursor ],
     Flush =
         case State of
             #{ pending_since := undefined } -> [];
@@ -884,8 +887,12 @@ posted_at_path(ProcID, First) ->
     hb_path:to_binary([<<"~scheduler@1.0">>, <<"upload-posted-at">>,
         hb_util:human_id(ProcID), hb_util:bin(First)]).
 
-%% @doc Confirm only the next contiguous window. Later windows continue posting
-%% while mining is pending. Gateway failures leave the confirmed cursor intact.
+%% @doc Confirm the posted windows from the next one on, as far as they are
+%% contiguously mined: up to `?CONFIRM_WINDOWS' windows in one look at the
+%% gateway (its height, and one query per 100 IDs), so a backlog confirms as
+%% fast as Arweave mines it instead of a window per poll. Later windows keep
+%% posting while mining is pending. Gateway failures leave the confirmed
+%% cursor intact.
 confirm_window(State = #{confirmed := C, cursor := P}) when C >= P -> State;
 confirm_window(State = #{check_at := At}) ->
     case erlang:system_time(millisecond) >= At of
@@ -893,29 +900,47 @@ confirm_window(State = #{check_at := At}) ->
         true -> check_window(State)
     end.
 
-check_window(State = #{id := ProcID, opts := Opts, confirmed := C}) ->
+check_window(State = #{id := ProcID, opts := Opts, confirmed := C, cursor := P}) ->
     Next = State#{check_at => erlang:system_time(millisecond) +
         hb_opts:get(scheduler_upload_poll_ms, 30000, Opts)},
     try
-        Path = window_path(ProcID, C + 1),
-        {ok, Saved} = hb_store:read(store(Opts),
-            #{<<"read">> => Path, <<"exact">> => true}, Opts),
-        Record = binary_to_term(Saved, [safe]),
-        {Last, Bytes} = saved_window(Record),
-        IDs = posted_ids(Record),
-        case mined(IDs, Opts) of
-            true ->
+        Windows = posted_windows(ProcID, C + 1, P, ?CONFIRM_WINDOWS, Opts),
+        Mined = mined(lists:append([ IDs || {_, _, IDs, _} <- Windows ]), Opts),
+        {Done, Pending} =
+            lists:splitwith(
+                fun({_, _, IDs, _}) -> lists:all(fun(ID) -> lists:member(ID, Mined) end, IDs) end,
+                Windows),
+        case Pending of
+            [{First, _, _, Bytes} | _] -> retry_pending(ProcID, First, Bytes, Opts);
+            [] -> ok
+        end,
+        case Done of
+            [] -> Next;
+            _ ->
+                {_, Last, _, _} = lists:last(Done),
                 ok = hb_store:write(store(Opts),
                     #{progress_path(ProcID, <<"confirmed">>) => hb_util:bin(Last)}, Opts),
                 ok = hb_store:flush(store(Opts), Opts),
-                answer(Next#{confirmed => Last, check_at => 0});
-            false ->
-                retry_pending(ProcID, C + 1, Bytes, Opts),
-                Next
+                answer(Next#{confirmed => Last, check_at =>
+                    case Pending of [] -> 0; _ -> maps:get(check_at, Next) end})
         end
     catch Class:Reason ->
         ?event(warning, {schedule_confirmation_retrying, ProcID, Class, Reason}),
         Next
+    end.
+
+%% The persisted windows from slot `First' on, in order, up to `Posted' and
+%% at most `N': `[{First, Last, IDs, Bytes}]'.
+posted_windows(_ProcID, First, Posted, N, _Opts) when First > Posted; N =< 0 -> [];
+posted_windows(ProcID, First, Posted, N, Opts) ->
+    case hb_store:read(store(Opts),
+            #{<<"read">> => window_path(ProcID, First), <<"exact">> => true}, Opts) of
+        {ok, Saved} ->
+            Record = binary_to_term(Saved, [safe]),
+            {Last, Bytes} = saved_window(Record),
+            [{First, Last, posted_ids(Record), Bytes}
+                | posted_windows(ProcID, Last + 1, Posted, N - 1, Opts)];
+        _ -> []
     end.
 
 %% The items a persisted window must have mined: the archive item itself in
@@ -944,8 +969,10 @@ retry_pending(ProcID, First, Bytes, Opts) ->
         false -> ok
     end.
 
-%% @doc Require mined inclusion of every top-level item, including the archive
-%% and separately published payloads. Inclusion is confirmation one.
+%% @doc The IDs of `IDs' mined to the configured depth: every top-level item
+%% of a window must be, the archive and separately published payloads alike.
+%% Inclusion is confirmation one.
+mined([], _Opts) -> [];
 mined(IDs, Opts) ->
     Gateway = hb_util:list(hb_opts:get(scheduler_upload_gateway,
         <<"https://arweave.net">>, Opts)),
@@ -957,7 +984,7 @@ mined(IDs, Opts) ->
     true = is_integer(Depth) andalso Depth >= 1,
     mined_batches(IDs, Height, Depth, Gateway, Opts).
 
-mined_batches([], _Height, _Depth, _Gateway, _Opts) -> true;
+mined_batches([], _Height, _Depth, _Gateway, _Opts) -> [];
 mined_batches(IDs, Height, Depth, Gateway, Opts) ->
     {Batch, Rest} = lists:split(min(100, length(IDs)), IDs),
     Query = <<"query($ids:[ID!]){transactions(ids:$ids,first:100){edges{node{id block{height}}}}}">>,
@@ -968,14 +995,13 @@ mined_batches(IDs, Height, Depth, Gateway, Opts) ->
         [{timeout, 15000}], [{body_format, binary}], Opts),
     #{<<"data">> := #{<<"transactions">> := #{<<"edges">> := Edges}}} =
         hb_json:decode(Response),
-    window_confirmed(Batch, Edges, Height, Depth)
-        andalso mined_batches(Rest, Height, Depth, Gateway, Opts).
+    found(Edges, Height, Depth) ++ mined_batches(Rest, Height, Depth, Gateway, Opts).
 
-window_confirmed(IDs, Edges, Height, Depth) ->
-    Found = [ID || #{<<"node">> := #{<<"id">> := ID,
+%% The IDs of `Edges' mined at least `Depth' blocks deep at `Height'.
+found(Edges, Height, Depth) ->
+    [ID || #{<<"node">> := #{<<"id">> := ID,
         <<"block">> := #{<<"height">> := H}}} <- Edges,
-        is_integer(H), H >= 0, Height - H + 1 >= Depth],
-    lists:all(fun(ID) -> lists:member(ID, Found) end, IDs).
+        is_integer(H), H >= 0, Height - H + 1 >= Depth].
 
 %%% Tests
 
@@ -986,13 +1012,54 @@ confirmation_coverage_test() ->
     A = Edge(<<"archive">>, #{<<"height">> => 98}),
     B = Edge(<<"body">>, #{<<"height">> => 98}),
     IDs = [<<"archive">>, <<"body">>],
-    ?assert(window_confirmed(IDs, [A, B], 100, 3)),
-    ?assertNot(window_confirmed(IDs, [A, B], 99, 3)),
-    ?assertNot(window_confirmed(IDs, [A], 100, 3)),
-    ?assertNot(window_confirmed(IDs, [A, A], 100, 3)),
-    ?assertNot(window_confirmed(IDs, [A, Edge(<<"body">>, null)], 100, 3)),
-    ?assertNot(window_confirmed(IDs,
+    % A window is confirmed when every one of its items is found mined.
+    WindowConfirmed = fun(Want, Edges, Height, Depth) ->
+        lists:all(fun(ID) -> lists:member(ID, found(Edges, Height, Depth)) end, Want)
+    end,
+    ?assert(WindowConfirmed(IDs, [A, B], 100, 3)),
+    ?assertNot(WindowConfirmed(IDs, [A, B], 99, 3)),
+    ?assertNot(WindowConfirmed(IDs, [A], 100, 3)),
+    ?assertNot(WindowConfirmed(IDs, [A, A], 100, 3)),
+    ?assertNot(WindowConfirmed(IDs, [A, Edge(<<"body">>, null)], 100, 3)),
+    ?assertNot(WindowConfirmed(IDs,
         [A, Edge(<<"body">>, #{<<"height">> => 101})], 100, 3)).
+
+%% @doc One look at the gateway (its height, one query) confirms every posted
+%% window that is mined, in order, and stops at the first that is not: a
+%% backlog confirms as fast as Arweave mines it, not a window per poll.
+batched_confirmation_test_() ->
+    {timeout, 60, fun() ->
+        {Gateway, _} = stub_gateway(self()),
+        ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        Opts = #{ <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => hb:wallet(),
+            <<"scheduler-upload-gateway">> => Gateway },
+        Windows = [{0, 9}, {10, 19}, {20, 29}],
+        IDs =
+            [ begin
+                  Msg = hb_message:commit(#{ <<"data">> => hb_util:bin(First) }, Opts, <<"ans104@1.0">>),
+                  Bytes = ar_bundles:serialize(item(Msg, Opts)),
+                  ok = hb_store:write(store(Opts), #{
+                      window_path(ProcID, First) => term_to_binary({?FORMAT, Last, Bytes}),
+                      posted_at_path(ProcID, First) => integer_to_binary(erlang:system_time(second))
+                  }, Opts),
+                  hd(posted_ids({?FORMAT, Last, Bytes}))
+              end
+            || {First, Last} <- Windows ],
+        Self = self(),
+        spawn_link(fun() ->
+            Self ! {checked, check_window(#{ id => ProcID, opts => Opts, confirmed => -1,
+                cursor => 29, waiting => [], check_at => 0 })}
+        end),
+        Mined = fun(ID) -> #{ <<"node">> => #{ <<"id">> => ID, <<"block">> => #{ <<"height">> => 98 } } } end,
+        gateway_reply(<<"100">>),
+        gateway_reply(hb_json:encode(#{ <<"data">> => #{ <<"transactions">> => #{
+            <<"edges">> => [ Mined(ID) || ID <- lists:sublist(IDs, 2) ] } } })),
+        State = receive {checked, S} -> S after 10000 -> error(no_check) end,
+        ?assertEqual(19, maps:get(confirmed, State)),
+        ?assertEqual(19, cursor(ProcID, Opts)),
+        % One look: no third request to the gateway.
+        receive {gateway_request, _} -> error(extra_gateway_request) after 300 -> ok end
+    end}.
 
 %% @doc With no bundler the cursor stays where it is, and a bundler that
 %% refuses (429) is asked again. Once one takes it, the window goes up as one
@@ -1501,7 +1568,7 @@ legacy_window_record_test() ->
 %% and the uploader wakes for it; with nothing pending it is forgotten.
 flush_within_test() ->
     S = #{ cursor => 10, target => 12, confirmed => 10, pending_since => undefined,
-        window_slots => 100, latency => 3600000, closed => 10, scan_to => 10 },
+        window_slots => 100, latency => 3600000 },
     Waiting = pending(S, 0),
     ?assertNot(due(Waiting, 10000)),
     Asked = Waiting#{ flush_at => 5000 },
@@ -1514,11 +1581,9 @@ flush_within_test() ->
 %% waited `latency'; the uploader sleeps until whichever comes first.
 batching_test() ->
     S = #{ cursor => 10, target => 10, confirmed => 10, pending_since => undefined,
-        window_slots => 100, latency => 5000, closed => 10, scan_to => 10 },
+        window_slots => 100, latency => 5000 },
     ?assertNot(due(pending(S, 0), 0)),
     ?assertEqual(infinity, wake_after(pending(S, 0), 0)),
-    % Slots assigned before the uploader started and not scanned yet: at once.
-    ?assertEqual(0, wake_after(pending(S#{ closed => 4 }, 0), 0)),
     Waiting = pending(S#{ target => 15 }, 10),
     ?assertEqual(10, maps:get(pending_since, Waiting)),
     ?assertNot(due(Waiting, 5009)),

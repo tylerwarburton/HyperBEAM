@@ -1180,35 +1180,63 @@ from_sources([{Kind, Dir} | Rest], Cfg, P, Slot, Opts) ->
     end.
 
 from_folder(Cfg, Dir, P, Slot, Opts) ->
-    Files = list_dir(Cfg, filename:join([Dir, "slots", hb_util:list(P)])),
-    Covering =
-        [ F || F <- Files,
-               [A, B | _] <- [string:split(filename:rootname(F), "-", all)],
-               list_to_integer(A) =< Slot, Slot =< list_to_integer(B) ],
-    case Covering of
-        [] -> not_found;
-        [F | _] ->
-            case file_rows(Cfg, filename:join([Dir, "slots", hb_util:list(P), F])) of
-                {ok, Rows} -> read_rows(Rows, slot_path(P, Slot), Opts);
-                error -> not_found
-            end
+    SlotDir = filename:join([Dir, "slots", hb_util:list(P)]),
+    case covering(Cfg, SlotDir, Slot) of
+        none -> not_found;
+        F -> read_in_file(Cfg, filename:join(SlotDir, F), slot_path(P, Slot), Opts, 2)
     end.
 
-%% Read a message from raw rows, through a store of its own.
-read_rows(Rows, Path, Opts) ->
-    Store = #{ <<"store-module">> => hb_store_volatile,
-               <<"name">> => <<"cold-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary>> },
-    ok = hb_store:start(Store),
-    try
-        ok = hb_store:write([Store], maps:from_list(Rows), #{}),
-        ROpts = Opts#{ <<"store">> => [Store] },
-        case hb_cache:read(Path, ROpts) of
-            {ok, Msg} -> {ok, hb_cache:ensure_all_loaded(Msg, ROpts)};
-            _ -> not_found
-        end
-    after
-        catch hb_store:reset(Store),
-        catch hb_store:stop(Store)
+%% The range file of `Dir' that holds `Slot', this node's own before a
+%% replica's, or `none'. From the folder's listing as last read: a range file
+%% is never removed and a new one only ever holds newer slots, so a listing
+%% is read again only when it names no file for `Slot'.
+-define(LISTINGS, hb_store_cold_listings).
+-define(LISTING_DIRS, 256).
+covering(Cfg, Dir, Slot) ->
+    Table = owned_table(?LISTINGS),
+    Known = case ets:lookup(Table, Dir) of [{Dir, _, Held}] -> Held; [] -> [] end,
+    case cover(Known, Slot) of
+        none ->
+            Listed = ranges(list_dir(Cfg, Dir)),
+            ets:insert(Table, {Dir, erlang:unique_integer([monotonic]), Listed}),
+            evict(Table, ?LISTING_DIRS),
+            cover(Listed, Slot);
+        F -> F
+    end.
+
+%% A folder's range files as `{Tagged, From, To, Name}', untagged first.
+ranges(Files) ->
+    lists:sort(
+        [ {Tag =/= [], From, To, F}
+        || F <- Files,
+           [A, B | Tag] <- [string:split(filename:rootname(F), "-", all)],
+           From <- [catch list_to_integer(A)], To <- [catch list_to_integer(B)],
+           is_integer(From), is_integer(To) ]).
+
+cover([], _Slot) -> none;
+cover([{_, From, To, F} | _], Slot) when From =< Slot, Slot =< To -> F;
+cover([_ | Rest], Slot) -> cover(Rest, Slot).
+
+%% Read a message from a range file, through the store its rows are loaded
+%% into (`file_entry/2'). A store is reused for another file once its own
+%% leaves the cache: a read that ran while that happened is not trusted, and
+%% is made again.
+read_in_file(Cfg, Path, Key, Opts, Tries) ->
+    case file_entry(Cfg, Path) of
+        {ok, _Rows, Store, Seq} ->
+            ROpts = Opts#{ <<"store">> => [Store] },
+            Res =
+                try hb_cache:read(Key, ROpts) of
+                    {ok, Msg} -> {ok, hb_cache:ensure_all_loaded(Msg, ROpts)};
+                    _ -> not_found
+                catch _:_ -> not_found
+                end,
+            case loaded(Path, Seq) of
+                true -> Res;
+                false when Tries > 1 -> read_in_file(Cfg, Path, Key, Opts, Tries - 1);
+                false -> not_found
+            end;
+        error -> not_found
     end.
 
 %% A slot from elsewhere: every signature verifies, it names `P' and `Slot',
@@ -1390,28 +1418,86 @@ below_prefix(Path, Prefix) ->
         false -> Path
     end.
 
-%% A range file's rows: from the newest few read (an ETS table, its owner a
-%% process of its own), or from the share. A range file is never rewritten
-%% with other rows (its name is its slots), so a copy read once stays true;
-%% one whose digest does not match is never kept. `{ok, Rows}' or `error'.
+%% The newest few range files read, each with its rows loaded into a store
+%% of a fixed set (`?READ_CACHE_FILES' volatile stores, reused): a slot read
+%% from the share costs a file read and a store load once per file, never a
+%% store started and stopped per slot (each a `persistent_term' write and
+%% erase, and an erase collects every process of the node). A range file is
+%% never rewritten with other rows (its name is its slots), so a copy read
+%% once stays true; one whose digest does not match is never kept.
+%% `{ok, Rows, Store, Seq}' or `error'.
 -define(READ_CACHE, hb_store_cold_read_cache).
--define(READ_CACHE_FILES, 8).
-file_rows(Cfg, Path) ->
-    Table = owned_table(?READ_CACHE),
-    case ets:lookup(Table, Path) of
-        [{Path, _, Rows}] -> {ok, Rows};
+-define(READ_CACHE_FILES, 16).
+-define(READ_LOADER, hb_store_cold_read_loader).
+file_entry(Cfg, Path) ->
+    case ets:lookup(owned_table(?READ_CACHE), Path) of
+        [{Path, Seq, Rows, I}] -> {ok, Rows, read_store(I), Seq};
         [] ->
             case get_file(Cfg, Path) of
-                {ok, #{ rows := Rows }} ->
-                    ets:insert(Table, {Path, erlang:unique_integer([monotonic]), Rows}),
-                    evict(Table, ?READ_CACHE_FILES),
-                    {ok, Rows};
+                {ok, #{ rows := Rows }} -> load(Path, Rows);
                 _ -> error
             end
     end.
 
+%% Whether `Path' is still the file loaded as `Seq'.
+loaded(Path, Seq) ->
+    case ets:lookup(owned_table(?READ_CACHE), Path) of
+        [{Path, Seq, _, _}] -> true;
+        _ -> false
+    end.
+
+read_store(I) ->
+    #{ <<"store-module">> => hb_store_volatile,
+       <<"name">> => <<"cold-read-", (integer_to_binary(I))/binary>> }.
+
+%% Load `Rows' into a store of the set, one load at a time node-wide (one
+%% process, `?READ_LOADER'): the oldest file's store when none is free.
+load(Path, Rows) ->
+    Table = owned_table(?READ_CACHE),
+    Loader = hb_name:singleton(?READ_LOADER, fun() -> loader(Table) end),
+    Ref = make_ref(),
+    Loader ! {load, self(), Ref, Path, Rows},
+    receive {Ref, Reply} -> Reply
+    after 30000 -> error
+    end.
+
+loader(Table) ->
+    receive
+        {load, From, Ref, Path, Rows} ->
+            Reply =
+                try
+                    case ets:lookup(Table, Path) of
+                        [{Path, Seq, Known, I}] -> {ok, Known, read_store(I), Seq};
+                        [] ->
+                            % `{Seq, Path, Index}' of each file held (not its rows).
+                            Held = ets:select(Table,
+                                [{{'$1', '$2', '_', '$3'}, [], [{{'$2', '$1', '$3'}}]}]),
+                            I =
+                                case lists:seq(1, ?READ_CACHE_FILES) -- [ Ix || {_, _, Ix} <- Held ] of
+                                    [Free | _] -> Free;
+                                    [] ->
+                                        {_, OldPath, Oldest} = lists:min(Held),
+                                        ets:delete(Table, OldPath),
+                                        Oldest
+                                end,
+                            % Never `hb_store:start/1': it spawns a new instance
+                            % each call, and a reader that found the old one
+                            % would read it on. The first use starts it, once.
+                            Store = read_store(I),
+                            ok = hb_store:reset([Store], #{}),
+                            ok = hb_store:write([Store], maps:from_list(Rows), #{}),
+                            Seq = erlang:unique_integer([monotonic]),
+                            ets:insert(Table, {Path, Seq, Rows, I}),
+                            {ok, Rows, Store, Seq}
+                    end
+                catch _:_ -> error
+                end,
+            From ! {Ref, Reply},
+            loader(Table)
+    end.
+
 range_rows(Cfg, Rel) ->
-    {ok, Rows} = file_rows(sized(Cfg, maps:get(range_bytes, Cfg)),
+    {ok, Rows, _, _} = file_entry(sized(Cfg, maps:get(range_bytes, Cfg)),
         filename:join(maps:get(path, Cfg), Rel)),
     Rows.
 
@@ -2630,6 +2716,23 @@ past_window_survives_restart_test_() ->
         nothing_lost(Env, Opts, 119)
     end}.
 
+%% A message read from raw rows, through a store of its own.
+rows_read(Rows, Path, Opts) ->
+    Store = #{ <<"store-module">> => hb_store_volatile,
+               <<"name">> => <<"cold-test-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary>> },
+    ok = hb_store:start(Store),
+    try
+        ok = hb_store:write([Store], maps:from_list(Rows), #{}),
+        ROpts = Opts#{ <<"store">> => [Store] },
+        case hb_cache:read(Path, ROpts) of
+            {ok, Msg} -> {ok, hb_cache:ensure_all_loaded(Msg, ROpts)};
+            _ -> not_found
+        end
+    after
+        catch hb_store:reset(Store),
+        catch hb_store:stop(Store)
+    end.
+
 %% Options that ship ranges of ten, fifty a round, so one tick ships them all.
 small_ranges(Opts) ->
     Cold = maps:get(<<"cold-tier">>, Opts),
@@ -2672,6 +2775,32 @@ archived_slots_wait_until_mined_test_() ->
         ok = tick(small_ranges(Opts2#{ <<"scheduler-publish-remote">> => false,
             <<"scheduler-fingerprint-processes">> => [hb_util:human_id(maps:get(p, Env2))] })),
         ?assertNot(local(Env2, 20))
+    end}.
+
+%% @doc An old slot read back costs the share once per range file: the first
+%% slot of a file reads the folder's listing and the file, and every other
+%% slot of that file is answered without the share, here with it hung. The
+%% uploader reads a schedule's history slot by slot; on paralith each read
+%% listed a 6,000-file folder and took a place on the share (2-15 s a slot).
+read_back_once_per_file_test_() ->
+    {timeout, 120, fun() ->
+        Env = #{ opts := Opts0, p := P } = test_env("once"),
+        Opts = small_ranges(Opts0),
+        assign(Env, lists:seq(0, 59), 3600000),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 5)),
+        [ catch ets:delete_all_objects(T) || T <- [?READ_CACHE, ?LISTINGS] ],
+        Background = Opts#{ <<"cold-read">> => <<"background">> },
+        {ok, _} = read_assignment(P, 1, Background),
+        hb_file:hang(true),
+        Read =
+            try [ {S, element(1, read_assignment(P, S, Background))} || S <- lists:seq(2, 9) ]
+            after hb_file:hang(false)
+            end,
+        ?assertEqual([ {S, ok} || S <- lists:seq(2, 9) ], Read),
+        % A slot of another file reads the share again.
+        {ok, A15} = read_assignment(P, 15, Background),
+        ?assertEqual(<<"15">>, hb_ao:get(<<"body/n">>, A15, Opts))
     end}.
 
 %% @doc TRMcN on paralith, 2026-12-01. A build that did not wait for the
@@ -2914,6 +3043,6 @@ journal_duplicates_retire_test_() ->
         ?assertEqual({ok, <<"5">>}, raw(Fresh, message_slot_path(P, ID5))),
         ?assertEqual(read_int(Irr, mark_key(<<"shipped">>, P), -1),
                      read_int(Fresh, mark_key(<<"shipped">>, P), -1)),
-        {ok, A30} = read_rows(closure(Fresh, slot_path(P, 30)), slot_path(P, 30), Opts),
+        {ok, A30} = rows_read(closure(Fresh, slot_path(P, 30)), slot_path(P, 30), Opts),
         ?assertEqual(30, hb_util:int(hb_ao:get(<<"slot">>, A30, Opts)))
     end}.
