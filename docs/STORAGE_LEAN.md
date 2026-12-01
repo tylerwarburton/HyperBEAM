@@ -280,7 +280,13 @@ Each file starts with `HBC1` and the SHA-256 of the rest. It is written to
    (`hb_file:bounded/3`), and the shipper never takes the last 2. A call a
    request waits on (a read by ID, an old slot, a checkpoint to restore) never
    waits for a place, gives up after `read-timeout-ms` (2 s), and is not tried
-   at all while the share is unavailable or for 30 s after one timed out. The
+   at all while the share is unavailable (the last round could not reach it).
+   A slow call fails alone: on a hung share the calls it abandoned hold their
+   places until the mount answers, so later ones are refused at once, and
+   none is once it answers. The schedule's uploader and its sender scan are not
+   requests: they read old slots as `background` (`cold-read`), waiting for a
+   place and for the whole range file, and the scan never moves past a slot it
+   could not read (`swept/<pid>`). The
    scheduler never touches the share: a message the dedupe filters cannot
    rule out waits (503, retry in 1 s) while the IDs of its range file are
    fetched by a process of their own, and is answered from memory on the
@@ -289,8 +295,10 @@ Each file starts with `HBC1` and the SHA-256 of the rest. It is written to
    the share unavailable: `status/0` reports
    `available` false with `unavailable_since` and `last_error`, and the
    `hb_cold_available` gauge drops to 0. Retries back off to 10 minutes.
-   Local slots are deleted only after their file is confirmed **and** they
-   are older than `keep-local-seconds`. An outage therefore costs local disk,
+   Local slots are deleted only once every tier that should hold them does:
+   their file is confirmed, they are below the hot window, and, for a
+   schedule this node archives to Arweave (`hb_archive`), they are mined
+   (`confirmed/<pid>`). The last holds under disk pressure too. An outage therefore costs local disk,
    never data, and the shipper catches up from its markers when the share
    returns (`hb_cold_lag_slots`). Checkpoints and replica snapshots are only
    *added* locally from the share, never removed for it.

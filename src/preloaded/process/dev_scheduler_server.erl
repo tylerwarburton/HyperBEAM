@@ -2515,3 +2515,42 @@ closure_reaches_history_test_() ->
         eventually(fun() -> joined(E, Opts) end),
         eventually(fun() -> uploading(E, Opts) end)
     end}.
+
+%% A slot the sender scan cannot read stops it there: the scan does not pass
+%% it, so its sender is not missed for good. Here E's push into D is the slot
+%% that cannot be read when D joins; once it reads again (on a node: the
+%% share answers) D's next uploader scans it and E joins.
+closure_stops_at_an_unreadable_slot_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, [P, D, E]} = closure_setup(<<"closure-unreadable">>, 3, fun([P, _, _]) -> [P] end),
+        push(E, D, Opts),
+        {Slot, _} = dev_scheduler_cache:latest(D, Opts),
+        [Store] = hb_opts:get(store, [], Opts),
+        ok = hb_store:flush([Store], Opts),
+        #{ <<"db">> := DB } = hb_store:find(Store),
+        Key = <<"~scheduler@1.0/assignments/", D/binary, "/", (integer_to_binary(Slot))/binary>>,
+        {ok, Row} = elmdb:get(DB, Key),
+        {ok, _} = elmdb:delete_batch(DB, [Key]),
+        ?assertEqual(not_found, dev_scheduler_cache:read(D, Slot, Opts)),
+        push(D, P, Opts),
+        Swept = fun() ->
+            case hb_store:read([Store], #{ <<"read">> => hb_archive:progress_path(D, <<"swept">>),
+                    <<"exact">> => true }, Opts) of
+                {ok, V} -> hb_util:int(V);
+                _ -> -1
+            end
+        end,
+        eventually(fun() -> uploading(D, Opts) end),
+        eventually(fun() -> Swept() =:= Slot - 1 end),
+        timer:sleep(200),
+        ?assertEqual(Slot - 1, Swept()),
+        ?assertNot(joined(E, Opts)),
+        % The slot reads again, and D's next uploader scans on from it.
+        ok = elmdb:put_batch(DB, [{Key, Row}]),
+        ok = hb_store:flush([Store], Opts),
+        stop(dev_scheduler_registry:find(D, false, Opts)),
+        eventually(fun() -> dev_scheduler_registry:find(D, false, Opts) =:= not_found end),
+        ok = dev_scheduler_uploader:wake(D, Opts),
+        eventually(fun() -> joined(E, Opts) end),
+        eventually(fun() -> Swept() >= Slot end)
+    end}.

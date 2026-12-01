@@ -38,7 +38,7 @@
 %%% scheduler is a key this node holds. It joins (`fingerprint-joined/<pid>')
 %%% in the same write as the slot that carries its message
 %%% (`dev_scheduler_server:commit/3'), and every uploader scans the slots
-%%% assigned before it started, once (`closed/<pid>'), so every sender into
+%%% assigned before it started, once (`swept/<pid>'), so every sender into
 %%% a process's history joins with it. A joined process is archived as if on
 %%% the fingerprint list, and its server, running or not, is told to start its
 %%% uploader at once (`wake/2'). There is no cap: joining costs one scheduled
@@ -85,8 +85,10 @@
 -define(DEFAULT_UNFUNDED_BACKOFF_MS, 900000).
 -define(DEFAULT_USD_PER_GIB, 47.29).
 -define(STATUS, {?MODULE, status}).
-%% Slots scanned for their senders between two writes of `closed/<pid>'.
+%% Slots scanned for their senders between two writes of `swept/<pid>'.
 -define(CLOSE_BATCH, 100).
+%% The pause before a scan tries again a slot it could not read.
+-define(SCAN_RETRY_MS, 60000).
 
 %% @doc Start the uploader of `ProcID', linked to the caller, or `undefined'
 %% for a process in no upload mode. `Opts' sign its windows; `NodeOpts' are
@@ -107,23 +109,9 @@ start(ProcID, ScanTo, Opts, NodeOpts) ->
 %% @doc Whether this node pays to archive `ProcID' whole.
 allowed(ProcID, Opts) -> mode(ProcID, Opts) =:= full.
 
-%% @doc `full', `fingerprint' or `none': how this node archives `ProcID'.
-%% A process on both lists is archived whole; one that joined (`mark/2') and
-%% is on neither, by fingerprint.
-mode(ProcID, Opts) ->
-    Listed = fun(Key) ->
-        lists:member(hb_util:human_id(ProcID), list_option(hb_opts:get(Key, [], Opts), Opts))
-    end,
-    case {Listed(scheduler_upload_processes), Listed(scheduler_fingerprint_processes)} of
-        {true, _} -> full;
-        {false, true} -> fingerprint;
-        _ ->
-            case hb_store:read(store(Opts),
-                    #{ <<"read">> => joined_path(ProcID), <<"exact">> => true }, Opts) of
-                {ok, _} -> fingerprint;
-                _ -> none
-            end
-    end.
+%% @doc `full', `fingerprint' or `none': how this node archives `ProcID'
+%% (`hb_archive:mode/2'). A process joins by `mark/2'.
+mode(ProcID, Opts) -> hb_archive:mode(ProcID, Opts).
 
 %% @doc Make `ProcID' join the archived set, unless it is in it already: one
 %% row, written only the first time, and not flushed here (the server writes
@@ -204,7 +192,7 @@ start_uploader(ProcID, Mode, ScanTo, Opts, NodeOpts) ->
                 opts => Opts,
                 node_wallet => NodeWallet,
                 % Scanned for senders through `closed', up to `scan_to'.
-                closed => read_cursor(ProcID, <<"closed">>, Opts),
+                closed => read_cursor(ProcID, <<"swept">>, Opts),
                 scan_to => ScanTo,
                 cursor => posted(ProcID, Opts),
                 confirmed => cursor(ProcID, Opts),
@@ -231,9 +219,8 @@ start_uploader(ProcID, Mode, ScanTo, Opts, NodeOpts) ->
     ).
 
 %% @doc The highest slot below which (and at which) every slot is confirmed,
-%% or -1.
-cursor(ProcID, Opts) ->
-    read_cursor(ProcID, <<"confirmed">>, Opts).
+%% or -1. The cold tier deletes no slot of an archived process above it.
+cursor(ProcID, Opts) -> hb_archive:confirmed(ProcID, Opts).
 
 %% @doc The contiguous range accepted by the bundler, without mining claims.
 posted(ProcID, Opts) ->
@@ -259,16 +246,21 @@ loop(State0) ->
 %% cursor moves past them: a crash scans them again, and joining twice is
 %% nothing. The server marks the senders of every later slot itself. Only
 %% durable slots (`target') are read.
+%%
+%% The cursor never passes a slot it could not read: the scan stops there and
+%% tries it again after `?SCAN_RETRY_MS', and uploading goes on meanwhile. A
+%% sender is missed only if its slot is gone everywhere. The cursor is
+%% `swept/<pid>': `closed/<pid>' was written by scans that skipped what they
+%% could not read, so every process is scanned once more from its first slot.
 close(State = #{ id := ProcID, opts := Opts, closed := Closed }) ->
-    case scanning(State) of
+    case scanning(State) andalso scan_wait(State, now_ms()) =:= 0 of
         false -> State;
         true ->
             #{ scan_to := ScanTo, target := Target, node_wallet := NodeWallet } = State,
             Last = lists:min([ScanTo, Target, Closed + ?CLOSE_BATCH]),
+            {Swept, Origins} = origins(ProcID, Closed + 1, Last, Opts, []),
             Self = hb_util:human_id(ProcID),
-            Senders =
-                lists:usort([ D || Slot <- lists:seq(Closed + 1, Last),
-                    D <- [slot_origin(ProcID, Slot, Opts)], D =/= none, D =/= Self ]),
+            Senders = lists:usort([ D || D <- Origins, D =/= none, D =/= Self ]),
             case Senders of
                 [] -> ok;
                 _ ->
@@ -278,25 +270,48 @@ close(State = #{ id := ProcID, opts := Opts, closed := Closed }) ->
                         fun(D) -> wake(D, Opts#{ <<"priv-wallet">> => NodeWallet }) end,
                         Senders)
             end,
-            ok = hb_store:write(store(Opts),
-                #{ progress_path(ProcID, <<"closed">>) => hb_util:bin(Last) }, Opts),
-            ok = hb_store:flush(store(Opts), Opts),
-            State#{ closed => Last }
+            Stalled =
+                case Swept < Last of
+                    true -> #{ scan_retry_at => now_ms() + ?SCAN_RETRY_MS };
+                    false -> #{}
+                end,
+            case Swept > Closed of
+                true ->
+                    ok = hb_store:write(store(Opts),
+                        #{ progress_path(ProcID, <<"swept">>) => hb_util:bin(Swept) }, Opts),
+                    ok = hb_store:flush(store(Opts), Opts);
+                false -> ok
+            end,
+            maps:merge(maps:remove(scan_retry_at, State#{ closed => Swept }), Stalled)
     end.
 
 scanning(#{ closed := Closed, scan_to := ScanTo, target := Target }) ->
     Closed < ScanTo andalso Closed < Target.
 
-%% A slot's sender (`origin/2'), or `none'. A slot that cannot be read is
-%% logged and skipped rather than stopping the uploader, and with it the
-%% process's server.
+%% How long the scan waits still after a slot it could not read: 0 when due.
+scan_wait(State, Now) -> max(0, maps:get(scan_retry_at, State, Now) - Now).
+
+%% The senders of slots `From' to `To', in order, up to the first slot that
+%% cannot be read: `{LastRead, Origins}'.
+origins(_ProcID, From, To, _Opts, Acc) when From > To -> {To, Acc};
+origins(ProcID, From, To, Opts, Acc) ->
+    case slot_origin(ProcID, From, Opts) of
+        unreadable -> {From - 1, Acc};
+        Origin -> origins(ProcID, From + 1, To, Opts, [Origin | Acc])
+    end.
+
+%% A slot's sender (`origin/2'), `none', or `unreadable'. The uploader is not
+%% a request: an old slot is read from the share as a `background' call
+%% (`hb_store_cold'), which waits for its place and its file.
 slot_origin(ProcID, Slot, Opts) ->
-    case dev_scheduler_cache:read(ProcID, Slot, Opts) of
+    case dev_scheduler_cache:read(ProcID, Slot, background(Opts)) of
         {ok, Assignment} -> origin(Assignment, Opts);
         not_found ->
-            ?event(warning, {closure_slot_not_found, {proc_id, ProcID}, {slot, Slot}}),
-            none
+            ?event(warning, {closure_slot_unreadable, {proc_id, ProcID}, {slot, Slot}}),
+            unreadable
     end.
+
+background(Opts) -> Opts#{ <<"cold-read">> => <<"background">> }.
 
 %% Since when the oldest slot not posted yet has waited: set when one first
 %% waits, kept while any does.
@@ -324,7 +339,7 @@ due(State = #{ pending_since := Since, latency := Latency }, Now) ->
 %% first. Not `erlang:min/2' over `infinity': OTP's range analysis of it
 %% folded `wake_after(...) =:= 3000' to false although the value was 3000.
 wake_after(State = #{ confirmed := Confirmed, cursor := Cursor }, Now) ->
-    Check = [ 1000 || Confirmed < Cursor ] ++ [ 0 || scanning(State) ],
+    Check = [ 1000 || Confirmed < Cursor ] ++ [ scan_wait(State, Now) || scanning(State) ],
     Flush =
         case State of
             #{ pending_since := undefined } -> [];
@@ -739,7 +754,7 @@ linked([ID | IDs], Have, Opts) ->
     end.
 
 read_slot(ProcID, Slot, Opts) ->
-    case dev_scheduler_cache:read(ProcID, Slot, Opts) of
+    case dev_scheduler_cache:read(ProcID, Slot, background(Opts)) of
         {ok, Assignment} ->
             {hb_maps:get(<<"body">>, Assignment, #{}, Opts), Assignment};
         not_found -> throw({assignment_not_found, Slot})
@@ -849,16 +864,11 @@ logged_header(Name) ->
     lists:member(Lower, ["retry-after", "content-type", "reason", "status"])
         orelse lists:prefix("x-", Lower).
 
-store(Opts) ->
-    hb_opts:get(scheduler_store, hb_opts:get(store, no_viable_store, Opts), Opts).
+store(Opts) -> hb_archive:store(Opts).
 
-progress_path(ProcID, Kind) ->
-    hb_path:to_binary(
-        [<<"~scheduler@1.0">>, Kind, hb_util:human_id(ProcID)]).
+progress_path(ProcID, Kind) -> hb_archive:progress_path(ProcID, Kind).
 
-joined_path(ProcID) ->
-    hb_path:to_binary(
-        [<<"~scheduler@1.0">>, <<"fingerprint-joined">>, hb_util:human_id(ProcID)]).
+joined_path(ProcID) -> hb_archive:joined_path(ProcID).
 
 window_path(ProcID, First) ->
     hb_path:to_binary([<<"~scheduler@1.0">>, <<"upload-windows">>,

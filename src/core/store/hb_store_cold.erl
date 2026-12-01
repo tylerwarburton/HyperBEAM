@@ -76,9 +76,21 @@
 %%% read by ID, an old slot, a checkpoint to restore) is `foreground': it
 %%% never waits for a place among the node's bounded calls (`hb_file:
 %%% bounded/3'), whose last places the shipper never takes; it gives up after
-%%% `read-timeout-ms'; and while the share is unavailable, or a foreground
-%%% call to it timed out in the last `?TRIP_MS', it is not tried at all. The
-%%% scheduler itself never waits on the share (`seen/4').
+%%% `read-timeout-ms'; and while the share is unavailable (the last round
+%%% could not reach it) it is not tried at all. A slow call fails alone: on a
+%%% hung share the calls it abandoned hold their places until the mount
+%%% answers, so every later foreground call is refused at once, and none is
+%%% once it answers. The scheduler itself never waits on the share
+%%% (`seen/4'). A caller that is not a request (the schedule's uploader and
+%%% its sender scan) reads old slots as `background' (`cold-read'), waiting
+%%% for its place and its file.
+%%%
+%%% A slot leaves local disk only once every tier that should hold it does:
+%%% its range is verified on the share, it is below the hot window, and, for
+%%% a schedule this node archives to Arweave (`hb_archive'), it is mined to
+%%% the configured depth (`confirmed/<pid>'). The last holds under disk
+%%% pressure too: an unfunded bundler costs local disk, never the only copy
+%%% the archive would have been made from.
 %%%
 %%% A process's window is also capped in bytes: its newest slots up to
 %%% `hot-slots' or up to `hot-bytes-per-process' of their rows, whichever
@@ -198,8 +210,6 @@
 -define(BUSY_PAUSE_MS, 200).
 %% After a foreground call timed out, foreground calls skip the share this
 %% long (unless a round reaches it first).
--define(TRIP_MS, 30000).
--define(TRIP, {?MODULE, trip}).
 %% The newest range files whose dedupe IDs `seen/4' fetched, at most.
 -define(SEEN_FILES, 256).
 -define(DAY_MS, 86400000).
@@ -379,7 +389,6 @@ round(Cfg, Opts) ->
     Result.
 
 available({ok, _}) ->
-    untrip(),
     case maps:get(available, status(), true) of
         false -> ?event(warning, {cold_tier_available_again});
         true -> ok
@@ -465,16 +474,18 @@ set_gauge(Name, Value) ->
 %% process: through the node's one `file_server_2', a hung mount held every
 %% file call of the node, and every compute that read `hb_store_fs' waited.
 %% A `foreground' call (`fg/1') is not made while the share is known to be
-%% away, never waits for a place, and a timeout trips the others for
-%% `?TRIP_MS'.
+%% away (the last round could not reach it), and never waits for a place.
+%% One that times out fails alone: on a hung share the calls it abandoned
+%% keep their places until the mount answers, so every foreground call after
+%% them is `busy' at once, and none is refused once the share answers again.
 io(#{ kind := foreground } = Cfg, Fun) ->
-    case maps:get(available, status(), true) andalso not tripped() of
+    case maps:get(available, status(), true) of
         false -> throw({cold_io, unavailable});
         true ->
             case hb_file:bounded(Fun, maps:get(io_timeout, Cfg), foreground) of
                 {ok, Res} -> Res;
                 {error, busy} -> throw({cold_io, busy});
-                {error, timeout} -> trip(), throw({cold_io, timeout});
+                {error, timeout} -> throw({cold_io, timeout});
                 {error, {'EXIT', Why}} -> throw({cold_io, Why})
             end
     end;
@@ -490,27 +501,15 @@ io(Cfg, Fun) ->
 fg(undefined) -> undefined;
 fg(Cfg) -> Cfg#{ kind => foreground, io_timeout => maps:get(read_timeout, Cfg) }.
 
-trip() ->
-    atomics:put(trip_ref(), 1, erlang:monotonic_time(millisecond) + ?TRIP_MS).
-
-untrip() -> atomics:put(trip_ref(), 1, 0).
-
-%% 0 is "not tripped": monotonic time is negative on most VMs, so 0 read as a
-%% deadline would trip every call forever.
-tripped() ->
-    case atomics:get(trip_ref(), 1) of
-        0 -> false;
-        Until -> Until > erlang:monotonic_time(millisecond)
-    end.
-
-trip_ref() ->
-    case persistent_term:get(?TRIP, undefined) of
-        undefined ->
-            Ref = atomics:new(1, [{signed, true}]),
-            % A race makes two; the one kept is the one everyone reads after.
-            persistent_term:put(?TRIP, Ref),
-            persistent_term:get(?TRIP);
-        Ref -> Ref
+%% The settings of a read of an old slot: `foreground', unless the caller is
+%% not a request and says so (`cold-read' => `background': the schedule's
+%% uploader, its sender scan). A background read waits for its place and is
+%% allowed the time a whole range file takes at `min-rate-bytes'.
+reader(undefined, _Opts) -> undefined;
+reader(Cfg, Opts) ->
+    case is_map(Opts) andalso maps:get(<<"cold-read">>, Opts, <<"foreground">>) of
+        <<"background">> -> sized(Cfg, maps:get(range_bytes, Cfg));
+        _ -> fg(Cfg)
     end.
 
 %% Write a term as a cold file, durably: `.tmp', synced, renamed. `{Bytes,
@@ -877,12 +876,25 @@ prune_slots(Cfg, Level, Opts) ->
            Head <- [head(Store, P, Shipped)] ],
     Windows = windows(Cfg, Level,
         [ {K, read_int(Store, mark_key(<<"slot-bytes">>, P), 0)} || {K = {Store, P}, _, _, _} <- Procs ], Opts),
+    Own = irr(Opts),
     Counts =
-        [ prune_ranges(Store, DB, P, Head - maps:get(K, Windows), Ranges, 0)
+        [ prune_ranges(Store, DB, P,
+              min(Head - maps:get(K, Windows), archived(Store =:= Own, P, Opts)), Ranges, 0)
         || {K = {Store, P}, DB, Head, Ranges} <- Procs, Ranges =/= [] ],
     status_update(fun(S) -> S#{ windows_capped => maps:size(maps:filter(
         fun(_, W) -> W < maps:get(hot_slots, Cfg) end, Windows)) } end),
     #{ done => length([ C || C <- Counts, C > 0 ]), pruned => lists:sum(Counts) }.
+
+%% The newest slot of `P' that its Arweave archive lets leave local disk: any
+%% (`infinity'), unless this node archives `P' (`hb_archive'), then those
+%% mined to the configured depth. Only the scheduler's own store is archived
+%% here; a replica's schedule is its scheduler's to archive.
+archived(false, _P, _Opts) -> infinity;
+archived(true, P, Opts) ->
+    case hb_archive:archives(P, Opts) of
+        true -> hb_archive:confirmed(P, Opts);
+        false -> infinity
+    end.
 
 %% Each process's hot window: its newest `hot-slots', or as many as fit in
 %% `hot-bytes-per-process' at its bytes per slot, whichever is fewer, never
@@ -1135,7 +1147,7 @@ names_in(Cfg, Dir) ->
 %% or `not_found'. Never throws: the share being gone is a miss.
 read_assignment(P0, Slot, Opts) ->
     P = hb_util:human_id(P0),
-    case fg(config(Opts)) of
+    case reader(config(Opts), Opts) of
         undefined -> not_found;
         Cfg ->
             Sources =
@@ -1176,8 +1188,8 @@ from_folder(Cfg, Dir, P, Slot, Opts) ->
     case Covering of
         [] -> not_found;
         [F | _] ->
-            case get_file(Cfg, filename:join([Dir, "slots", hb_util:list(P), F])) of
-                {ok, #{ rows := Rows }} -> read_rows(Rows, slot_path(P, Slot), Opts);
+            case file_rows(Cfg, filename:join([Dir, "slots", hb_util:list(P), F])) of
+                {ok, Rows} -> read_rows(Rows, slot_path(P, Slot), Opts);
                 error -> not_found
             end
     end.
@@ -1379,20 +1391,29 @@ below_prefix(Path, Prefix) ->
     end.
 
 %% A range file's rows: from the newest few read (an ETS table, its owner a
-%% process of its own), or from the share.
+%% process of its own), or from the share. A range file is never rewritten
+%% with other rows (its name is its slots), so a copy read once stays true;
+%% one whose digest does not match is never kept. `{ok, Rows}' or `error'.
 -define(READ_CACHE, hb_store_cold_read_cache).
 -define(READ_CACHE_FILES, 8).
-range_rows(Cfg, Rel) ->
+file_rows(Cfg, Path) ->
     Table = owned_table(?READ_CACHE),
-    case ets:lookup(Table, Rel) of
-        [{Rel, _, Rows}] -> Rows;
+    case ets:lookup(Table, Path) of
+        [{Path, _, Rows}] -> {ok, Rows};
         [] ->
-            {ok, #{ rows := Rows }} = get_file(sized(Cfg, maps:get(range_bytes, Cfg)),
-                filename:join(maps:get(path, Cfg), Rel)),
-            ets:insert(Table, {Rel, erlang:unique_integer([monotonic]), Rows}),
-            evict(Table, ?READ_CACHE_FILES),
-            Rows
+            case get_file(Cfg, Path) of
+                {ok, #{ rows := Rows }} ->
+                    ets:insert(Table, {Path, erlang:unique_integer([monotonic]), Rows}),
+                    evict(Table, ?READ_CACHE_FILES),
+                    {ok, Rows};
+                _ -> error
+            end
     end.
+
+range_rows(Cfg, Rel) ->
+    {ok, Rows} = file_rows(sized(Cfg, maps:get(range_bytes, Cfg)),
+        filename:join(maps:get(path, Cfg), Rel)),
+    Rows.
 
 %% A named public table, its owner a process of its own.
 owned_table(Name) ->
@@ -2607,6 +2628,89 @@ past_window_survives_restart_test_() ->
         ?assert(local(Env, 119)),
         ?assert(local(Env, 0)),
         nothing_lost(Env, Opts, 119)
+    end}.
+
+%% Options that ship ranges of ten, fifty a round, so one tick ships them all.
+small_ranges(Opts) ->
+    Cold = maps:get(<<"cold-tier">>, Opts),
+    Opts#{ <<"cold-tier">> => Cold#{ <<"range-slots">> => 10, <<"ranges-per-round">> => 50 } }.
+
+%% The uploader's `confirmed' cursor of `P' (`hb_archive'), as it writes it.
+mined(#{ irr := Irr, p := P }, N) ->
+    ok = hb_store:write([Irr],
+        #{ hb_archive:progress_path(P, <<"confirmed">>) => integer_to_binary(N) }, #{}),
+    ok = hb_store:flush([Irr], #{}).
+
+%% @doc A schedule this node archives leaves local disk only as far as it is
+%% mined. Verified on the share and below the hot window is not enough: the
+%% uploader reads every slot it posts from here. A node that does not publish
+%% archives nothing, and its window alone decides.
+archived_slots_wait_until_mined_test_() ->
+    {timeout, 120, fun() ->
+        Env = #{ opts := Opts0, p := P } = test_env("mined"),
+        Opts = small_ranges(Opts0#{
+            <<"scheduler-fingerprint-processes">> => [hb_util:human_id(P)] }),
+        assign(Env, lists:seq(0, 59), 3600000),
+        % Shipped and verified, below the window, not mined: every slot stays.
+        ok = tick(Opts),
+        ?assertMatch(#{ verified_ranges := N } when N >= 4, status()),
+        ?assert(lists:all(fun(N) -> local(Env, N) end, lists:seq(0, 59))),
+        % Mined to 25: the ranges wholly at or below it go, and none above.
+        mined(Env, 25),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 19)),
+        ?assert(local(Env, 20)),
+        ?assert(local(Env, 30)),
+        % Mined past the window: the window decides again.
+        mined(Env, 59),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 40)),
+        ?assert(local(Env, 44)),
+        % Not publishing: nothing is archived, so nothing waits.
+        Env2 = #{ opts := Opts2 } = test_env("unpublished"),
+        assign(Env2, lists:seq(0, 59), 3600000),
+        ok = tick(small_ranges(Opts2#{ <<"scheduler-publish-remote">> => false,
+            <<"scheduler-fingerprint-processes">> => [hb_util:human_id(maps:get(p, Env2))] })),
+        ?assertNot(local(Env2, 20))
+    end}.
+
+%% @doc TRMcN on paralith, 2026-12-01. A build that did not wait for the
+%% archive deleted slots of a fingerprinted schedule that were not mined; they
+%% are on the share; and a read of the share had just timed out, which then
+%% refused every read for 30 s, so each one fell through to the gateway (429)
+%% and the uploader stopped at `assignment_not_found'. Now the slots read back
+%% at once, in the foreground and in the background (the uploader), and
+%% nothing more of the schedule leaves local disk until it is mined.
+unmined_pruned_slots_read_back_test_() ->
+    {timeout, 120, fun() ->
+        Env = #{ opts := Opts0, p := P } = test_env("trmcn"),
+        Before = small_ranges(Opts0),
+        assign(Env, lists:seq(0, 59), 3600000),
+        % Pruned to the window, as by a build that did not wait for the archive.
+        ok = tick(Before),
+        ?assertNot(local(Env, 5)),
+        Opts = Before#{ <<"scheduler-fingerprint-processes">> => [hb_util:human_id(P)] },
+        % A read that times out: the share stalls for it alone.
+        catch ets:delete_all_objects(?READ_CACHE),
+        hb_file:hang(true),
+        try ?assertEqual(not_found, read_assignment(P, 5, Opts))
+        after hb_file:hang(false)
+        end,
+        Idle = fun Idle(0) -> ?assertEqual(0, hb_file:in_flight());
+                   Idle(N) -> case hb_file:in_flight() of 0 -> ok; _ -> timer:sleep(10), Idle(N - 1) end
+               end,
+        Idle(200),
+        % The share answers again, and nothing refuses it.
+        {ok, A5} = read_assignment(P, 5, Opts),
+        ?assertEqual(<<"5">>, hb_ao:get(<<"body/n">>, A5, Opts)),
+        catch ets:delete_all_objects(?READ_CACHE),
+        {ok, A6} = read_assignment(P, 6, Opts#{ <<"cold-read">> => <<"background">> }),
+        ?assert(hb_message:verify(A6, all, Opts)),
+        % Unmined: what is still local stays, however far the window moves.
+        assign(Env, lists:seq(60, 99), 3600000),
+        ok = tick(Opts),
+        ?assert(lists:all(fun(N) -> local(Env, N) end, lists:seq(44, 99))),
+        nothing_lost(Env, Opts, 99)
     end}.
 
 %% @doc At a steady rate the local store stops growing once processes pass
