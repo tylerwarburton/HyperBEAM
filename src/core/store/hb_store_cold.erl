@@ -189,7 +189,7 @@
 -module(hb_store_cold).
 -export([maybe_start/1, status/0, tick/1, config/1]).
 -export([read_assignment/3, restore_checkpoint/3, ship_replica/3, restore_replica/4]).
--export([seen/4, register_source/1, restore/2]).
+-export([seen/4, register_source/1, restore/2, repair_range/5]).
 %% A read-only store (`store-module' `hb_store_cold'): reads by ID from the share.
 -export([scope/1, read/3]).
 -ifdef(TEST).
@@ -765,6 +765,15 @@ take_range(_Store, _P, _Slots, _MaxSlots, _MaxBytes, Range, Rows, _Bytes) ->
 %% file's hash, which `confirm/3' turns into a range row once it is proven.
 write_range(Cfg, Store, P, Range, Rows, Opts) ->
     From = hd(Range), To = lists:last(Range),
+    case incomplete(maps:get(tag, Cfg, ""), P, Range, Rows, Opts) of
+        [] -> ok;
+        Missing ->
+            ?event(error, {cold_slots_incomplete, {process, P}, {slots, Missing}}),
+            set_gauge(hb_cold_incomplete_slots, length(Missing)),
+            status_update(fun(S) -> S#{ incomplete => maps:put(P, Missing,
+                maps:get(incomplete, S, #{})) } end),
+            throw({incomplete_slots, Missing})
+    end,
     Ms = assignment_ms(Store, P, To, Opts),
     File = range_file(Cfg, P, From, To),
     {Bytes, Digest} =
@@ -786,6 +795,65 @@ write_range(Cfg, Store, P, Range, Rows, Opts) ->
                 Raw div length(Range))) }, #{}),
     ok = hb_store:flush([Store], #{}),
     Bytes.
+
+%% @doc Write a repaired version of `P''s range `From'..`To' beside the one
+%% on the share, never over it: its rows, and `Extra' for the keys it lacks
+%% (rows recovered elsewhere, such as the offsite journal), as
+%% `<from>-<to>-repair.hbc'. Written only if every slot of the range then
+%% reads back whole; reads try each file that covers a slot
+%% (`from_folder/5'). `{ok, Path}' or `{error, Why}'.
+repair_range(P0, From, To, Extra, Opts) ->
+    P = hb_util:human_id(P0),
+    Cfg = (config(Opts))#{ tag => "" },
+    Old = range_file(Cfg, P, From, To),
+    New = filename:rootname(Old) ++ "-repair.hbc",
+    try
+        case {get_file(sized(Cfg, maps:get(range_bytes, Cfg)), Old),
+              io(Cfg, fun() -> hb_file:is_regular(New) end)} of
+            {_, true} -> {error, {exists, New}};
+            {error, _} -> {error, {unreadable, Old}};
+            {{ok, Term = #{ rows := Rows0 }}, false} ->
+                Held = maps:from_list(Rows0),
+                Rows = Rows0 ++ [ R || R = {K, _} <- Extra, not is_map_key(K, Held) ],
+                case incomplete("repair", P, lists:seq(From, To), Rows, Opts) of
+                    [] ->
+                        put_file(Cfg, New, Term#{ rows => Rows }),
+                        {ok, New};
+                    Missing -> {error, {incomplete_slots, Missing}}
+                end
+        end
+    catch throw:{cold_io, Why} -> {error, {cold_io, Why}}
+    end.
+
+%% The slots of `Range' (but slot 0, which never leaves local disk) that do
+%% not read back whole from `Rows' alone, exactly as a read of the file will
+%% (`read_in_file/5'). A slot whose rows are not all held here would ship as
+%% links to nothing, count as shipped once the file's digest is proven, leave
+%% local disk and be lost (UF5rr, slot 701,167, 2026-11-30). Its range is not
+%% written: shipping of the process stops there, loudly, and nothing past it
+%% leaves local disk. The share's host proves it holds the file's exact bytes,
+%% so a range whose rows read back here reads back from the share.
+%% Each caller checks in a store of its own (`Who': the source's file tag,
+%% or `repair'): a process ships from the scheduler's store and from a
+%% replica's at once.
+incomplete(Who, P, Range, Rows, Opts) ->
+    Check = #{ <<"store-module">> => hb_store_volatile,
+               <<"name">> => iolist_to_binary(["cold-check-", Who, "-", hb_util:bin(P)]) },
+    ok = hb_store:reset([Check], #{}),
+    try
+        ok = hb_store:write([Check], maps:from_list(Rows), #{}),
+        ROpts = Opts#{ <<"store">> => [Check] },
+        [ S || S <- Range, S > 0, not whole(slot_path(P, S), ROpts) ]
+    after
+        catch hb_store:reset([Check], #{})
+    end.
+
+whole(Key, Opts) ->
+    try hb_cache:read(Key, Opts) of
+        {ok, Msg} -> _ = hb_cache:ensure_all_loaded(Msg, Opts), true;
+        _ -> false
+    catch _:_ -> false
+    end.
 
 %% Turn `P''s written ranges whose files are verified, oldest first, into
 %% range rows, moving the `shipped' mark, until the first that is not. The
@@ -1181,28 +1249,44 @@ from_sources([{Kind, Dir} | Rest], Cfg, P, Slot, Opts) ->
 
 from_folder(Cfg, Dir, P, Slot, Opts) ->
     SlotDir = filename:join([Dir, "slots", hb_util:list(P)]),
-    case covering(Cfg, SlotDir, Slot) of
-        none -> not_found;
-        F -> read_in_file(Cfg, filename:join(SlotDir, F), slot_path(P, Slot), Opts, 2)
+    Key = slot_path(P, Slot),
+    Read = fun(Files) -> first_read(Cfg, SlotDir, Files, Key, Opts) end,
+    % The files the listing as last read names for `Slot' first, then any the
+    % folder holds now that it did not: a version written beside one that
+    % does not read (`repair_range/4') is found without a restart.
+    {Known, Fresh} = covering(Cfg, SlotDir, Slot),
+    case Read(Known) of
+        not_found when not Fresh -> Read(listed(Cfg, SlotDir, Slot) -- Known);
+        Res -> Res
     end.
 
-%% The range file of `Dir' that holds `Slot', this node's own before a
-%% replica's, or `none'. From the folder's listing as last read: a range file
-%% is never removed and a new one only ever holds newer slots, so a listing
-%% is read again only when it names no file for `Slot'.
+first_read(_Cfg, _Dir, [], _Key, _Opts) -> not_found;
+first_read(Cfg, Dir, [F | Rest], Key, Opts) ->
+    case read_in_file(Cfg, filename:join(Dir, F), Key, Opts, 2) of
+        {ok, _} = Ok -> Ok;
+        not_found -> first_read(Cfg, Dir, Rest, Key, Opts)
+    end.
+
+%% The range files of `Dir' that hold `Slot', this node's own before a
+%% replica's or a repair's: from the folder's listing as last read, read
+%% again when it names none (`{Files, true}': the listing is fresh). A range
+%% file is never removed and a new one holds newer slots, or a repaired
+%% version of a range, beside the old.
 -define(LISTINGS, hb_store_cold_listings).
 -define(LISTING_DIRS, 256).
 covering(Cfg, Dir, Slot) ->
-    Table = owned_table(?LISTINGS),
-    Known = case ets:lookup(Table, Dir) of [{Dir, _, Held}] -> Held; [] -> [] end,
-    case cover(Known, Slot) of
-        none ->
-            Listed = ranges(list_dir(Cfg, Dir)),
-            ets:insert(Table, {Dir, erlang:unique_integer([monotonic]), Listed}),
-            evict(Table, ?LISTING_DIRS),
-            cover(Listed, Slot);
-        F -> F
+    Known = case ets:lookup(owned_table(?LISTINGS), Dir) of [{Dir, _, Held}] -> Held; [] -> [] end,
+    case covers(Known, Slot) of
+        [] -> {listed(Cfg, Dir, Slot), true};
+        Files -> {Files, false}
     end.
+
+listed(Cfg, Dir, Slot) ->
+    Table = owned_table(?LISTINGS),
+    Listed = ranges(list_dir(Cfg, Dir)),
+    ets:insert(Table, {Dir, erlang:unique_integer([monotonic]), Listed}),
+    evict(Table, ?LISTING_DIRS),
+    covers(Listed, Slot).
 
 %% A folder's range files as `{Tagged, From, To, Name}', untagged first.
 ranges(Files) ->
@@ -1213,9 +1297,7 @@ ranges(Files) ->
            From <- [catch list_to_integer(A)], To <- [catch list_to_integer(B)],
            is_integer(From), is_integer(To) ]).
 
-cover([], _Slot) -> none;
-cover([{_, From, To, F} | _], Slot) when From =< Slot, Slot =< To -> F;
-cover([_ | Rest], Slot) -> cover(Rest, Slot).
+covers(Ranges, Slot) -> [ F || {_, From, To, F} <- Ranges, From =< Slot, Slot =< To ].
 
 %% Read a message from a range file, through the store its rows are loaded
 %% into (`file_entry/2'). A store is reused for another file once its own
@@ -2775,6 +2857,66 @@ archived_slots_wait_until_mined_test_() ->
         ok = tick(small_ranges(Opts2#{ <<"scheduler-publish-remote">> => false,
             <<"scheduler-fingerprint-processes">> => [hb_util:human_id(maps:get(p, Env2))] })),
         ?assertNot(local(Env2, 20))
+    end}.
+
+%% The packed row a slot's closure reaches, as `{Key, Value}'.
+packed_row(Store, P, S) ->
+    hd([ R || R = {_, <<?PACKED, _/binary>>} <- closure(Store, slot_path(P, S)) ]).
+
+%% @doc UF5rr, slot 701,167, 2026-11-30: a slot whose packed row was gone
+%% locally shipped as links to nothing, counted as shipped (the share held
+%% the file's exact bytes) and left local disk. Now a range with a slot that
+%% does not read back whole from its rows is not written: shipping stops
+%% there, loudly, the ranges before it ship and prune, and nothing from it on
+%% leaves local disk.
+incomplete_slot_never_ships_test_() ->
+    {timeout, 120, fun() ->
+        Env = #{ irr := Irr, opts := Opts0, p := P } = test_env("incomplete"),
+        Opts = small_ranges(Opts0),
+        assign(Env, lists:seq(0, 59), 3600000),
+        {Key, _} = packed_row(Irr, P, 25),
+        #{ <<"db">> := DB } = hb_store:find(Irr),
+        {ok, _} = elmdb:delete_batch(DB, [Key]),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 5)),
+        ?assertNot(local(Env, 19)),
+        ?assert(lists:all(fun(N) -> local(Env, N) end, lists:seq(20, 24) ++ lists:seq(26, 59))),
+        ?assertMatch(#{ incomplete := #{ P := [25] } }, status()),
+        ?assertMatch([{P, {throw, {incomplete_slots, [25]}}} | _],
+            [ F || F = {_, {_, {incomplete_slots, _}}} <- maps:get(last_failures, status(), []) ]),
+        ?assertEqual(19, read_int(Irr, mark_key(<<"shipped">>, P), -1))
+    end}.
+
+%% @doc A range whose file does not read back is repaired beside it, never
+%% over it: its rows and the ones recovered elsewhere (here, kept from the
+%% original), written only if every slot then reads back whole. Reads try
+%% each file that covers a slot, so the repaired one answers without a
+%% restart; a repair that would still miss a row is refused.
+repair_beside_a_broken_range_test_() ->
+    {timeout, 120, fun() ->
+        Env = #{ irr := Irr, opts := Opts0, p := P } = test_env("repair"),
+        Opts = small_ranges(Opts0),
+        assign(Env, lists:seq(0, 59), 3600000),
+        Packed = {Key, _} = packed_row(Irr, P, 5),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 5)),
+        % The range's file loses slot 5's packed row on the share.
+        Cfg = config(Opts),
+        File = range_file(Cfg#{ tag => "" }, P, 0, 9),
+        {ok, Term = #{ rows := Rows }} = get_file(Cfg, File),
+        put_file(Cfg, File, Term#{ rows => lists:keydelete(Key, 1, Rows) }),
+        [ catch ets:delete_all_objects(T) || T <- [?READ_CACHE, ?LISTINGS] ],
+        ?assertEqual(not_found, read_assignment(P, 5, Opts)),
+        ?assertMatch({ok, _}, read_assignment(P, 6, Opts)),
+        % Without the row the repair is refused; with it, written beside.
+        ?assertEqual({error, {incomplete_slots, [5]}}, repair_range(P, 0, 9, [], Opts)),
+        {ok, Repaired} = repair_range(P, 0, 9, [Packed], Opts),
+        ?assert(filelib:is_regular(File)),
+        ?assertEqual(filename:rootname(File) ++ "-repair.hbc", Repaired),
+        {ok, A5} = read_assignment(P, 5, Opts),
+        ?assert(hb_message:verify(A5, all, Opts)),
+        ?assertEqual(<<"5">>, hb_ao:get(<<"body/n">>, A5, Opts)),
+        ?assertMatch({error, {exists, _}}, repair_range(P, 0, 9, [Packed], Opts))
     end}.
 
 %% @doc An old slot read back costs the share once per range file: the first

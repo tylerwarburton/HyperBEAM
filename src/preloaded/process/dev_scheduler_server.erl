@@ -2554,3 +2554,33 @@ closure_stops_at_an_unreadable_slot_test_() ->
         eventually(fun() -> joined(E, Opts) end),
         eventually(fun() -> Swept() >= Slot end)
     end}.
+
+%% A slot an operator recorded as lost (`hb_archive:record_lost/4', after
+%% looking everywhere it could be) is passed: said as an error, its sender
+%% unknown, and the scan goes on past it instead of waiting for it forever.
+%% Nothing but such a record lets it pass.
+closure_passes_a_recorded_loss_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, [P, D, E]} = closure_setup(<<"closure-lost">>, 3, fun([P, _, _]) -> [P] end),
+        push(E, D, Opts),
+        {Slot, _} = dev_scheduler_cache:latest(D, Opts),
+        push(E, D, Opts),
+        [Store] = hb_opts:get(store, [], Opts),
+        ok = hb_store:flush([Store], Opts),
+        #{ <<"db">> := DB } = hb_store:find(Store),
+        Key = <<"~scheduler@1.0/assignments/", D/binary, "/", (integer_to_binary(Slot))/binary>>,
+        {ok, _} = elmdb:delete_batch(DB, [Key]),
+        ok = hb_archive:record_lost(D, Slot, <<"test: deleted on purpose">>, Opts),
+        push(D, P, Opts),
+        Swept = fun() ->
+            case hb_store:read([Store], #{ <<"read">> => hb_archive:progress_path(D, <<"swept">>),
+                    <<"exact">> => true }, Opts) of
+                {ok, V} -> hb_util:int(V);
+                _ -> -1
+            end
+        end,
+        % Past the lost slot, and E joins from the slot after it.
+        eventually(fun() -> Swept() > Slot end),
+        eventually(fun() -> joined(E, Opts) end)
+    end}.
+

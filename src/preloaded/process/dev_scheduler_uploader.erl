@@ -303,15 +303,25 @@ origins(ProcID, From, To, Opts, Acc) ->
         Origin -> origins(ProcID, From + 1, To, Opts, [Origin | Acc])
     end.
 
-%% A slot's sender (`origin/2'), `none', or `unreadable'. The uploader is not
+%% A slot's sender (`origin/2'), `none', or `unreadable'; `none' too for a
+%% loss an operator recorded (`hb_archive:record_lost/4'). The uploader is not
 %% a request: an old slot is read from the share as a `background' call
 %% (`hb_store_cold'), which waits for its place and its file.
 slot_origin(ProcID, Slot, Opts) ->
     case dev_scheduler_cache:read(ProcID, Slot, background(Opts)) of
         {ok, Assignment} -> origin(Assignment, Opts);
         not_found ->
-            ?event(warning, {closure_slot_unreadable, {proc_id, ProcID}, {slot, Slot}}),
-            unreadable
+            case hb_archive:lost(ProcID, Slot, Opts) of
+                {ok, Evidence} ->
+                    % A loss an operator recorded: said each time it is
+                    % passed, and passed. Its sender, if any, is not known.
+                    ?event(error, {closure_slot_lost, {proc_id, ProcID}, {slot, Slot},
+                        {evidence, Evidence}}),
+                    none;
+                not_found ->
+                    ?event(warning, {closure_slot_unreadable, {proc_id, ProcID}, {slot, Slot}}),
+                    unreadable
+            end
     end.
 
 background(Opts) -> Opts#{ <<"cold-read">> => <<"background">> }.
