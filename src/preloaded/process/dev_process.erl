@@ -2011,12 +2011,14 @@ restore_from_zero_refused_when_pruned_test_() ->
         Store = hb_opts:get(<<"store">>, undefined, Opts),
         Snapshots = hb_process_test_vectors:pstate_slots(ProcID, <<"s">>, Opts),
         ?assertNotEqual([], Snapshots),
-        % From both environments the markers may be in (`hb_store_pstate').
-        hb_store_pstate:delete(Store,
+        % From every environment the markers may be in (`hb_store_pstate'),
+        % the checkpoint hours included, which retention never deletes from.
+        Markers =
             [ <<"pstate/", ProcID/binary, "/s/",
                 (iolist_to_binary(io_lib:format("~12..0B", [S])))/binary>>
             || S <- Snapshots ],
-            fun(DB, Keys) -> {ok, _} = elmdb:delete_batch(DB, Keys) end),
+        [ {ok, _} = elmdb:delete_batch(maps:get(<<"db">>, hb_store:find(Env)), Markers)
+        || Env <- hb_store_pstate:stores_for(Store, hd(Markers)) ],
         % Retention kept the snapshot checkpoints' states, slot 0's among
         % them, so only the marker says the process was pruned.
         ?assert(lib_process_cache:pruned(ProcID, Opts)),

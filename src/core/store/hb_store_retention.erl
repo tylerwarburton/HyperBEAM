@@ -267,64 +267,122 @@ retain(Opts, Swept0) ->
         {true, _, {error, Reason}} ->
             ?event(error, {store_retention_refused, {invalid_checkpoint_tiers, Reason}}),
             #{ status => invalid_checkpoint_tiers, error => Reason, deleted => 0 };
-        {true, {ok, _}, {ok, _}} ->
-            Start = erlang:monotonic_time(millisecond),
+        {true, {ok, _}, {ok, Tiers}} ->
             Store = store(Opts),
-            ok = hb_store:start([Store], #{}, Opts),
-            Cfg = (config(Opts))#{ swept => Swept0 },
-            Max = int(<<"store-retention-max-candidates">>, 1000000, Opts),
-            Batch = max(1, int(<<"store-retention-batch-keys">>, 1000, Opts)),
-            Pct = min(100, max(1, int(<<"store-retention-max-cpu-pct">>, 25, Opts))),
-            {Procs, Unlisted} =
-                case live(Opts) of
-                    all -> {[ P || P <- list(Store, ?NS), ?IS_ID(P) ], []};
-                    {ok, Live} ->
-                        lists:partition(fun(P) -> lists:member(P, Live) end,
-                            [ P || P <- list(Store, ?NS), ?IS_ID(P) ])
-                end,
-            {Deleted0, Slept0} =
-                case hb_util:atom(hb_opts:get(<<"store-retention-delete-unlisted">>, false, Opts)) of
-                    true -> delete_unlisted(Store, Unlisted, Max, Batch, Pct, Opts);
-                    _ -> {0, 0}
-                end,
-            {Deleted, Slept, Planned, Unreadable, Swept} =
-                lists:foldl(
-                    fun(_P, Acc = {D, _, _, _, _}) when D >= Max -> Acc;
-                       (P, {D, Sl, Pl, U, Sw}) ->
-                            Budget = Max - D,
-                            Delete =
-                                fun(Keys, {N, S, K}) ->
-                                    Now = lists:sublist(Keys, Budget - K),
-                                    ok = mark_pruned(Store, P, Now, Opts),
-                                    {N1, S1} = delete_rows(Store, Now, Batch, Pct),
-                                    Acc1 = {N + N1, S + S1, K + length(Now)},
-                                    case K + length(Now) >= Budget of
-                                        true -> {halt, Acc1};
-                                        false -> {cont, Acc1}
-                                    end
-                                end,
-                            {{D1, Sl1, Pl1}, U1, Done} = walk(Store, P, Cfg, Delete, {0, 0, 0}),
-                            Sw1 = case Done of {ok, F} -> Sw#{ P => F }; halted -> Sw end,
-                            {D + D1, Sl + Sl1, Pl + Pl1, U + U1, Sw1}
-                    end,
-                    {Deleted0, Slept0, 0, 0, Swept0},
-                    Procs
-                ),
-            #{
-                status => ok,
-                processes => length(Procs),
-                unlisted => length(Unlisted),
-                planned => Planned,
-                deleted => Deleted,
-                backlog => Deleted >= Max,
-                unreadable_markers => Unreadable,
-                undelivered_outboxes => undelivered(Store, Procs),
-                duration_ms => erlang:monotonic_time(millisecond) - Start,
-                throttle_ms => Slept,
-                store => maps:get(<<"name">>, Store),
-                swept => maps:with(Procs, Swept)
-            }
+            case Tiers =/= [] andalso hb_store_pstate:bucketed(Store) of
+                true ->
+                    % Checkpoints in hours are dropped whole, never thinned
+                    % (`hb_store_pstate'): their history is the cold tier's.
+                    ?event(error, {store_retention_refused, {checkpoint_tiers_with_hours, Tiers}}),
+                    #{ status => invalid_checkpoint_tiers, error => checkpoint_hours, deleted => 0 };
+                false -> retain_run(Store, Opts, Swept0)
+            end
     end.
+
+retain_run(Store, Opts, Swept0) ->
+    Start = erlang:monotonic_time(millisecond),
+    ok = hb_store:start([Store], #{}, Opts),
+    Cfg = (config(Opts))#{ swept => Swept0 },
+    Max = int(<<"store-retention-max-candidates">>, 1000000, Opts),
+    Batch = max(1, int(<<"store-retention-batch-keys">>, 1000, Opts)),
+    Pct = min(100, max(1, int(<<"store-retention-max-cpu-pct">>, 25, Opts))),
+    {Procs, Unlisted} =
+        case live(Opts) of
+            all -> {[ P || P <- list(Store, ?NS), ?IS_ID(P) ], []};
+            {ok, Live} ->
+                lists:partition(fun(P) -> lists:member(P, Live) end,
+                    [ P || P <- list(Store, ?NS), ?IS_ID(P) ])
+        end,
+    {Deleted0, Slept0} =
+        case hb_util:atom(hb_opts:get(<<"store-retention-delete-unlisted">>, false, Opts)) of
+            true -> delete_unlisted(Store, Unlisted, Max, Batch, Pct, Opts);
+            _ -> {0, 0}
+        end,
+    {Deleted, Slept, Planned, Unreadable, Swept} =
+        lists:foldl(
+            fun(_P, Acc = {D, _, _, _, _}) when D >= Max -> Acc;
+               (P, {D, Sl, Pl, U, Sw}) ->
+                    Budget = Max - D,
+                    Delete =
+                        fun(Keys, {N, S, K}) ->
+                            Now = lists:sublist(Keys, Budget - K),
+                            ok = mark_pruned(Store, P, Now, Opts),
+                            {N1, S1} = delete_rows(Store, Now, Batch, Pct),
+                            Acc1 = {N + N1, S + S1, K + length(Now)},
+                            case K + length(Now) >= Budget of
+                                true -> {halt, Acc1};
+                                false -> {cont, Acc1}
+                            end
+                        end,
+                    {{D1, Sl1, Pl1}, U1, Done} = walk(Store, P, Cfg, Delete, {0, 0, 0}),
+                    Sw1 = case Done of {ok, F} -> Sw#{ P => F }; halted -> Sw end,
+                    {D + D1, Sl + Sl1, Pl + Pl1, U + U1, Sw1}
+            end,
+            {Deleted0, Slept0, 0, 0, Swept0},
+            Procs
+        ),
+    Hours =
+        case Deleted >= Max of
+            % A run that stopped on its budget has not judged every
+            % process: no hour is dropped on its word.
+            true -> #{ dropped => 0, closed => 0, copied => 0, held => [], skipped => backlog };
+            false -> drop_hours(Store, Procs, Cfg, Opts)
+        end,
+    #{
+        status => ok,
+        checkpoint_hours => Hours,
+        processes => length(Procs),
+        unlisted => length(Unlisted),
+        planned => Planned,
+        deleted => Deleted,
+        backlog => Deleted >= Max,
+        unreadable_markers => Unreadable,
+        undelivered_outboxes => undelivered(Store, Procs),
+        duration_ms => erlang:monotonic_time(millisecond) - Start,
+        throttle_ms => Slept,
+        store => maps:get(<<"name">>, Store),
+        swept => maps:with(Procs, Swept)
+    }.
+
+%% Drop the checkpoint hours nothing kept depends on (`hb_store_pstate:drop/2'):
+%% a live process keeps the checkpoints its rule keeps; an unlisted one none
+%% when unlisted processes are deleted, else all of them.
+drop_hours(Store, Procs, Cfg, Opts) ->
+    case hb_store_pstate:bucketed(Store) of
+        false -> #{ dropped => 0, closed => 0, copied => 0, held => [] };
+        true ->
+            DeleteUnlisted =
+                hb_util:atom(hb_opts:get(<<"store-retention-delete-unlisted">>, false, Opts)) =:= true,
+            Keep =
+                fun(P) ->
+                    case lists:member(P, Procs) of
+                        true -> kept(Store, P, Cfg);
+                        false when DeleteUnlisted -> fun(_) -> false end;
+                        false -> all
+                    end
+                end,
+            hb_store_pstate:drop(Store,
+                #{ keep => Keep, shipped => fun(P) -> hb_store_cold:shipped(P, Opts) end })
+    end.
+
+%% @doc Whether retention keeps checkpoint slot `S' of `P': the rule `walk/5'
+%% deletes by, as a predicate over slots.
+kept(Store, P, Cfg0) ->
+    Delta = list_page(Store, prefix(P, <<"d">>), none, asc, 1) =/= [],
+    Cfg = Cfg0#{ keep_seconds := keep_seconds(P, Delta, Cfg0) },
+    Snaps = lists:reverse(slots(Store, P, <<"s">>)),
+    {AgeFloor, _Unreadable} = floor(Store, P, Snaps, Cfg),
+    Floor = below_window(AgeFloor, Snaps, head(Store, P), Cfg),
+    Kept = thin(Store, P, Snaps, Cfg),
+    #{ keep := Keep } =
+        keep_snapshots(
+            case Delta of
+                false -> full_rule(Store, P, Snaps, Floor, Cfg);
+                true -> delta_rule(Store, P, Floor)
+            end,
+            Kept,
+            0),
+    fun(S) -> Keep(<<"f">>, S) orelse Keep(<<"s">>, S) end.
 
 %% @doc The node operator's list of live processes
 %% (`store-retention-live-processes'): `{ok, PIDs}', or `all' when it is not
