@@ -71,6 +71,9 @@ start_arweave_gateway(Responses) ->
     {ok, MockServer, ServerHandle} = start(Endpoints),
     NodeOpts = #{
         <<"gateway">> => MockServer,
+        % The node under test bundles for its test clients: a real node takes
+        % HTTP items only from the signers it names (`dev_bundler').
+        <<"bundler-accept">> => <<"anyone">>,
         <<"routes">> => [
             #{
                 <<"template">> => <<"/arweave">>,
