@@ -156,10 +156,14 @@ price_from_count(Messages, NodeMsg) ->
     | {error, #{ status := integer(), body := binary(), _ => _ }}.
 charge(_, RawReq, NodeMsg) ->
     ?event(payment, {charge, RawReq}),
-    % Only the node may charge: p4 signs its charge with the node's key. The
-    % charge reads only the keys that the node signed, so the node's receipt
-    % over a `hashpath' or a result it pushed for a caller does not charge.
-    case lib_meta:authorized(hb_opts:committer(NodeMsg), RawReq, NodeMsg) of
+    % Only the node may charge: p4 calls this ledger as the kernel (a private
+    % key that no HTTP request can carry), or signs its charge with the
+    % node's key. A signed charge is read for only the keys that the node
+    % signed, so the node's receipt over a `hashpath' or a result it pushed
+    % for a caller does not charge.
+    IsKernel = hb_private:get(<<"hook-caller">>, RawReq, NodeMsg) =:= <<"kernel">>,
+    case IsKernel orelse lib_meta:authorized(hb_opts:committer(NodeMsg), RawReq, NodeMsg) of
+        true -> do_charge(RawReq, NodeMsg);
         {ok, Charge} -> do_charge(Charge, NodeMsg);
         {error, not_authorized} ->
             {error, #{

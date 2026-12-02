@@ -289,7 +289,14 @@ charge_response(State, RawResponse, NodeMsg) ->
                                 <<"request">> => Request
                             }
                         ),
-                    LedgerReq = hb_message:commit(ChargeReq, NodeMsg),
+                    % A ledger in this VM is called as the kernel, as the
+                    % hooks are; only a ledger that is a process (a Lua
+                    % ledger that pushes the charge) needs it signed.
+                    LedgerReq =
+                        case signs_charge(LedgerDevice, State, NodeMsg) of
+                            true -> hb_message:commit(ChargeReq, NodeMsg);
+                            false -> ChargeReq#{ <<"priv">> => ?HOOK_PRIV }
+                        end,
                     ?event(payment,
                         {post_charge,
                             {msg, LedgerMsg},
@@ -431,6 +438,15 @@ ledger_target(LedgerMsg, NodeMsg) ->
         {ok, Target} -> #{ <<"target">> => Target };
         _ -> #{}
     end.
+%% @doc Whether p4 signs its charge with the node's key. A signature is how a
+%% ledger outside this VM trusts the charge, and it costs an RSA signature
+%% per charged request, so p4 signs only for a Lua ledger (a script that
+%% sends the charge to a ledger process) or when the handler sets
+%% `charge-commit' to `true'. Any other ledger is called with
+%% `priv/hook-caller => kernel', which an HTTP request cannot carry.
+signs_charge(<<"lua@", _/binary>>, _State, _NodeMsg) -> true;
+signs_charge(_LedgerDevice, State, NodeMsg) ->
+    lists:member(hb_ao:get(<<"charge-commit">>, State, false, NodeMsg), [true, <<"true">>]).
 
 %% @doc Prepare a request for the ledger. A `lua@5.3a' ledger reads an
 %% Arweave committer as its address, so we convert the accounts in the request
@@ -999,3 +1015,49 @@ ip_and_status_reach_devices_test() ->
     receive {price, Status2} -> ?assert(Status2 >= 400)
     after 1000 -> ?assert(false)
     end.
+
+%% @doc A ledger in this VM is called as the kernel and the charge is not
+%% signed; `charge-commit' (or a Lua ledger, `hyper_token_ledger_test_')
+%% makes p4 sign it.
+charge_signed_only_for_remote_ledgers_test() ->
+    Parent = self(),
+    Wallet = ar_wallet:new(),
+    Device =
+        #{
+            <<"estimate">> => fun(_, _, _) -> {ok, 1} end,
+            <<"balance">> => fun(_, _, _) -> {ok, true} end,
+            <<"charge">> =>
+                fun(_, Req, Opts) ->
+                    Parent !
+                        {charge,
+                            hb_private:get(<<"hook-caller">>, Req, none, Opts),
+                            hb_message:signers(Req, Opts)},
+                    {ok, true}
+                end
+        },
+    Charge =
+        fun(Extra) ->
+            Processor =
+                Extra#{
+                    <<"device">> => <<"p4@1.0">>,
+                    <<"ledger-device">> => Device,
+                    <<"pricing-device">> => Device
+                },
+            Node = hb_http_server:start_node(
+                #{ <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor } }
+            ),
+            {ok, _} =
+                hb_http:get(
+                    Node,
+                    hb_message:commit(
+                        #{ <<"path">> => <<"//greeting">>, <<"greeting">> => <<"hi">> },
+                        #{ <<"priv-wallet">> => Wallet }
+                    ),
+                    #{}
+                ),
+            receive {charge, Caller, Signers} -> {Caller, Signers}
+            after 2000 -> timeout
+            end
+        end,
+    ?assertEqual({<<"kernel">>, []}, Charge(#{})),
+    ?assertMatch({none, [_]}, Charge(#{ <<"charge-commit">> => true })).

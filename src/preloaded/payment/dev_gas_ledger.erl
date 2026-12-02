@@ -98,20 +98,26 @@ admission(shadow, _Balance) -> {ok, true};
 admission(_, Balance) -> {ok, Balance}.
 
 %% @doc Charge `quantity' PUSD units to the payer of `request'. Only the node
-%% may charge: p4 signs its charge request with the node's key, and only the
-%% keys it signed are read.
+%% may charge: p4 calls this device as the kernel (`priv/hook-caller', which
+%% no HTTP request can carry), or signs the charge with the node's key.
 charge(_Base, RawReq, Opts) ->
     Start = erlang:monotonic_time(),
-    case lib_meta:authorized(hb_opts:committer(Opts), RawReq, Opts) of
+    IsKernel = hb_private:get(<<"hook-caller">>, RawReq, Opts) =:= <<"kernel">>,
+    case IsKernel orelse lib_meta:authorized(hb_opts:committer(Opts), RawReq, Opts) of
         {error, not_authorized} ->
             {error, #{
                 <<"status">> => 403,
                 <<"body">> => <<"Charge not made by the node.">>
             }};
-        {ok, Charge} ->
-            % The node signed the charge. Its `request' keeps the keys the
-            % payer did not sign (the path and method an ANS-104 item arrived
-            % with, the client's IP), which the node gave it.
+        Authorized ->
+            Charge =
+                case Authorized of
+                    true -> RawReq;
+                    {ok, Signed} -> Signed
+                end,
+            % The node made the charge. Its `request' keeps the keys the payer
+            % did not sign (the path and method an ANS-104 item arrived with,
+            % the client's IP), which the node gave it.
             Request = hb_maps:get(<<"request">>, RawReq, #{}, Opts#{ <<"hashpath">> => ignore }),
             Res = do_charge(Charge#{ <<"request">> => Request }, Opts),
             metric(instance(Opts), observe, gas_charge_seconds, [],
@@ -1626,8 +1632,8 @@ p4_charge(Request, Opts) ->
         {ok, 0} -> {ok, free};
         {ok, Price} ->
             case admit(Request, Opts) of
-                {ok, true} -> node_charge(Request, Price, Opts);
-                {ok, B} when is_integer(B), B >= Price -> node_charge(Request, Price, Opts);
+                {ok, true} -> kernel_charge(Request, Price, Opts);
+                {ok, B} when is_integer(B), B >= Price -> kernel_charge(Request, Price, Opts);
                 {ok, B} -> {error, #{ <<"status">> => 402, <<"balance">> => B }}
             end
     end.
@@ -1639,6 +1645,17 @@ node_charge(Request, Price, Opts) ->
             #{ <<"path">> => <<"charge">>, <<"quantity">> => Price, <<"request">> => Request },
             Opts
         ),
+        Opts
+    ).
+
+%% p4's charge as the kernel, as it calls a ledger in this VM.
+kernel_charge(Request, Price, Opts) ->
+    charge(
+        #{},
+        #{
+            <<"path">> => <<"charge">>, <<"quantity">> => Price, <<"request">> => Request,
+            <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> }
+        },
         Opts
     ).
 
@@ -1692,6 +1709,10 @@ hmac_impersonation_refused_test() ->
         node_charge(Forged, ?PRICE, Opts)),
     ?assertEqual({ok, 0}, admit(ForgedHMAC, Opts)),
     ?assertEqual(0, spent(Opts, Victim)),
+    % A charge the kernel makes needs no signature.
+    ?assertMatch({error, #{ <<"status">> := 400 }},
+        charge(#{}, #{ <<"path">> => <<"charge">>, <<"quantity">> => ?PRICE,
+            <<"request">> => ForgedHMAC, <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Opts)),
     % A charge that the node did not sign is refused.
     ?assertMatch(
         {error, #{ <<"status">> := 403 }},
@@ -1730,7 +1751,8 @@ payer_order_and_grants_test() ->
         ),
     set_desk(Opts, Accounts, #{ token(Opts) => 100000 }),
     Write = fun() -> p4_charge(write_req(A, new_id()), Opts) end,
-    ?assertEqual({ok, true}, Write()),
+    % The node-signed path (a ledger reached through a signature) charges too.
+    ?assertEqual({ok, true}, node_charge(write_req(A, new_id()), ?PRICE, Opts)),
     ?assertEqual({ok, true}, Write()),
     ?assertEqual(2 * ?PRICE, spent(Opts, A)),
     % Own balance is gone: G2's grant is older (created 1), so it pays first.
@@ -2126,6 +2148,16 @@ ans104_through_p4() ->
         Post(hb_message:commit(#{ <<"target">> => PID, <<"data">> => <<"x">> },
             #{ <<"priv-wallet">> => Broke }, <<"ans104@1.0">>))
     ),
+    % A charge sent over HTTP cannot claim to be the kernel, unsigned or
+    % signed by a user.
+    CraftedCharge =
+        #{ <<"quantity">> => 1, <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } },
+    ?assertMatch({error, _},
+        hb_http:post(Node, <<"/~gas-ledger@1.0/charge">>, CraftedCharge, #{})),
+    ?assertMatch({error, _},
+        hb_http:post(Node, <<"/~gas-ledger@1.0/charge">>,
+            hb_message:commit(CraftedCharge, #{ <<"priv-wallet">> => Player }), #{})),
+    ?assertEqual(?PRICE, spent(Opts, Player)),
     % The read endpoints are free and give JSON.
     GetJSON =
         fun(Path) ->
@@ -2187,15 +2219,20 @@ throughput_benchmark() ->
     T1 = erlang:monotonic_time(microsecond),
     [{ok, true} = charge(#{}, C, Opts) || C <- Charges],
     ChargeKeyRate = 200 * 1000000 div (erlang:monotonic_time(microsecond) - T1),
+    Kernels = [write_req(hd(Wallets), new_id()) || _ <- lists:seq(1, 2000)],
+    T3 = erlang:monotonic_time(microsecond),
+    [{ok, true} = kernel_charge(K, Price, Opts) || K <- Kernels],
+    KernelRate = 2000 * 1000000 div (erlang:monotonic_time(microsecond) - T3),
     T2 = erlang:monotonic_time(microsecond),
     [hb_message:commit(#{ <<"path">> => <<"charge">>, <<"quantity">> => Price,
         <<"request">> => Req }, Opts) || _ <- lists:seq(1, 200)],
     SignRate = 200 * 1000000 div (erlang:monotonic_time(microsecond) - T2),
     io:format(user,
         "~ngas-ledger benchmark (~p schedulers): hot account ~p charges/s; "
-        "10,000 accounts ~p charges/s; charge key (one process, incl. node-signature "
-        "verify) ~p/s; p4's node signature on a charge (one process) ~p/s~n",
-        [Procs, HotRate, SpreadRate, ChargeKeyRate, SignRate]),
-    ?assertEqual(Procs * PerProc * Price + 200 * Price, spent(Opts, hd(Wallets))),
+        "10,000 accounts ~p charges/s; charge key as the kernel (one process, incl. "
+        "payer signature verify) ~p/s; node-signed charge key (one process) ~p/s; "
+        "p4's node signature on a charge (one process) ~p/s~n",
+        [Procs, HotRate, SpreadRate, KernelRate, ChargeKeyRate, SignRate]),
+    ?assertEqual(Procs * PerProc * Price + 2200 * Price, spent(Opts, hd(Wallets))),
     ?assert(HotRate > 1000).
 
