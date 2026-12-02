@@ -14,8 +14,19 @@
 %%% the message to the cache before transmission ensures that the message is
 %%% available for reading instantly (`optimistically'), even before the
 %%% transaction is dispatched.
+%%%
+%%% The node's own wallet pays for every bundle, so an item posted over HTTP
+%%% is taken only from a signer the operator names (`bundler-accept': a list
+%%% of addresses, or `anyone' for a node that charges through a payment
+%%% device). Unset, nobody is: an open endpoint spends the node's AR on
+%%% strangers' bytes. The node's own subsystems queue items in process
+%%% (`queue_local/2'), which no request can reach.
+%%%
+%%% A bundle is priced by the 256 KiB chunks its data spans. A queue that the
+%%% next item would take past `bundler-max-size' is dispatched first, header
+%%% included, so a max size of N chunks never pays for N+1.
 -module(dev_bundler).
--export([device_info/1, tx/3, item/3, ensure_server/1]).
+-export([device_info/1, tx/3, item/3, queue_local/2, item_state/2, ensure_server/1]).
 -export([get_state/0, get_state/1]).
 
 -include("include/hb.hrl").
@@ -50,7 +61,6 @@ tx(Base, Req, Opts) ->
     {ok, #{ id := binary(), timestamp := integer(), _ => _ }}
     | {error, #{ _ => _ }}.
 item(_Base, Req, Opts) ->
-    ServerPID = ensure_server(Opts),
     ItemToProcess =
         case hb_maps:find(<<"bundler-subject">>, Req, Opts) of
             {ok, SubjectKey} -> hb_maps:get(SubjectKey, Req, Req, Opts);
@@ -58,37 +68,15 @@ item(_Base, Req, Opts) ->
         end,
     case verify_message(ItemToProcess, Opts) of
         {ok, Item} ->
-            ItemID = hb_message:id(Item, signed, Opts),
-            % Size the item for its bundle before it is written anywhere, so
-            % an item that cannot be bundled is refused with nothing cached
-            % or indexed.
-            BundledSize = bundled_item_size(Item, Opts),
-            case cache_item(Item, Opts) of
-                ok ->
-                    {ok, Metering} =
-                        hb_device_load:reference(<<"metering@1.0">>, Opts),
-                    Metering:consume(<<"arweave-bytes">>, BundledSize, Opts),
-                    Response = #{
-                        <<"id">> => ItemID,
-                        <<"timestamp">> => erlang:system_time(millisecond)
-                    },
-                    enqueue_item(
-                        ServerPID,
-                        Item,
-                        BundledSize,
-                        Response,
-                        Req,
-                        Opts
-                    );
-                {error, Reason} ->
-                    ?event(
-                        bundler_short,
-                        {cache_write_failed,
-                            {id, {explicit, ItemID}},
-                            {reason, Reason}
-                        }
-                    ),
-                    {error, Reason}
+            case accepts(Item, Opts) of
+                true -> queue_verified(Item, Req, Opts);
+                false ->
+                    {error, #{
+                        <<"status">> => 403,
+                        <<"error">> => <<"bundler-closed">>,
+                        <<"details">> =>
+                            <<"This node bundles only for the signers it names.">>
+                    }}
             end;
         {error, Reason} ->
             {error, #{
@@ -96,6 +84,66 @@ item(_Base, Req, Opts) ->
                 <<"error">> => <<"invalid-item">>,
                 <<"details">> => error_to_bin(Reason)
             }}
+    end.
+
+%% @doc Queue a signed ANS-104 item from inside the node, paid by the wallet
+%% in `Opts': the scheduler uploader's archive windows and spawns. Not a
+%% device key, so no request reaches it, and `bundler-accept' does not apply.
+queue_local(Msg, Opts) ->
+    case verify_message(Msg, Opts) of
+        {ok, Item} -> queue_verified(Item, #{}, Opts);
+        {error, Reason} ->
+            {error, #{
+                <<"status">> => 400,
+                <<"error">> => <<"invalid-item">>,
+                <<"details">> => error_to_bin(Reason)
+            }}
+    end.
+
+%% @doc Where this node's bundler is with an item (`dev_bundler_cache'):
+%% `queued', `posted', `{complete, SeededAt}' or `not_found'. Not a key.
+item_state(ItemID, Opts) -> dev_bundler_cache:item_state(ItemID, Opts).
+
+%% @doc Whether an item posted over HTTP is one this node pays to bundle: its
+%% signer is on `bundler-accept', or that is `anyone'.
+accepts(Item, Opts) ->
+    case hb_opts:get(bundler_accept, [], Opts) of
+        <<"anyone">> -> true;
+        Accept ->
+            Listed = addresses(hb_util:list_option(Accept, Opts)),
+            lists:any(
+                fun(Signer) -> lists:member(Signer, Listed) end,
+                addresses(hb_message:signers(Item, Opts))
+            )
+    end.
+
+%% The Arweave addresses of committers, in any form (`hb_committer:address/1':
+%% an address, `did:ar:' or a `uri-did-ar-' label); others name none.
+addresses(Committers) ->
+    [ A || C <- Committers, {ok, A} <- [hb_committer:address(hb_util:bin(C))] ].
+
+%% @doc Cache a verified item and queue it for its bundle.
+queue_verified(Item, Req, Opts) ->
+    ServerPID = ensure_server(Opts),
+    ItemID = hb_message:id(Item, signed, Opts),
+    % Size the item for its bundle before it is written anywhere, so an item
+    % that cannot be bundled is refused with nothing cached or indexed.
+    BundledSize = bundled_item_size(Item, Opts),
+    case cache_item(Item, Opts) of
+        ok ->
+            {ok, Metering} = hb_device_load:reference(<<"metering@1.0">>, Opts),
+            Metering:consume(<<"arweave-bytes">>, BundledSize, Opts),
+            Response = #{
+                <<"id">> => ItemID,
+                <<"timestamp">> => erlang:system_time(millisecond)
+            },
+            enqueue_item(ServerPID, Item, BundledSize, Response, Req, Opts);
+        {error, Reason} ->
+            ?event(
+                bundler_short,
+                {cache_write_failed, {id, {explicit, ItemID}}, {reason, Reason}}
+            ),
+            {error, Reason}
     end.
 
 %% @doc Verify the subject by extracting committed fields and checking signatures.
@@ -318,11 +366,9 @@ server(State = #state{max_idle_time = MaxIdleTime}, Opts) ->
 %% @doc Add an item to the queue. Update the state with the queue's total
 %% bundled byte size.
 %% Note: Item has already been verified and cached before reaching here.
-add_to_queue(Item, BundledSize, Waiter, State = #state{
-        queue = Queue,
-        bytes = Bytes,
-        dispatch_ref = DispatchRef
-    }, Opts) ->
+add_to_queue(Item, BundledSize, Waiter, State0, Opts) ->
+    State = #state{ queue = Queue, bytes = Bytes, dispatch_ref = DispatchRef } =
+        make_room(BundledSize, State0),
     NewQueue = [{Item, BundledSize, Waiter} | Queue],
     NewBytes = Bytes + BundledSize,
     ?event(bundler_short, {queueing_item, 
@@ -373,10 +419,22 @@ split_queue(Queue, MaxItems) ->
 %% @doc Returns whether the queue is dispatchable.
 dispatchable(#state{queue = Q, max_items = MaxLen}) when length(Q) >= MaxLen ->
     true;
-dispatchable(#state{bytes = Bytes, max_size = MaxSize}) when Bytes >= MaxSize ->
-    true;
-dispatchable(_State) ->
-    false.
+dispatchable(#state{queue = Q, bytes = Bytes, max_size = MaxSize}) ->
+    bundle_bytes(Bytes, length(Q)) >= MaxSize.
+
+%% Dispatch the queue first if an item of `Size' would take its bundle past
+%% `max_size': the bundle is priced by the chunks its data spans, so the item
+%% that would overflow it starts the next one. A lone item is never held back.
+make_room(_Size, State = #state{ queue = [] }) -> State;
+make_room(Size, State = #state{ queue = Q, bytes = Bytes, max_size = MaxSize }) ->
+    case bundle_bytes(Bytes + Size, length(Q) + 1) > MaxSize of
+        true -> dispatch_queue(State);
+        false -> State
+    end.
+
+%% The data size of a bundle of `Count' items whose bundled sizes add to
+%% `Bytes': the ANS-104 header is a 32-byte count and 64 bytes per item.
+bundle_bytes(Bytes, Count) -> 32 + 64 * Count + Bytes.
 
 %% @doc Return the total size of a queue of items.
 queue_bytes(Items) ->
@@ -702,8 +760,121 @@ recover_bundle(CommittedTX, Items, State = #state{opts = Opts}) ->
 bundle_count_test_parallel() ->
     test_bundle(#{ <<"bundler-max-items">> => 3 }).
 
+%% @doc The item that would take a bundle past `bundler-max-size' starts the
+%% next one: items of 2.5 and 1 chunks go up together the moment a 0.25-chunk
+%% item arrives for a 3.6-chunk bundle, and the third waits for its own.
 bundle_size_test_parallel() ->
-    test_bundle(#{ <<"bundler-max-size">> => floor(3.6 * ?DATA_CHUNK_SIZE) }).
+    Anchor = rand:bytes(32),
+    Price = 12345,
+    {ServerHandle, NodeOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, integer_to_binary(Price)},
+        tx_anchor => {200, hb_util:encode(Anchor)}
+    }),
+    try
+        ClientOpts = #{},
+        Node = hb_http_server:start_node(NodeOpts#{
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"store">> => hb_test_utils:test_store(),
+            <<"bundler-max-size">> => floor(3.6 * ?DATA_CHUNK_SIZE),
+            <<"bundler-max-bundle-dispatch-delay">> => 600_000
+        }),
+        Item1 = new_data_item(1, floor(2.5 * ?DATA_CHUNK_SIZE)),
+        ?assertMatch({ok, _}, post_data_item(Node, Item1, ClientOpts)),
+        Item2 = new_data_item(2, ?DATA_CHUNK_SIZE),
+        ?assertMatch({ok, _}, post_data_item(Node, Item2, ClientOpts)),
+        Item3 = new_data_item(3, floor(0.25 * ?DATA_CHUNK_SIZE)),
+        ?assertMatch({ok, _}, post_data_item(Node, Item3, ClientOpts)),
+        [TX] = hb_mock_server:get_requests(tx, 1, ServerHandle),
+        Proofs = hb_mock_server:get_requests(chunk, 4, ServerHandle),
+        ?assertEqual(4, length(Proofs)),
+        assert_bundle(
+            Node, [Item1, Item2], Anchor, Price, TX, Proofs, ClientOpts),
+        % The third is queued, not posted: one transaction so far.
+        ?assertEqual(1, length(hb_mock_server:get_requests(tx, 1, ServerHandle))),
+        ok
+    after
+        stop_test_servers(ServerHandle, NodeOpts)
+    end.
+
+%% @doc A bundle's size counts its header: 32 bytes and 64 per item.
+bundle_bytes_test() ->
+    ?assertEqual(32 + 64 * 3 + 900, bundle_bytes(900, 3)),
+    State = #state{ queue = [{x, 100, undefined}], bytes = 100,
+        max_size = 32 + 64 * 2 + 200 },
+    % A second item of 100 fills the bundle exactly: it joins.
+    ?assertEqual([{x, 100, undefined}], (make_room(100, State))#state.queue),
+    % One of 101 would take it a byte past: the queue goes first.
+    ?assertMatch(#state{ queue = [] },
+        make_room(101, State#state{ bundles = #{}, task_queue = queue:new(),
+            opts = #{} })).
+
+%% @doc `queue_local' skips `bundler-accept': it must never be a key a
+%% request can reach. Only `tx' and `item' are.
+local_queue_is_not_a_key_test() ->
+    Find = fun(Key) -> hb_device:find_exported_function(#{}, ?MODULE, Key, 3, #{}) end,
+    ?assertMatch({ok, _}, Find(<<"item">>)),
+    ?assertEqual(not_found, Find(<<"queue_local">>)),
+    ?assertEqual(not_found, Find(<<"item_state">>)).
+
+%% @doc A node that names no signer takes no item over HTTP, and caches
+%% nothing for it; a named signer's item is taken.
+closed_by_default_test_parallel() ->
+    {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"12345">>},
+        tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+    }),
+    try
+        Closed = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"store">> => hb_test_utils:test_store()
+        },
+        ClosedNode = hb_http_server:start_node(Closed),
+        Stranger = new_data_item(1, 100),
+        ?assertMatch({error, #{ <<"status">> := 403 }},
+            post_data_item(ClosedNode, Stranger, #{})),
+        ?assertEqual([], dev_bundler_cache:list_item_ids(Closed)),
+        Wallet = ar_wallet:new(),
+        Listed = Closed#{
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"store">> => hb_test_utils:test_store(),
+            <<"bundler-accept">> => [hb_util:human_id(ar_wallet:to_address(Wallet))]
+        },
+        ListedNode = hb_http_server:start_node(Listed),
+        ?assertMatch({ok, _},
+            post_data_item(ListedNode, new_data_item(2, 100, Wallet), #{})),
+        ?assertMatch({error, #{ <<"status">> := 403 }},
+            post_data_item(ListedNode, new_data_item(3, 100), #{})),
+        ok
+    after
+        stop_test_servers(ServerHandle)
+    end.
+
+%% @doc The node's own subsystems queue in process, whoever `bundler-accept'
+%% names, and the item is bundled and posted.
+queue_local_test_parallel() ->
+    {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"12345">>},
+        tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+    }),
+    try
+        Opts = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"store">> => hb_test_utils:test_store(),
+            <<"bundler-max-items">> => 1
+        },
+        Item = new_structured_data_item(1, 100, Opts),
+        {ok, #{ <<"id">> := ID }} = queue_local(Item, Opts),
+        ?assertEqual(hb_message:id(Item, signed, Opts), ID),
+        ?assertEqual(1, length(hb_mock_server:get_requests(tx, 1, ServerHandle))),
+        % An item whose signature does not verify is refused here too.
+        Tampered = (new_data_item(2, 100))#tx{ data = <<"changed">> },
+        ?assertMatch({error, #{ <<"status">> := 400 }},
+            queue_local(hb_message:convert(Tampered, <<"structured@1.0">>,
+                <<"ans104@1.0">>, Opts), Opts)),
+        ok
+    after
+        stop_test_servers(ServerHandle)
+    end.
 
 bundle_dispatch_delay_test() ->
     test_bundle(#{ <<"bundler-max-bundle-dispatch-delay">> => 3000 }).
@@ -1692,7 +1863,8 @@ cache_write_failure_test_parallel() ->
     BadOpts = #{
         <<"priv-wallet">> => Wallet,
         <<"store">> => undefined,
-        <<"debug-print">> => false
+        <<"debug-print">> => false,
+        <<"bundler-accept">> => <<"anyone">>
     }, % Invalid store will cause cache write to fail
     % Start bundler with a valid store so recovery/init paths succeed.
     ensure_server(GoodOpts),
