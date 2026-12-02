@@ -453,7 +453,7 @@ drop(Main, Ctx) ->
                     % other hour still drops, and the run goes on.
                     Result =
                         try drop_hour(Main, Cfg, Id, Current, Ctx)
-                        catch error:{checkpoint_hour_unavailable, _, Why} -> {held, {unavailable, Why}}
+                        catch error:{checkpoint_hour_unavailable, _, Unavailable} -> {held, {unavailable, Unavailable}}
                         end,
                     case Result of
                         {dropped, Copied, Bytes} ->
