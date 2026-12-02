@@ -129,9 +129,13 @@ Input `{ body, process, source, from-process?, priv/hook-caller = kernel }`.
 (definition signer) of `from-process`; `local` to the body's signer. The
 node's own messages, exempt signers and processes in `gas_exempt_processes`
 pass free. Price: `write` at the target's multiplier. Own balance, then grants;
-no welcome grant. Each message ID is charged once (the hook runs before the
-scheduler's duplicate check, and a refused delivery is retried), remembered
-for 25 hours in memory. Refusal: `{error, #{status => 402, ...}}`. A crash is
+no welcome grant. Each message is charged once: the hook runs before the
+scheduler's duplicate check, and a refused delivery is retried. A message
+charged in the last 25 hours is remembered in memory, and a message that the
+scheduler has already assigned on the target (its
+`~scheduler@1.0/message-slots/<pid>/<signature id>` index, which survives a
+restart) is not charged. A double charge needs a message charged, never
+assigned, and offered again after a restart. Refusal: `{error, #{status => 402, ...}}`. A crash is
 counted in `gas_hook_errors_total` and allows.
 
 ## 7. Read endpoints

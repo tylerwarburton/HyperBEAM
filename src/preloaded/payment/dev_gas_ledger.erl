@@ -274,7 +274,11 @@ charge_scheduled(I, Req, Msg, Payer, Opts) ->
             % One charge per message ID, as a refused or duplicate message is
             % offered again.
             Once = {delivered, L, hb_message:id(Msg, signed, Opts)},
-            case lib_gas_ledger:cache_insert_new(I, Once, hour()) of
+            ProcID = hb_maps:get(<<"process">>, Req, <<>>, Opts),
+            case
+                lib_gas_ledger:cache_insert_new(I, Once, hour()) andalso
+                    not already_assigned(ProcID, Msg, Opts)
+            of
                 false -> {ok, Req};
                 true ->
                     Ctx = (context(I, L, Quote, #{}, Opts))#{
@@ -300,6 +304,34 @@ charge_scheduled(I, Req, Msg, Payer, Opts) ->
                     end
             end
     end.
+
+%% @doc Whether the scheduler has already assigned the message on the target
+%% process: it indexes each assigned message under its signature IDs in its
+%% store (`dev_scheduler_cache:write_message_slot/4'). This is what makes a
+%% repeated delivery free after a restart has emptied the in-memory record;
+%% the scheduler will refuse it with 409. One exact read per first delivery.
+already_assigned(ProcID, Msg, Opts) when is_binary(ProcID), ProcID =/= <<>> ->
+    Store = hb_opts:get(scheduler_store, hb_opts:get(store, no_store, Opts), Opts),
+    lists:any(
+        fun(ID) ->
+            Path =
+                hb_path:to_binary([
+                    <<"~scheduler@1.0">>, <<"message-slots">>, hb_util:human_id(ProcID), ID
+                ]),
+            case catch hb_store:read(Store, #{ <<"read">> => Path, <<"exact">> => true }, Opts) of
+                {ok, _} -> true;
+                _ -> false
+            end
+        end,
+        signature_ids(Msg, Opts)
+    );
+already_assigned(_, _, _) -> false.
+
+%% @doc The IDs of a message's signature commitments, as the scheduler keys
+%% them (`dev_scheduler_cache:signature_ids/2').
+signature_ids(Msg, Opts) ->
+    Comms = hb_cache:ensure_all_loaded(hb_maps:get(<<"commitments">>, Msg, #{}, Opts), Opts),
+    [hb_util:human_id(ID) || {ID, C} <- maps:to_list(Comms), is_map(C), is_map_key(<<"committer">>, C)].
 
 node_key(Opts) ->
     case catch hb_opts:committer(Opts) of
@@ -2183,7 +2215,28 @@ ans104_through_p4() ->
     ?assertMatch(#{ <<"mode">> := <<"enforce">>, <<"today">> := #{ <<"writes">> := 1 } }, Acct),
     ?assertMatch(#{ <<"mode">> := <<"enforce">> }, GetJSON(<<"/~gas-ledger@1.0/pool">>)),
     ?assertMatch([#{ <<"writes-24h">> := 1 } | _], GetJSON(<<"/~gas-ledger@1.0/top?n=5">>)),
-    ?assertMatch(#{ <<"prices">> := #{ <<"version">> := 1 } }, GetJSON(<<"/~gas-ledger@1.0/prices">>)).
+    ?assertMatch(#{ <<"prices">> := #{ <<"version">> := 1 } }, GetJSON(<<"/~gas-ledger@1.0/prices">>)),
+    % The on/schedule hook, after a restart has emptied its in-memory record
+    % of delivered messages: a delivery the scheduler has already assigned
+    % (it will answer 409) is not charged again; a new one is.
+    ok = lib_gas_ledger:flush(instance(Opts)),
+    ok = lib_gas_ledger:stop(Opts),
+    Owned = hb_message:commit(#{ <<"type">> => <<"Process">>, <<"x">> => new_id() },
+        #{ <<"priv-wallet">> => Player }),
+    {ok, _} = hb_cache:write(Owned, Opts),
+    Deliver =
+        fun(Msg) ->
+            schedule(#{},
+                #{ <<"source">> => <<"delivery">>, <<"body">> => Msg, <<"process">> => PID,
+                    <<"from-process">> => hb_message:id(Owned, all, Opts),
+                    <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } },
+                Opts)
+        end,
+    ?assertMatch({ok, _}, Deliver(Item)),
+    ?assertEqual(?PRICE, spent(Opts, Player)),
+    ?assertMatch({ok, _}, Deliver(hb_message:commit(#{ <<"target">> => PID, <<"data">> => <<"2">> },
+        #{ <<"priv-wallet">> => Player }, <<"ans104@1.0">>))),
+    ?assertEqual(2 * ?PRICE, spent(Opts, Player)).
 
 %% @doc Charges per second: one hot account from many processes, and many
 %% accounts; and the cost of p4's node signature on each charge.
