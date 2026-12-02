@@ -54,7 +54,16 @@
 %%% A bundler that answers 402 (or `x-free-tier-exhausted') is unfunded: that
 %%% is logged once as an error, `status/0' says so, and the uploader waits
 %%% `scheduler-upload-unfunded-backoff-ms' (default 15 minutes) between tries
-%%% instead of a minute; a `retry-after' is honoured. `status/0' also counts
+%%% instead of a minute; a `retry-after' is honoured.
+%%%
+%%% `scheduler-upload-url' set to `~bundler@1.0' makes the node its own
+%%% bundler: each item goes to this node's `dev_bundler' in process, which
+%%% posts it in an L1 bundle paid in AR by the node's own wallet (not the
+%%% scheduler key that signs the item). Any URL there switches back. A window
+%%% the bundler still holds (queued, or in a bundle not yet seeded) is never
+%%% posted again, and the re-post timeout runs from when its bundle was
+%%% seeded, so a bundle that waits out its batch window is not paid twice.
+%%% `status/0' also counts
 %%% the bytes taken, per mode, and their cost a day at
 %%% `scheduler-upload-usd-per-gib' (default 47.29: Turbo by card, 2026-11-21).
 %%%
@@ -74,6 +83,8 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(FORMAT, 2).
+%% `scheduler-upload-url' naming this node's own bundler.
+-define(SELF_BUNDLER, <<"~bundler@1.0">>).
 -define(DEFAULT_WINDOW_SLOTS, 1000).
 %% Uncompressed bytes a full window may carry before it is cut (at least one
 %% slot always goes).
@@ -94,7 +105,14 @@
 %% The slots up to `ScanTo' were assigned before it ran: they are scanned
 %% for their senders once (`close/1'). `start/2' scans nothing.
 start(ProcID, Opts) -> start(ProcID, -1, Opts, Opts).
-start(ProcID, ScanTo, Opts, NodeOpts) ->
+start(ProcID, ScanTo, Opts0, NodeOpts) ->
+    Opts =
+        case upload_target(Opts0) of
+            self ->
+                Opts0#{ <<"bundler-wallet">> =>
+                    hb_opts:get(priv_wallet, hb:wallet(), NodeOpts) };
+            _ -> Opts0
+        end,
     ok = upload_spawn(ProcID, Opts),
     case mode(ProcID, Opts) of
         none ->
@@ -793,7 +811,12 @@ item(Msg, Opts) ->
     end.
 
 post(Serialized, Opts) ->
-    URL = upload_url(Opts),
+    case upload_target(Opts) of
+        self -> bundle(Serialized, Opts);
+        URL -> post(URL, Serialized, Opts)
+    end.
+
+post(URL, Serialized, Opts) ->
     PaidBy = [ {"x-paid-by", hb_util:list(Payer)} || Payer <- paid_by(Opts) ],
     case hb_http_gate:httpc_request(
             post,
@@ -833,14 +856,68 @@ paid_by(Opts) ->
     || Payer <- list_option(hb_opts:get(scheduler_upload_paid_by, [], Opts), Opts),
         ?IS_ID(Payer), Payer =/= Signer ].
 
-%% @doc Where a window is posted: `scheduler-upload-url' whole, or the
-%% `bundler-ans104' node's `/tx'. A Turbo-style bundler takes items at
-%% `/v1/tx', which no `bundler-ans104' base can name.
-upload_url(Opts) ->
+%% @doc Where a window is posted: `self' for this node's own bundler
+%% (`scheduler-upload-url' is `~bundler@1.0'), else `scheduler-upload-url'
+%% whole, or the `bundler-ans104' node's `/tx'. A Turbo-style bundler takes
+%% items at `/v1/tx', which no `bundler-ans104' base can name.
+upload_target(Opts) ->
     case hb_opts:get(scheduler_upload_url, not_found, Opts) of
         not_found ->
             hb_util:list(hb_opts:get(bundler_ans104, no_bundler, Opts)) ++ "/tx";
-        URL -> hb_util:list(URL)
+        URL ->
+            case hb_util:bin(URL) of
+                ?SELF_BUNDLER -> self;
+                _ -> hb_util:list(URL)
+            end
+    end.
+
+%% Queue a signed item on this node's own bundler, unless it holds the item
+%% already (queued, or in a bundle not yet seeded): a window posted again
+%% after a restart must not go up twice. A refusal reads as a bundler's.
+bundle(Serialized, Opts) ->
+    BOpts = bundler_opts(Opts),
+    Bundler = bundler(BOpts),
+    Item = ar_bundles:deserialize(Serialized),
+    case Bundler:item_state(hb_util:human_id(Item#tx.id), BOpts) of
+        State when State =:= queued; State =:= posted -> ok;
+        _ ->
+            Msg = hb_message:convert(Item, <<"structured@1.0">>, <<"ans104@1.0">>, BOpts),
+            case Bundler:queue_local(Msg, BOpts) of
+                {ok, _} -> ok;
+                {error, Refusal = #{ <<"status">> := Status }} ->
+                    {error, {Status, {url, ?SELF_BUNDLER},
+                        {bytes, byte_size(Serialized)}, {headers, []},
+                        {body, hb_util:bin(maps:get(<<"details">>, Refusal, <<>>))}}};
+                Error -> Error
+            end
+    end.
+
+%% The options the node's bundler runs under: the node's own wallet signs and
+%% pays for each L1 bundle, not the scheduler key that signs the items.
+bundler_opts(Opts) ->
+    Opts#{ <<"priv-wallet">> => maps:get(<<"bundler-wallet">>, Opts) }.
+
+%% The module of this node's `bundler@1.0': a device of its own, reached by
+%% its reference, never by its source module's name.
+bundler(Opts) ->
+    {ok, Bundler} = hb_device_load:reference(<<"bundler@1.0">>, Opts),
+    Bundler.
+
+%% When a pending window's re-post clock started: when it was posted, or
+%% when the own bundler seeded the bundle it went up in, if later; `held'
+%% while the bundler still has it.
+pending_since(Bytes, PostedAt, Opts) ->
+    case upload_target(Opts) of
+        self ->
+            ID = hb_util:human_id((ar_bundles:deserialize_item_wrapper(Bytes))#tx.id),
+            BOpts = bundler_opts(Opts),
+            case (bundler(BOpts)):item_state(ID, BOpts) of
+                queued -> held;
+                posted -> held;
+                {complete, SeededAt} -> max(PostedAt, SeededAt);
+                not_found -> PostedAt
+            end;
+        _ -> PostedAt
     end.
 
 %% @doc The response headers that say why a bundler refused a window.
@@ -924,7 +1001,8 @@ retry_pending(ProcID, First, Bytes, Opts) ->
         {ok, Time} -> hb_util:int(Time);
         {error, not_found} -> 0
     end,
-    case erlang:system_time(second) - PostedAt >=
+    Since = pending_since(Bytes, PostedAt, Opts),
+    case Since =/= held andalso erlang:system_time(second) - Since >=
             hb_opts:get(scheduler_upload_retry_seconds, 1800, Opts) of
         true ->
             case post(Bytes, Opts) of
@@ -1658,3 +1736,102 @@ paid_by_headers() ->
     end.
 flush_headers() ->
     receive {header, _, _} -> flush_headers() after 0 -> ok end.
+
+%% @doc `~bundler@1.0' names this node's own bundler; any URL is posted to
+%% whole; with neither, the `bundler-ans104' node's `/tx'.
+upload_target_test() ->
+    ?assertEqual(self, upload_target(#{ <<"scheduler-upload-url">> => <<"~bundler@1.0">> })),
+    ?assertEqual("https://upload.ardrive.io/v1/tx", upload_target(
+        #{ <<"scheduler-upload-url">> => <<"https://upload.ardrive.io/v1/tx">> })),
+    ?assertEqual("http://b:1/tx", upload_target(#{ <<"bundler-ans104">> => <<"http://b:1">> })).
+
+%% @doc Own bundling: a window the bundler holds is never queued again and
+%% never re-posted; once its bundle is seeded the re-post clock runs from
+%% then; posted elsewhere, it runs from the post.
+own_bundler_pending_test_() ->
+    {timeout, 60, fun own_bundler_pending/0}.
+own_bundler_pending() ->
+    {Mock, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"12345">>},
+        tx_anchor => {200, hb_util:encode(crypto:strong_rand_bytes(32))}
+    }),
+    try
+        Opts = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"store">> => [hb_test_utils:test_store()],
+            <<"priv-wallet">> => ar_wallet:new(?EDDSA_KEY_TYPE),
+            <<"scheduler-upload-url">> => <<"~bundler@1.0">>,
+            <<"bundler-wallet">> => ar_wallet:new(),
+            <<"bundler-max-items">> => 2,
+            <<"bundler-max-bundle-dispatch-delay">> => 600000,
+            <<"bundler-max-idle-time">> => 600000
+        },
+        Item = fun(Data) -> ar_bundles:serialize(
+            sign(Data, [{<<"Data-Protocol">>, <<"ao-schedule-archive">>}], Opts)) end,
+        First = Item(<<"first">>),
+        ?assertEqual(100, pending_since(First, 100, Opts)),
+        ok = post(First, Opts),
+        ?assertEqual(held, pending_since(First, 100, Opts)),
+        % Held: taken as posted, and not queued a second time.
+        ok = post(First, Opts),
+        BOpts = bundler_opts(Opts),
+        Bundler = bundler(BOpts),
+        ?assertEqual(1, length(element(5, Bundler:get_state(BOpts)))),
+        ?assertEqual([], hb_mock_server:get_requests(tx, 1, Mock, 500)),
+        % A second item fills the two-item bundle: it goes up and is seeded.
+        Seeded = erlang:system_time(second),
+        ok = post(Item(<<"second">>), Opts),
+        [_] = hb_mock_server:get_requests(tx, 1, Mock),
+        hb_util:wait_until(fun() -> pending_since(First, 100, Opts) =/= held end, 10000),
+        ?assert(pending_since(First, 100, Opts) >= Seeded),
+        ?assertEqual(100, pending_since(First, 100,
+            Opts#{ <<"scheduler-upload-url">> => <<"https://upload.ardrive.io/v1/tx">> }))
+    after
+        hb_mock_server:stop(Mock)
+    end.
+
+%% @doc A process archived through the node's own bundler: its window, signed
+%% by the scheduler key, goes up in an L1 bundle signed and paid for by the
+%% node's wallet, and the window's item is in it.
+own_bundler_uploads_test_() ->
+    {timeout, 60, fun own_bundler_uploads/0}.
+own_bundler_uploads() ->
+    {Mock, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"12345">>},
+        tx_anchor => {200, hb_util:encode(crypto:strong_rand_bytes(32))}
+    }),
+    try
+        Node = ar_wallet:new(),
+        NodeOpts = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"store">> => [hb_test_utils:test_store()],
+            <<"priv-wallet">> => Node,
+            <<"bundler-max-items">> => 1,
+            <<"scheduler-upload-url">> => <<"~bundler@1.0">>,
+            <<"scheduler-upload-gateway">> => <<"http://127.0.0.1:1">>,
+            <<"scheduler-upload-latency-ms">> => 0,
+            <<"scheduler-upload-spawns">> => false
+        },
+        ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        Opts = NodeOpts#{
+            <<"priv-wallet">> => ar_wallet:new(?EDDSA_KEY_TYPE),
+            <<"scheduler-upload-processes">> => [ProcID]
+        },
+        _ = write_slots(ProcID, lists:seq(0, 2), Opts),
+        Uploader = start(ProcID, -1, Opts, NodeOpts),
+        Uploader ! {durable, 2, none},
+        [Posted] = hb_mock_server:get_requests(tx, 1, Mock, 20000),
+        TX = hb_json:decode(maps:get(<<"body">>, Posted)),
+        ?assertEqual(hb_util:encode(ar_wallet:to_pubkey(Node)), maps:get(<<"owner">>, TX)),
+        hb_util:wait_until(fun() -> posted(ProcID, Opts) =:= 2 end, 10000),
+        {ok, Saved} = hb_store:read(store(Opts),
+            #{ <<"read">> => window_path(ProcID, 0), <<"exact">> => true }, Opts),
+        [WindowID] = posted_ids(binary_to_term(Saved, [safe])),
+        BOpts = bundler_opts(Opts#{ <<"bundler-wallet">> => Node }),
+        Bundler = bundler(BOpts),
+        hb_util:wait_until(
+            fun() -> Bundler:item_state(WindowID, BOpts) =/= queued end, 10000),
+        ?assertNotEqual(not_found, Bundler:item_state(WindowID, BOpts)),
+        unlink(Uploader),
+        exit(Uploader, kill)
+    after
+        hb_mock_server:stop(Mock)
+    end.

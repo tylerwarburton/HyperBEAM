@@ -19,7 +19,8 @@
     load_items/2,
     load_items/4,
     load_items/5,
-    list_item_ids/1
+    list_item_ids/1,
+    item_state/2
 ]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -84,8 +85,34 @@ write_tx(TX, Items, Opts) when is_map(TX) ->
     ),
     ok.
 
+%% @doc Mark a bundle seeded, and when: a caller that re-posts items unmined
+%% after a timeout counts it from here, not from when the item was queued.
 complete_tx(TX, Opts) ->
+    ok = write_pseudopath(seeded_at_path(tx_id(TX, Opts)),
+        integer_to_binary(erlang:system_time(second)), Opts),
     set_tx_status(TX, <<"complete">>, Opts).
+
+%% @doc Where the bundler is with an item: `queued' (in no posted bundle yet),
+%% `posted' (its bundle's transaction is posted, chunks still seeding),
+%% `{complete, SeededAt}' (seconds; 0 for a bundle seeded before this was
+%% recorded) or `not_found'.
+item_state(ItemID, Opts) ->
+    case read_pseudopath(item_path(ItemID, Opts), Opts) of
+        not_found -> not_found;
+        {ok, <<>>} -> queued;
+        {ok, TXID} ->
+            case get_tx_status(TXID, Opts) of
+                <<"complete">> ->
+                    case read_pseudopath(seeded_at_path(TXID), Opts) of
+                        {ok, At} -> {complete, binary_to_integer(At)};
+                        not_found -> {complete, 0}
+                    end;
+                _ -> posted
+            end
+    end.
+
+seeded_at_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"seeded-at">>]).
 
 %% @doc Set the status of a bundle TX.
 set_tx_status(TX, Status, Opts) ->
@@ -225,13 +252,20 @@ basic_cache_test() ->
     ok = write_item(Item, Opts),
     ItemID = item_id(Item, Opts),
     ?assertEqual(<<>>, get_item_bundle(Item, Opts)),
+    ?assertEqual(queued, item_state(ItemID, Opts)),
     TX = new_tx(1, Opts),
     ok = write_tx(TX, [Item], Opts),
     TXID = tx_id(TX, Opts),
     ?assertEqual(TXID, get_item_bundle(Item, Opts)),
     ?assertEqual(<<"posted">>, get_tx_status(TX, Opts)),
+    ?assertEqual(posted, item_state(ItemID, Opts)),
+    Before = erlang:system_time(second),
     ok = complete_tx(TX, Opts),
     ?assertEqual(<<"complete">>, get_tx_status(TX, Opts)),
+    {complete, SeededAt} = item_state(ItemID, Opts),
+    ?assert(SeededAt >= Before),
+    ?assertEqual(not_found,
+        item_state(hb_util:human_id(crypto:strong_rand_bytes(32)), Opts)),
     ?assertEqual(TX, read_cache(TXID, <<"tx@1.0">>, Opts)),
     ?assertEqual(Item, read_cache(ItemID, <<"ans104@1.0">>, Opts)),
     ok.
@@ -375,6 +409,7 @@ bundler_optimistic_cache_test() ->
     L4Item2ID  = hb_util:encode(ar_bundles:id(L4Item2,  signed)),
     % Start a real node with LMDB and POST the serialized bundle wrapper over HTTP.
     Node = hb_http_server:start_node(#{
+        <<"bundler-accept">> => <<"anyone">>,
         <<"priv-wallet">> => Wallet,
         <<"store">> => hb_test_utils:test_store(hb_store_lmdb)
     }),
