@@ -1796,6 +1796,9 @@ pruned_setup(Slots) ->
     {ok, HeadState} =
         hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>, <<"slot">> => Head }, Opts),
     ?assertEqual(integer_to_binary(Slots), hb_ao:get(<<"count">>, HeadState, Opts)),
+    % Checkpoints are written off the slot: retention judges them once they
+    % are all down, not while the newest is still waiting its turn.
+    ok = lib_process_cache:await_checkpoint(ProcID),
     % No age floor and no slot window: only the newest checkpoints, and the
     % hourly ones below them, are kept, as the tests of reads below the
     % floor need.
@@ -1847,6 +1850,7 @@ window_prune_keeps_reads_test_() ->
             hb_ao:get(<<"count">>, St, Opts)
         end,
         ?assertEqual(<<"20">>, Count(19)),
+        ok = lib_process_cache:await_checkpoint(ProcID),
         #{ deleted := Deleted } = hb_store_retention:retain(Opts),
         ?assert(Deleted > 0),
         % The floor is the newest snapshot at least 6 below the head (19): 12.
