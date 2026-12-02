@@ -1775,6 +1775,9 @@ pruned_setup(Slots) ->
             <<"process-delta-cache">> => true,
             <<"process-hot-cache-slots">> => 0,
             <<"process-snapshot-slots">> => 5,
+            % Per-key retention with local tiers: no checkpoint hours
+            % (`hb_store_pstate', whose drops `hours_retention_test_' covers).
+            <<"process-checkpoint-bucket-seconds">> => false,
             <<"process-snapshot-time">> => false,
             <<"process-snapshot-target">> => false,
             <<"process-compute-on-schedule">> => false,
@@ -1819,6 +1822,9 @@ window_prune_keeps_reads_test_() ->
                 <<"process-delta-cache">> => true,
                 <<"process-hot-cache-slots">> => 0,
                 <<"process-snapshot-slots">> => 3,
+                % Per-key retention: below the floor nothing is left at once.
+                % In checkpoint hours a checkpoint below it goes with its hour.
+                <<"process-checkpoint-bucket-seconds">> => false,
                 <<"process-snapshot-time">> => false,
                 <<"process-snapshot-target">> => false,
                 <<"process-compute-on-schedule">> => false,

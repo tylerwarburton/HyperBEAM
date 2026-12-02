@@ -976,9 +976,13 @@ blob_put(Store, Key, Value, Opts) ->
     % lock to the slots waiting on it: nothing else stops it taking the lock
     % straight back. A slot writing its own row does not.
     Pause = erlang:process_info(self(), priority) == {priority, low},
+    % A checkpoint hour has no flusher (`hb_store_pstate:is_hour/1'): it is
+    % committed a write at a time, never as one commit of the whole row.
+    Hour = hb_store_pstate:is_hour(Store),
     lists:foreach(
         fun(Group) ->
             ok = blob_write(Store, maps:from_list(Group), Key, Opts),
+            Hour andalso hb_store:flush([Store], #{}),
             Pause andalso timer:sleep(?CHUNK_PAUSE_MS)
         end,
         groups(

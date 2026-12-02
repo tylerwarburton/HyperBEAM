@@ -1155,7 +1155,8 @@ pressure_keeps_only_the_newest_test() ->
     P = new_pid(),
     Head = age_layout(Store, P, lists:duplicate(6, 0)),
     Opts = #{ <<"store">> => [Store], <<"store-retention-keep-seconds">> => 86400 * 365,
-              <<"store-retention-checkpoint-tiers">> => [[3600, 24]] },
+              <<"store-retention-checkpoint-tiers">> => [[3600, 24]],
+              <<"process-checkpoint-bucket-seconds">> => false },
     try
         hb_store_budget:override(soft),
         retain(Opts),
@@ -1199,9 +1200,12 @@ window_crash_prefix_leaves_a_chain_test() ->
 %% before `store-retention-keep-slots'): a day of every slot, snapshots
 %% thinned hourly, daily and weekly, no slot window. A test's own options
 %% win.
+%% Local checkpoint tiers: the layout without checkpoint hours
+%% (`hb_store_pstate'), which refuse them.
 legacy(Opts) ->
     maps:merge(#{ <<"store-retention-keep-seconds">> => 86400,
                   <<"store-retention-checkpoint-tiers">> => [[3600, 24], [86400, 7], [604800, 52]],
+                  <<"process-checkpoint-bucket-seconds">> => false,
                   <<"store-retention-keep-slots">> => 0 }, Opts).
 retain_legacy(Opts) -> retain(legacy(Opts)).
 retain_legacy(Opts, Swept) -> retain(legacy(Opts), Swept).

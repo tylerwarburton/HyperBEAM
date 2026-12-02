@@ -58,7 +58,7 @@
 %%% of hours and their open handles are in an ETS table instead, and the
 %%% checkpoint writer commits its hour itself.
 -module(hb_store_pstate).
--export([resolve/2, checkpoints/1, writer/1, stores_for/2, bucketed/1]).
+-export([resolve/2, checkpoints/1, writer/1, stores_for/2, bucketed/1, is_hour/1]).
 -export([read/3, read_exact/2, list/2, list_page/5, delete/3]).
 -export([split_keys/1, drop/2]).
 -include("include/hb.hrl").
@@ -197,6 +197,14 @@ open_hour(Cfg, Id) ->
                 Open -> Open
             end
     end.
+
+%% @doc Whether `Store' is an open checkpoint hour: it has no flusher, so
+%% its writer commits it, a group of chunks at a time (`lib_process_cache:
+%% blob_put/4'). One commit of a whole checkpoint, tens of MB, slowed the
+%% main environment's commits as much as writing it there did.
+is_hour(Store = #{ <<"db">> := _, <<"name">> := Name }) when is_map(Store) ->
+    binary:match(hb_util:bin(Name), <<"-checkpoints.h/">>) =/= nomatch;
+is_hour(_) -> false.
 
 %% For a reader: an hour that cannot be opened is passed over (said once per
 %% read), not a failed read of every checkpoint.
@@ -652,6 +660,38 @@ hours_drop_test_() ->
         ?assertNot(filelib:is_dir(OldDir))
     end}.
 
+%% @doc Retention end to end over checkpoint hours: a delta process with
+%% checkpoints at 0, 10 and 20 in an old hour keeps its newest two (floor
+%% 10). The run deletes the deltas below the floor from the main
+%% environment, copies 10 and 20 out of the hour, and drops it; 0 goes with
+%% it. Nothing in the hour was deleted by key.
+hours_retention_test_() ->
+    {timeout, 120, fun() ->
+        Main = test_main(<<"hours-retention">>),
+        Opts = #{ <<"store">> => [Main], <<"process-checkpoint-bucket-seconds">> => 1,
+                  <<"store-retention-keep-seconds">> => 0, <<"store-retention-keep-slots">> => 0 },
+        Main = resolve(Main, Opts),
+        ok = hb_store:start([Main], #{}, #{}),
+        Cfg = cfg(Main),
+        P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        Old = current(1) - 60,
+        ok = call({add, name(Main), Old}),
+        Hour = open_hour(Cfg, Old),
+        ok = hb_store:write([Hour], maps:from_list(
+            lists:append([ [{key(P, <<"s">>, S), <<>>}, {key(P, <<"f">>, S), <<"state">>}] || S <- [0, 10, 20] ])), #{}),
+        ok = hb_store:flush([Hour], #{}),
+        ok = hb_store:write([Main], maps:from_list(
+            [ {key(P, <<"d">>, S), <<"delta">>} || S <- lists:seq(1, 29) ]), #{}),
+        ok = hb_store:flush([Main], #{}),
+        Report = hb_store_retention:retain(Opts),
+        ?assertMatch(#{ status := ok, checkpoint_hours := #{ dropped := 1 } }, Report),
+        ?assertEqual([], [ Id || Id <- hours(Main), Id =< Old ]),
+        [ ?assertMatch({ok, _}, read_exact(Main, key(P, K, S))) || K <- [<<"s">>, <<"f">>], S <- [10, 20] ],
+        ?assertEqual({error, not_found}, read_exact(Main, key(P, <<"f">>, 0))),
+        ?assertEqual({error, not_found}, read_exact(Main, key(P, <<"d">>, 5))),
+        ?assertMatch({ok, _}, read_exact(Main, key(P, <<"d">>, 15)))
+    end}.
+
 %% @doc A slot's or deliverer's forced commit on a fragmented main
 %% environment stays as fast while a large checkpoint is being written as
 %% when nothing is: the checkpoint's chunks wait in their own environment, so
@@ -715,8 +755,9 @@ checkpoint_writes_never_hold_slot_commits_test_() ->
 
 %% A checkpoint writer as `lib_process_cache:blob_put/4' is: at low priority,
 %% 4 KB chunks, 64 to a write and a 1 ms pause after each, every write left
-%% to the environment's commits until the checkpoint is whole, then a commit;
-%% 20 MB a checkpoint, the last four kept.
+%% to the environment's commits (an hour's: its own, after each write) until
+%% the checkpoint is whole, then a commit; 20 MB a checkpoint, the last four
+%% kept.
 write_checkpoints(Into, Chunk, Stop, Round) ->
     process_flag(priority, low),
     case atomics:get(Stop, 1) of
@@ -729,6 +770,7 @@ write_checkpoints(Into, Chunk, Stop, Round) ->
                     atomics:get(Stop, 1) == 0 andalso
                         begin
                             hb_store:write([Into], maps:from_list([ {K, Chunk} || K <- Group ]), #{}),
+                            is_hour(Into) andalso hb_store:flush([Into], #{}),
                             timer:sleep(1)
                         end
                 end,
