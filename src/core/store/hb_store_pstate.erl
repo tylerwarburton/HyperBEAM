@@ -329,6 +329,10 @@ handle({leave, MainName, Id}) ->
 handle({left, MainName, Id}) ->
     ets:delete(?TABLE, {leaving, MainName, Id}),
     ok;
+%% A fresh owner reopening an hour the last one opened is safe: `elmdb' keeps
+%% one environment per path (its `ENVIRONMENTS' registry) and hands back the
+%% one already open, so the handles a reader or writer still holds and the
+%% new ones are the same environment, never a second open of it.
 handle({open, Hour}) ->
     Name = name(Hour),
     case ets:lookup(?TABLE, {open, Name}) of
@@ -436,7 +440,14 @@ drop(Main, Ctx) ->
             Candidates = lists:sort([ Id || Id <- hours(Main), Id < Current ]),
             lists:foldl(
                 fun(Id, Acc = #{ dropped := D, copied := C, copied_bytes := CB, held := H }) ->
-                    case drop_hour(Main, Cfg, Id, Current, Ctx) of
+                    % An hour that cannot be opened (or the current one, to
+                    % copy into) is held: its rows cannot be checked. Every
+                    % other hour still drops, and the run goes on.
+                    Result =
+                        try drop_hour(Main, Cfg, Id, Current, Ctx)
+                        catch error:{checkpoint_hour_unavailable, _, Why} -> {held, {unavailable, Why}}
+                        end,
+                    case Result of
                         {dropped, Copied, Bytes} ->
                             ok = call({leave, MainName, Id}),
                             Acc#{ dropped := D + 1, copied := C + Copied, copied_bytes := CB + Bytes };
