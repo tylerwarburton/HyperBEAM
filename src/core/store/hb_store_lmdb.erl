@@ -241,9 +241,12 @@ set_gauge(Metric, Name, Value) ->
 
 %% @doc Ensure that the database directory exists.
 ensure_dir(DataDirPath) ->
-    % `filelib` interprets the last path element as a filename, so we add a 
-    % dummy one, else the final directory will not be created.
-    filelib:ensure_dir(filename:join(DataDirPath, "dummy.mdb")).
+    % `ensure_dir` interprets the last path element as a filename, so we add a
+    % dummy one, else the final directory will not be created. `hb_file', not
+    % `filelib': an environment first opened by the cold tier's tick (the
+    % checkpoint one, `hb_store_pstate') must not wait on a file server a hung
+    % share holds.
+    hb_file:ensure_dir(filename:join(DataDirPath, "dummy.mdb")).
 
 %% @doc Write a request map of `Path => Value' pairs to the database as one
 %% batch. `elmdb' refuses the whole batch if a key is empty or longer than
