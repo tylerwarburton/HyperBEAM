@@ -1220,9 +1220,14 @@ checkpoint_async(ProcID, Slot, Msg, Store, Opts) ->
             go ->
                 process_flag(priority, low),
                 % Into the checkpoint environment (`hb_store_pstate'): its
-                % commits hold none of the slots' or deliverers'.
+                % commits hold none of the slots' or deliverers'. An hour has
+                % no flusher, so the writer commits it once the row is whole.
+                Into = hb_store_pstate:writer(Store),
                 Result =
-                    try full_blob(ProcID, Slot, Msg, hb_store_pstate:writer(Store), Opts), ok
+                    try
+                        full_blob(ProcID, Slot, Msg, Into, Opts),
+                        Into =/= Store andalso hb_store:flush([Into], #{}),
+                        ok
                     catch Class:Reason ->
                         ?event(warning, {checkpoint_failed, {proc_id, ProcID}, {slot, Slot},
                             {class, Class}, {reason, Reason}}),

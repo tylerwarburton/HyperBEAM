@@ -48,8 +48,16 @@
 %%% `process-checkpoint-bucket-seconds' (default 3600) is the width of an
 %%% hour. It is all resolved with the node's options where the main store is
 %%% chosen (`lib_process_cache:blob_store/1', `hb_store_retention:store/1')
-%%% and remembered by the main store's name; the list of hours is kept in an
-%%% ETS table, and each hour's environment is opened once.
+%%% and remembered by the main store's name.
+%%%
+%%% An hour is not a store `hb_store' keeps: its environment is opened once,
+%%% by `hb_store_lmdb:start/3' with no flusher, and the store map it is used
+%%% by carries its handles, so `hb_store_lmdb' never looks it up. Both of
+%%% `hb_store''s registry and the flusher's health map are `persistent_term'
+%%% entries, and every put or erase of one is a node-wide garbage collection:
+%%% an hour each way is too many on a node with heaps this large. The list
+%%% of hours and their open handles are in an ETS table instead, and the
+%%% checkpoint writer commits its hour itself.
 -module(hb_store_pstate).
 -export([resolve/2, checkpoints/1, writer/1, stores_for/2, bucketed/1]).
 -export([read/3, read_exact/2, list/2, list_page/5, delete/3]).
@@ -148,7 +156,7 @@ checkpoints(Main) ->
     case cfg(Main) of
         none -> [];
         Cfg ->
-            [ hour(Cfg, Id) || Id <- hours(Main) ] ++
+            [ open_hour(Cfg, Id) || Cfg2 <- [Cfg], is_map_key(hours, Cfg2), Id <- hours(Main) ] ++
                 [ S || S <- [maps:get(single, Cfg, none)], S =/= none ]
     end.
 
@@ -166,12 +174,23 @@ writer(Main) ->
         #{ hours := #{ width := W } } = Cfg ->
             Id = current(W),
             ok = ensure_hour(name(Main), Id),
-            hour(Cfg, Id);
+            open_hour(Cfg, Id);
         #{ single := Store } -> Store
     end.
 
+%% An hour's store options (no handles: its name, for its directory).
 hour(#{ hours := #{ root := Root, template := T } }, Id) ->
-    T#{ <<"name">> => <<Root/binary, "/", (integer_to_binary(Id))/binary>> }.
+    (maps:without([<<"db">>, <<"env">>], T))#{
+        <<"name">> => <<Root/binary, "/", (integer_to_binary(Id))/binary>>,
+        <<"flush-every">> => 0 }.
+
+%% An hour's store, with its handles: opened once, by the table's owner.
+open_hour(Cfg, Id) ->
+    Hour = hour(Cfg, Id),
+    case ets:whereis(?TABLE) =/= undefined andalso ets:lookup(?TABLE, {open, name(Hour)}) of
+        [{_, Open}] -> Open;
+        _ -> call({open, Hour})
+    end.
 
 current(W) -> (erlang:system_time(second) div W) * W.
 
@@ -270,6 +289,27 @@ owner_loop() ->
         {{left, MainName, Id}, From, Ref} ->
             ets:delete(?TABLE, {leaving, MainName, Id}),
             From ! {Ref, ok};
+        {{open, Hour}, From, Ref} ->
+            Name = name(Hour),
+            Open =
+                case ets:lookup(?TABLE, {open, Name}) of
+                    [{_, O}] -> O;
+                    [] ->
+                        {ok, Instance} = hb_store_lmdb:start(Hour, #{}, #{}),
+                        O = maps:merge(Hour, Instance),
+                        ets:insert(?TABLE, {{open, Name}, O}),
+                        O
+                end,
+            From ! {Ref, Open};
+        {{close, Name}, From, Ref} ->
+            case ets:lookup(?TABLE, {open, Name}) of
+                [{_, O}] ->
+                    _ = hb_store_lmdb:stop(O, #{}, #{}),
+                    ets:delete(?TABLE, {open, Name});
+                [] -> ok
+            end,
+            hb_store_lmdb:forget(Name),
+            From ! {Ref, ok};
         _ -> ok
     end,
     owner_loop().
@@ -348,7 +388,9 @@ split_keys(Keys) ->
 %%     said: `{checkpoint_hour_held, ...}');
 %%   - every checkpoint of it there retention keeps is also in another hour
 %%     or the main environment -- copied into the current hour first if not.
-%% Returns `#{ dropped, closed, copied, held }'.
+%% Returns `#{ dropped, closed, copied, copied_bytes, held }': `copied_bytes'
+%% is what idle processes' kept checkpoints cost to carry forward, to set
+%% beside what checkpoints cost to write when judging the hour's width.
 drop(Main, Ctx) ->
     case cfg(Main) of
         Cfg = #{ hours := #{ width := W } } ->
@@ -357,21 +399,21 @@ drop(Main, Ctx) ->
             Current = current(W),
             Candidates = lists:sort([ Id || Id <- hours(Main), Id < Current ]),
             lists:foldl(
-                fun(Id, Acc = #{ dropped := D, copied := C, held := H }) ->
+                fun(Id, Acc = #{ dropped := D, copied := C, copied_bytes := CB, held := H }) ->
                     case drop_hour(Main, Cfg, Id, Current, Ctx) of
-                        {dropped, Copied} ->
+                        {dropped, Copied, Bytes} ->
                             ok = call({leave, MainName, Id}),
-                            Acc#{ dropped := D + 1, copied := C + Copied };
+                            Acc#{ dropped := D + 1, copied := C + Copied, copied_bytes := CB + Bytes };
                         {held, Why} -> Acc#{ held := [{Id, Why} | H] }
                     end
                 end,
-                #{ dropped => 0, closed => Closed, copied => 0, held => [] },
+                #{ dropped => 0, closed => Closed, copied => 0, copied_bytes => 0, held => [] },
                 Candidates);
-        _ -> #{ dropped => 0, closed => 0, copied => 0, held => [] }
+        _ -> #{ dropped => 0, closed => 0, copied => 0, copied_bytes => 0, held => [] }
     end.
 
 drop_hour(Main, Cfg, Id, Current, #{ keep := Keep, shipped := Shipped }) ->
-    Hour = hour(Cfg, Id),
+    Hour = open_hour(Cfg, Id),
     Procs = [ P || P <- names(Hour, <<"pstate">>), ?IS_ID(P) ],
     Rows = [ {P, slots(Hour, P, <<"s">>), slots(Hour, P, <<"f">>)} || P <- Procs ],
     Unshipped =
@@ -385,23 +427,28 @@ drop_hour(Main, Cfg, Id, Current, #{ keep := Keep, shipped := Shipped }) ->
             {held, {unshipped, P, Newest, Mark}};
         [] ->
             Into = writer(Main),
-            Copied =
-                lists:sum(
+            Copies =
                     [ copy(Hour, Into, P, Kinds, S)
                     || {P, SS, FS} <- Rows,
                        KeepP <- [Keep(P)],
                        S <- lists:usort(SS ++ FS),
                        KeepP =:= all orelse KeepP(S),
                        Kinds <- [[ K || {K, L} <- [{<<"f">>, FS}, {<<"s">>, SS}], lists:member(S, L) ]],
-                       not elsewhere(Main, Id, P, Kinds, S, Current) ]),
-            Copied > 0 andalso hb_store:flush([Into], #{}),
-            {dropped, Copied}
+                       not elsewhere(Main, Cfg, Id, P, Kinds, S, Current) ],
+            Rows = lists:sum([ N || {N, _} <- Copies ]),
+            Bytes = lists:sum([ B || {_, B} <- Copies ]),
+            Rows > 0 andalso hb_store:flush([Into], #{}),
+            Rows > 0 andalso
+                ?event(store_retention, {checkpoint_hour_copied_forward, {hour, Id},
+                    {rows, Rows}, {bytes, Bytes}}),
+            {dropped, Rows, Bytes}
     end.
 
 %% Whether every kind of slot `S' of `P' the hour `Id' holds is also in
 %% another environment (the current hour included).
-elsewhere(Main, Id, P, Kinds, S, _Current) ->
-    Others = [ St || St <- checkpoints(Main) ++ [Main], St =/= hour(cfg(Main), Id) ],
+elsewhere(Main, Cfg, Id, P, Kinds, S, _Current) ->
+    Gone = name(hour(Cfg, Id)),
+    Others = [ St || St <- checkpoints(Main) ++ [Main], name(St) =/= Gone ],
     lists:all(
         fun(K) ->
             lists:any(
@@ -416,9 +463,9 @@ elsewhere(Main, Id, P, Kinds, S, _Current) ->
         Kinds).
 
 %% Copy slot `S''s rows of `Kinds' (each with its chunks, the chunks first)
-%% from the hour into `Into'. Returns the rows copied.
+%% from the hour into `Into'. Returns `{Rows, Bytes}' copied.
 copy(Hour, Into, P, Kinds, S) ->
-    lists:sum(
+    Each =
         [ begin
               Key = key(P, K, S),
               {ok, Head} = hb_store:read([Hour], #{ <<"read">> => Key, <<"exact">> => true }, #{}),
@@ -433,9 +480,10 @@ copy(Hour, Into, P, Kinds, S) ->
                   end,
               [ ok = hb_store:write([Into], maps:from_list(G), #{}) || G <- groups(Chunks, ?COPY_GROUP) ],
               ok = hb_store:write([Into], #{ Key => Head }, #{}),
-              1 + length(Chunks)
+              {1 + length(Chunks), byte_size(Head) + lists:sum([ byte_size(V) || {_, V} <- Chunks ])}
           end
-        || K <- Kinds ]).
+        || K <- Kinds ],
+    {lists:sum([ N || {N, _} <- Each ]), lists:sum([ B || {_, B} <- Each ])}.
 
 %% Close and remove the hours that left the list long enough ago.
 close_left(Main, Cfg) ->
@@ -449,10 +497,8 @@ close_left(Main, Cfg) ->
         end,
     lists:foreach(
         fun(Id) ->
-            Hour = hour(Cfg, Id),
-            Dir = name(Hour),
-            _ = hb_store:stop([Hour], #{}),
-            persistent_term:erase({store, hb_store_lmdb, Dir}),
+            Dir = name(hour(Cfg, Id)),
+            ok = call({close, Dir}),
             _ = [ hb_file:delete(filename:join(hb_util:list(Dir), F))
                 || F <- case hb_file:list_dir(Dir) of {ok, Fs} -> Fs; _ -> [] end ],
             _ = prim_file:del_dir(hb_util:list(Dir)),
@@ -531,8 +577,8 @@ hours_drop_test_() ->
         Old2 = Now - 10,
         Put = fun(Id, Rows) ->
             ok = call({add, name(Main), Id}),
-            ok = hb_store:write([hour(Cfg, Id)], Rows, #{}),
-            ok = hb_store:flush([hour(Cfg, Id)], #{})
+            ok = hb_store:write([open_hour(Cfg, Id)], Rows, #{}),
+            ok = hb_store:flush([open_hour(Cfg, Id)], #{})
         end,
         Big = crypto:strong_rand_bytes(9000),
         <<C1:4000/binary, C2:4000/binary, C3/binary>> = Big,
@@ -588,10 +634,9 @@ checkpoint_writes_never_hold_slot_commits_test_() ->
         Main = Main0#{ <<"capacity">> => 8 * 1024 * 1024 * 1024, <<"sync">> => false,
                        <<"flush-every">> => 0 },
         Main = resolve(Main, #{}),
-        % The checkpoint environment commits on its own flusher, as on a node.
-        Ckpt = (writer(Main))#{ <<"flush-every">> => 500 },
+        % The hour commits when a checkpoint is written, as on a node.
+        Ckpt = writer(Main),
         ok = hb_store:start([Main], #{}, #{}),
-        ok = hb_store:start([Ckpt], #{}, #{}),
         % Fragment the main environment: 4 KB chunks, every other one deleted.
         Chunk = crypto:strong_rand_bytes(4000),
         Frag = [ <<"pstate/F/f/", (integer_to_binary(N))/binary>> || N <- lists:seq(1, 40000) ],
@@ -638,7 +683,8 @@ checkpoint_writes_never_hold_slot_commits_test_() ->
 
 %% A checkpoint writer as `lib_process_cache:blob_put/4' is: at low priority,
 %% 4 KB chunks, 64 to a write and a 1 ms pause after each, every write left
-%% to the environment's commits; 20 MB a checkpoint, the last four kept.
+%% to the environment's commits until the checkpoint is whole, then a commit;
+%% 20 MB a checkpoint, the last four kept.
 write_checkpoints(Into, Chunk, Stop, Round) ->
     process_flag(priority, low),
     case atomics:get(Stop, 1) of
@@ -655,6 +701,7 @@ write_checkpoints(Into, Chunk, Stop, Round) ->
                         end
                 end,
                 groups(Keys, 64)),
+            hb_store:flush([Into], #{}),
             write_checkpoints(Into, Chunk, Stop, Round + 1)
     end.
 

@@ -20,7 +20,7 @@
 %% Public API exports
 -export([start/3, stop/3, flush/3, scope/0, scope/1, reset/3]).
 -export([read/3, write/3, list/3, match/3]).
--export([health/0, fill/1, fill/2]).
+-export([health/0, fill/1, fill/2, forget/1]).
 
 %% Test framework and project includes
 -include_lib("eunit/include/eunit.hrl").
@@ -142,6 +142,16 @@ flusher(Opts, Instance, FlushEvery, Ticks) ->
 %% `#{ Name => #{ error, since, disk_used_pct, disk_free_bytes, file_bytes,
 %% map_used_pct } }'. A store with an `error' is unhealthy.
 health() -> persistent_term:get(?HEALTH, #{}).
+
+%% @doc Forget a store that is gone (a checkpoint hour, `hb_store_pstate'): a
+%% name left in the health map would report it forever, an old `error' as
+%% the node's. Only a name that is there costs the put.
+forget(Name) ->
+    H = health(),
+    case maps:is_key(Name, H) of
+        true -> persistent_term:put(?HEALTH, maps:remove(Name, H));
+        false -> ok
+    end.
 
 health_update(Name, Fun) ->
     H = health(),
