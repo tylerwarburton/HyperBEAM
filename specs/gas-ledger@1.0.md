@@ -194,7 +194,7 @@ Refusal reasons: `no_funds`, `welcome_used`, `needs_key`, `pool_empty`,
   "gas_node_name": "paralith",
   "gas_desk": "<gas desk pid on this node>",
   "gas_exempt_signers": ["<operator address>"],
-  "gas_exempt_processes": [],
+  "gas_exempt_processes": ["<every process we run on this node, incl. the PUSD lane>"],
   "http_trusted_proxies": ["127.0.0.1"]
 }
 ```
