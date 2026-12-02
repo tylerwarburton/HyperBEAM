@@ -2215,7 +2215,7 @@ checkpoints_test_() ->
         #{ <<"db">> := DB } = hb_store:find(Main),
         {ok, _} = elmdb:delete_batch(DB, [ blob_key(Q, K, S) || K <- [<<"s">>, <<"f">>], S <- [10, 20, 30] ]),
         ?assertEqual({ok, 20}, restore_checkpoint(Q, 25, Opts)),
-        ?assertEqual({ok, State20}, hb_store:read([Main], blob_key(Q, <<"f">>, 20), #{})),
+        ?assertEqual({ok, State20}, hb_store_pstate:read_exact(Main, blob_key(Q, <<"f">>, 20))),
         % Thinned as the next one ships. Past one day, 1 in 2: of 10 (seq 0)
         % and 20 (seq 1), 10 stays; 30 and 50 are younger and stay.
         Cold0 = maps:get(<<"cold-tier">>, Opts),
@@ -2299,7 +2299,7 @@ incomplete_checkpoint(Missing) ->
     ?assertEqual({ok, 20}, restore_checkpoint(P, 20, Opts)),
     ?assertEqual(Expected, maps:from_list(
         [ {K, V} || K <- Keys,
-            {ok, V} <- [hb_store:read([Main], #{ <<"read">> => K, <<"exact">> => true }, #{})] ])).
+            {ok, V} <- [hb_store_pstate:read_exact(Main, K)] ])).
 
 %% @doc Restore skips invalid archives without writing any of their rows.
 checkpoint_restore_validates_payload_test_() ->
@@ -2337,18 +2337,18 @@ checkpoint_restore_validates_payload_test_() ->
             fun(Unusable) ->
                 _ = put_file(Cfg, L10, Unusable),
                 ?assertEqual(not_found, restore_checkpoint(P, 10, Opts)),
-                ?assertEqual({error, not_found}, hb_store:read([Main], F10, #{})),
-                ?assertEqual({error, not_found}, hb_store:read([Main], ExtraKey, #{}))
+                ?assertEqual({error, not_found}, hb_store_pstate:read_exact(Main, F10)),
+                ?assertEqual({error, not_found}, hb_store_pstate:read_exact(Main, ExtraKey))
             end,
             Invalid),
         % Even an intact HBC hash cannot make an unusable checkpoint a base.
         _ = put_file(Cfg, L5, #{ process => P, slot => 5, rows => RowsAt(5, S5, <<>>) }),
         ?assertEqual({ok, 5}, restore_checkpoint(P, 10, Opts)),
-        ?assertEqual({ok, S5}, hb_store:read([Main], blob_key(P, <<"f">>, 5), #{})),
+        ?assertEqual({ok, S5}, hb_store_pstate:read_exact(Main, blob_key(P, <<"f">>, 5))),
         _ = put_file(Cfg, L10, Archive),
         ?assertEqual({ok, 10}, restore_checkpoint(P, 10, Opts)),
         ?assertEqual(maps:from_list(Good), maps:from_list(
-            [ {K, V} || {K, _} <- Good, {ok, V} <- [hb_store:read([Main], K, #{})] ]))
+            [ {K, V} || {K, _} <- Good, {ok, V} <- [hb_store_pstate:read_exact(Main, K)] ]))
     end}.
 
 test_snapshot(Slot, Snapshot) ->

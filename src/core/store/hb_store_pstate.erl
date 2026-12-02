@@ -232,18 +232,23 @@ checkpoint_writes_never_hold_slot_commits_test_() ->
         ?assert(Split =< max(3 * Idle, Idle + 5))
     end}.
 
-%% A checkpoint writer as `lib_process_cache:blob_put/4' is: 20 MB in 4 KB
-%% chunks, 64 to a write, each write left to the environment's commits.
+%% A checkpoint writer as `lib_process_cache:blob_put/4' is: at low priority,
+%% 4 KB chunks, 64 to a write and a 1 ms pause after each, every write left
+%% to the environment's commits; 20 MB a checkpoint, the last four kept.
 write_checkpoints(Into, Chunk, Stop, Round) ->
+    process_flag(priority, low),
     case atomics:get(Stop, 1) of
         1 -> ok;
         _ ->
-            Keys = [ <<"pstate/C/f/", (integer_to_binary(Round))/binary, ".", (integer_to_binary(N))/binary>>
+            Keys = [ <<"pstate/C/f/", (integer_to_binary(Round rem 4))/binary, ".", (integer_to_binary(N))/binary>>
                    || N <- lists:seq(1, 5000) ],
             lists:foreach(
                 fun(Group) ->
                     atomics:get(Stop, 1) == 0 andalso
-                        hb_store:write([Into], maps:from_list([ {K, Chunk} || K <- Group ]), #{})
+                        begin
+                            hb_store:write([Into], maps:from_list([ {K, Chunk} || K <- Group ]), #{}),
+                            timer:sleep(1)
+                        end
                 end,
                 groups(Keys, 64)),
             write_checkpoints(Into, Chunk, Stop, Round + 1)
