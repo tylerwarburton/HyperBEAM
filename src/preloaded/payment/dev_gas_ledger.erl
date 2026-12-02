@@ -581,16 +581,19 @@ class_price(Prices = #{ classes := Classes }, Class, Target) ->
     ceil_div(Base * Multiplier, ?BP).
 
 %% @doc The class of a request, its target process and the message it
-%% schedules. A write is a `POST' that schedules a message, or a push; a spawn
-%% is a write of a `Process'. The target comes from the message's own signed
-%% `target', else from the process the path names, which is where the
-%% scheduler puts a message without one.
+%% schedules. A write is a `POST' that schedules a message, to `schedule' or
+%% to `push' (which schedules its body, then pushes); a spawn is a write of a
+%% `Process'. A `GET .../push&slot=N' schedules nothing: it waits for the
+%% node's own delivery of an outbox, which the `on/schedule' hook charges to
+%% the sending process's owner, so it is a read. The target comes from the
+%% message's own signed `target', else from the process the path names, which
+%% is where the scheduler puts a message without one.
 classify(Request, Opts) when is_map(Request) ->
     Method = string:uppercase(hb_util:bin(hb_maps:get(<<"method">>, Request, <<"GET">>, Opts))),
     {BaseID, Keys} = path_parts(hb_maps:get(<<"path">>, Request, <<"/">>, Opts)),
     IsWrite =
-        lists:member(<<"push">>, Keys) orelse
-            (Method == <<"POST">> andalso lists:member(<<"schedule">>, Keys)),
+        Method == <<"POST">> andalso
+            (lists:member(<<"schedule">>, Keys) orelse lists:member(<<"push">>, Keys)),
     Msg =
         case hb_maps:get(<<"body">>, Request, undefined, Opts#{ <<"hashpath">> => ignore }) of
             Body when is_map(Body) -> Body;
@@ -1926,7 +1929,10 @@ free_rule_and_classes_test() ->
         hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> }, #{ <<"priv-wallet">> => Broke }),
     ?assertEqual({ok, 1}, estimate(#{}, #{ <<"request">> => SignedRead }, Opts)),
     ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => #{ <<"path">> => <<"/x/now">> } }, Opts)),
-    Spawn = (write_req(Broke, new_id(), #{ <<"type">> => <<"Process">> })),
+    % An unsigned GET push waits for the node's own delivery: a read, free.
+    PushRead = #{ <<"path">> => <<"/", (new_id())/binary, "~process@1.0/push&slot=3">>, <<"method">> => <<"GET">> },
+    ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => PushRead }, Opts)),
+    Spawn =(write_req(Broke, new_id(), #{ <<"type">> => <<"Process">> })),
     ?assertEqual({ok, 1000000}, estimate(#{}, #{ <<"request">> => Spawn }, Opts)),
     % Exempt signers are free.
     Exempt = test_opts(#{ <<"gas-exempt-signers">> => [address(Broke)] }),

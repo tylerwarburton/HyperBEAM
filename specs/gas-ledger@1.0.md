@@ -70,7 +70,7 @@ that verify. An `hmac-*` commitment never names a payer.
 
 | Class | Request |
 |---|---|
-| `write` | `POST` to a path with a `schedule` key, or any path with a `push` key |
+| `write` | `POST` to a path with a `schedule` or `push` key (a `GET` push only waits for the node's own delivery, which `on/schedule` charges: a read) |
 | `spawn` | a `write` whose scheduled message has `type: Process` |
 | `read-signed` | anything else with a payer |
 | `read` | anything else |
