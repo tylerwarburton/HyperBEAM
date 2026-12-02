@@ -1145,13 +1145,15 @@ resolve_request(Path, Singleton, NodeMsg) ->
                     end
             end,
         % The result keeps its Erlang status unless the `response' hook returns
-        % an error.
+        % an error. The hook is given the HTTP status of the result, so that a
+        % payment hook can tell a refused request from a served one.
         {_, {ok, #{ <<"body">> := Body }}} ?=
             {Request,
                 resolve_hook(
                     <<"response">>,
                     Request,
                     Res,
+                    #{ <<"status">> => result_status(ErlStatus, Res, NodeMsg) },
                     get_opts(NodeMsg)
                 )},
         {Request, {ErlStatus, Body}}
@@ -1205,10 +1207,13 @@ read_opts(Request, Opts) ->
 %%      /path => request | response
 %%      /request => the request singleton
 %%      /body => parsed sequence of messages to process | the execution result
+%%      /status => the HTTP status of the result (`response' only)
 %% </pre>
 resolve_hook(HookName, InitiatingRequest, Body, NodeMsg) ->
+    resolve_hook(HookName, InitiatingRequest, Body, #{}, NodeMsg).
+resolve_hook(HookName, InitiatingRequest, Body, Extra, NodeMsg) ->
     HookReq =
-        #{
+        Extra#{
             <<"request">> => InitiatingRequest,
             <<"body">> => Body,
             <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> }
@@ -1239,6 +1244,14 @@ resolve_hook(HookName, InitiatingRequest, Body, NodeMsg) ->
         Other ->
             {error, Other}
     end.
+
+%% @doc The HTTP status that the reply to a result would have.
+result_status(ErlStatus, Res, NodeMsg) when is_map(Res) ->
+    try hb_http:status_code({ErlStatus, Res}, NodeMsg)
+    catch _:_ -> hb_http:status_code(ErlStatus, NodeMsg)
+    end;
+result_status(ErlStatus, _Res, NodeMsg) ->
+    hb_http:status_code(ErlStatus, NodeMsg).
 
 %% @doc Return an error response to the client: a message the node cannot
 %% accept is the client's error, anything else is the server's.

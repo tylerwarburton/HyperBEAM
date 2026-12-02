@@ -87,7 +87,7 @@ admit_request(State, Raw, NodeMsg) ->
         {true, true} ->
             PricingMsg = State#{ <<"device">> => PricingDevice },
             LedgerMsg = State#{ <<"device">> => LedgerDevice },
-            Signers = path_signers(Request, NodeMsg),
+            Signers = payers(Request, NodeMsg),
             PricingReq = #{
                 <<"path">> => <<"estimate">>,
                 <<"request">> => Request,
@@ -227,12 +227,18 @@ charge_response(State, RawResponse, NodeMsg) ->
         true ->
             PricingMsg = State#{ <<"device">> => PricingDevice },
             LedgerMsg = State#{ <<"device">> => LedgerDevice },
-            PricingReq = #{
-                <<"path">> => <<"price">>,
-                <<"request">> => Request,
-                <<"body">> => Response,
-                <<"priv">> => ?HOOK_PRIV
-            },
+            % The HTTP status of the result, when the server gives it, so that
+            % a pricing device can leave a refused request unpriced.
+            PricingReq =
+                maps:merge(
+                    #{
+                        <<"path">> => <<"price">>,
+                        <<"request">> => Request,
+                        <<"body">> => Response,
+                        <<"priv">> => ?HOOK_PRIV
+                    },
+                    maps:with([<<"status">>], RawResponse)
+                ),
             ?event({post_pricing_request, PricingReq}),
             PricingRes =
                 case hb_ao:resolve(PricingMsg, PricingReq, NodeMsg) of
@@ -261,7 +267,7 @@ charge_response(State, RawResponse, NodeMsg) ->
                                 <<"path">> => <<"charge">>,
                                 <<"quantity">> => Price,
                                 <<"account">> =>
-                                    case path_signers(Request, NodeMsg) of
+                                    case payers(Request, NodeMsg) of
                                         [Signer] -> Signer;
                                         Multiple -> Multiple
                                     end,
@@ -357,6 +363,60 @@ path_signers(Request, NodeMsg) ->
 %% carry private keys.
 is_hook_caller(Raw, NodeMsg) ->
     hb_private:get(<<"hook-caller">>, Raw, NodeMsg) =:= <<"kernel">>.
+
+%% @doc The accounts that a request is charged to: the committers of its
+%% commitments that are made with a private key and verify. A commitment's
+%% `committer' is whatever its sender wrote, and an `hmac-*' commitment is
+%% keyed by a secret rather than a key pair, so neither an unverified nor an
+%% HMAC commitment names a payer. The algorithm is read from `type' or `alg'.
+payers(Request, NodeMsg) when is_map(Request) ->
+    Signed =
+        case maps:get(<<"commitments">>, Request, #{}) of
+            Commitments when is_map(Commitments) ->
+                Request#{
+                    <<"commitments">> =>
+                        maps:filter(
+                            fun(_ID, C) -> is_signature(C) end,
+                            Commitments
+                        )
+                };
+            _ -> Request#{ <<"commitments">> => #{} }
+        end,
+    [
+        Signer
+    ||
+        Signer <- path_signers(Signed, NodeMsg),
+        verifies(Signed, Signer, NodeMsg)
+    ];
+payers(_Request, _NodeMsg) ->
+    [].
+
+verifies(Msg, Signer, NodeMsg) ->
+    try hb_message:verify(Msg, [Signer], NodeMsg) =:= true
+    catch _:_ -> false
+    end.
+
+%% @doc Whether a commitment is made with a private key: RSA-PSS, ECDSA,
+%% Ed25519/EdDSA, or ANS-104's Ethereum and Solana signature types.
+is_signature(Commitment) when is_map(Commitment) ->
+    Alg =
+        maps:get(
+            <<"type">>,
+            Commitment,
+            maps:get(<<"alg">>, Commitment, undefined)
+        ),
+    is_binary(Alg) andalso is_signature_alg(string:lowercase(Alg));
+is_signature(_) ->
+    false.
+
+is_signature_alg(<<"rsa-pss-", _/binary>>) -> true;
+is_signature_alg(<<"ecdsa-", _/binary>>) -> true;
+is_signature_alg(<<"ed25519", _/binary>>) -> true;
+is_signature_alg(<<"eddsa", _/binary>>) -> true;
+is_signature_alg(<<"ethereum">>) -> true;
+is_signature_alg(<<"typed_ethereum">>) -> true;
+is_signature_alg(<<"solana">>) -> true;
+is_signature_alg(_) -> false.
 
 refuse_caller() ->
     {error, #{
@@ -758,3 +818,184 @@ hyper_token_ledger() ->
     % Finally, we check the balance of the operator. It should be 2 tokens,
     % the amount that was charged from Alice.
     ?assertMatch(2, hb_ao:get(OperatorAddress, Balances, #{})).
+
+%% @doc A commitment names a payer only if it is a private-key signature that
+%% verifies. `hb_message:signers/2' reads the `committer' field as written.
+payers_need_verified_signature_test() ->
+    Attacker = ar_wallet:new(),
+    Victim = ar_wallet:new(),
+    VictimURI = hb_test_utils:committer(Victim),
+    Opts = #{ <<"priv-wallet">> => Attacker },
+    Signed = hb_message:commit(#{ <<"path">> => <<"/x">> }, Opts),
+    ?assertEqual(
+        [hb_test_utils:committer(Attacker)],
+        payers(Signed, Opts)
+    ),
+    #{ <<"commitments">> := Comms } = Signed,
+    Rewrite =
+        fun(Changes) ->
+            Signed#{
+                <<"commitments">> =>
+                    maps:map(
+                        fun(_, C = #{ <<"committer">> := _ }) ->
+                                maps:merge(C, Changes);
+                           (_, C) -> C
+                        end,
+                        Comms
+                    )
+            }
+        end,
+    % A signature whose committer is rewritten to the victim names the victim
+    % to `signers', but does not verify.
+    Forged = Rewrite(#{ <<"committer">> => VictimURI }),
+    ?assert(lists:member(VictimURI, hb_message:signers(Forged, Opts))),
+    ?assertEqual([], payers(Forged, Opts)),
+    % The same, relabelled as an HMAC: never a payer.
+    ForgedHMAC =
+        Rewrite(#{ <<"committer">> => VictimURI, <<"type">> => <<"hmac-sha256">> }),
+    ?assert(lists:member(VictimURI, hb_message:signers(ForgedHMAC, Opts))),
+    ?assertEqual([], payers(ForgedHMAC, Opts)),
+    % An HMAC keyed by the victim's public key verifies, but on this branch its
+    % committer is the secret's own `hmac:secret:' URI, not the victim. Either
+    % way it is not a payer.
+    #{ <<"owner">> := VictimPub } = Victim,
+    SecretID = hb_util:human_id(hb_crypto:sha256(VictimPub)),
+    HMAC =
+        hb_message:commit(
+            #{ <<"path">> => <<"/x">> },
+            Opts,
+            #{
+                <<"type">> => <<"hmac-sha256">>,
+                <<"committer">> =>
+                    #{
+                        <<"device">> => <<"hmac@1.0">>,
+                        <<"body">> => <<"secret:", SecretID/binary>>,
+                        <<"priv">> => #{ <<"secret">> => VictimPub }
+                    }
+            }
+        ),
+    HMACSigners = hb_message:signers(HMAC, Opts),
+    ?assertNot(lists:member(VictimURI, HMACSigners)),
+    ?assertEqual([<<"hmac:secret:", SecretID/binary>>], HMACSigners),
+    ?assertEqual([], payers(HMAC, Opts)),
+    % A commitment that gives its algorithm as `alg' is read too.
+    ?assert(is_signature(#{ <<"alg">> => <<"rsa-pss-sha512">> })),
+    ?assert(is_signature(#{ <<"type">> => <<"ethereum">> })),
+    ?assertNot(is_signature(#{ <<"alg">> => <<"hmac-sha256">> })),
+    ?assertNot(is_signature(#{})).
+
+%% @doc Over HTTP, a request that only an HMAC commitment keyed by the
+%% victim's public key signs cannot spend the victim's account: on this branch
+%% the node refuses it at ingress (it cannot verify a secret it does not hold),
+%% and `payers/2' would not name the victim if it got that far.
+hmac_request_is_not_charged_to_victim_test() ->
+    Victim = ar_wallet:new(),
+    VictimURI = hb_test_utils:committer(Victim),
+    Processor =
+        #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => <<"simple-pay@1.0">>,
+            <<"pricing-device">> => <<"simple-pay@1.0">>
+        },
+    Node = hb_http_server:start_node(
+        #{
+            <<"simple-pay-ledger">> => #{ VictimURI => 100 },
+            <<"simple-pay-price">> => 10,
+            <<"operator">> => hb:address(),
+            <<"on">> => #{
+                <<"request">> => Processor,
+                <<"response">> => Processor
+            }
+        }
+    ),
+    #{ <<"owner">> := VictimPub } = Victim,
+    SecretID = hb_util:human_id(hb_crypto:sha256(VictimPub)),
+    HMACReq =
+        hb_message:commit(
+            #{ <<"path">> => <<"/~scheduler@1.0">> },
+            #{ <<"priv-wallet">> => ar_wallet:new() },
+            #{
+                <<"type">> => <<"hmac-sha256">>,
+                <<"committer">> =>
+                    #{
+                        <<"device">> => <<"hmac@1.0">>,
+                        <<"body">> => <<"secret:", SecretID/binary>>,
+                        <<"priv">> => #{ <<"secret">> => VictimPub }
+                    }
+            }
+        ),
+    ?assertMatch({error, _}, hb_http:get(Node, HMACReq, #{})),
+    % The victim's own signed balance query shows nothing was spent.
+    ?assertEqual(
+        {ok, 100},
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{ <<"path">> => <<"/~p4@1.0/balance">> },
+                #{ <<"priv-wallet">> => Victim }
+            ),
+            #{}
+        )
+    ).
+
+%% @doc The ledger sees the caller's IP in the request's private keys, and the
+%% pricing device sees the HTTP status of the result.
+ip_and_status_reach_devices_test() ->
+    Parent = self(),
+    Wallet = ar_wallet:new(),
+    Device =
+        #{
+            <<"estimate">> => fun(_, _, _) -> {ok, 1} end,
+            <<"price">> =>
+                fun(_, Req, Opts) ->
+                    Parent ! {price, hb_maps:get(<<"status">>, Req, none, Opts)},
+                    {ok, 0}
+                end,
+            <<"balance">> =>
+                fun(_, Req, Opts) ->
+                    Request = hb_maps:get(<<"request">>, Req, #{}, Opts),
+                    Parent ! {ip, hb_private:get(<<"ip">>, Request, none, Opts)},
+                    {ok, true}
+                end
+        },
+    Processor =
+        #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => Device,
+            <<"pricing-device">> => Device
+        },
+    Node = hb_http_server:start_node(
+        #{ <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor } }
+    ),
+    {ok, _} =
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{
+                    <<"path">> => <<"//greeting">>,
+                    <<"greeting">> => <<"Hello, world!">>
+                },
+                #{ <<"priv-wallet">> => Wallet }
+            ),
+            #{}
+        ),
+    receive {ip, IP} -> ?assertEqual(<<"127.0.0.1">>, IP)
+    after 1000 -> ?assert(false)
+    end,
+    receive {price, Status} -> ?assertEqual(200, Status)
+    after 1000 -> ?assert(false)
+    end,
+    {Refused, _} =
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{ <<"path">> => <<"/~p4@1.0/request">> },
+                #{ <<"priv-wallet">> => Wallet }
+            ),
+            #{}
+        ),
+    ?assertNotEqual(ok, Refused),
+    receive {ip, _} -> ok after 1000 -> ?assert(false) end,
+    receive {price, Status2} -> ?assert(Status2 >= 400)
+    after 1000 -> ?assert(false)
+    end.
