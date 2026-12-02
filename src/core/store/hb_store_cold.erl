@@ -788,7 +788,8 @@ write_range(Cfg, Store, P, Range, Rows, Opts) ->
     end),
     Raw = lists:sum([ byte_size(K) + byte_size(V) || {K, V} <- Rows ]),
     ok = hb_store:write([Store], #{
-        pending_key(P, To) => term_to_binary({From, To, Ms, Digest, Bytes}),
+        % `whole': every slot of it read back whole from its rows (above).
+        pending_key(P, To) => term_to_binary({From, To, Ms, Digest, Bytes, whole}),
         mark_key(<<"written">>, P) => integer_to_binary(To),
         mark_key(<<"slot-bytes">>, P) =>
             integer_to_binary(slot_bytes(read_int(Store, mark_key(<<"slot-bytes">>, P), 0),
@@ -866,26 +867,38 @@ whole(Key, Opts) ->
 confirm(Cfg, Store, P) ->
     #{ <<"db">> := DB } = hb_store:find(inner(Store)),
     Pending =
-        [ {<<(pending_prefix(P))/binary, "/", Name/binary>>, binary_to_term(V, [safe])}
+        [ {<<(pending_prefix(P))/binary, "/", Name/binary>>, pending(binary_to_term(V, [safe]))}
         || Name <- lists:sort(list_names(Store, pending_prefix(P))),
            {ok, V} <- [hb_store:read([Store], #{ <<"read">> => <<(pending_prefix(P))/binary,
                 "/", Name/binary>>, <<"exact">> => true }, #{})] ],
     try verified_files(Cfg, [ {range_rel(Cfg, P, From, To), Digest, Bytes}
-                             || {_, {From, To, _, Digest, Bytes}} <- Pending ]) of
+                             || {_, {From, To, _, Digest, Bytes, _}} <- Pending ]) of
         Verdicts -> promote(Store, DB, P, lists:zip(Pending, Verdicts), 0)
     catch
         throw:{cold_io, Why} -> {0, [{P, Why}]}
     end.
 
+%% A pending row, written before ranges were proven whole (five fields) or
+%% after (six, the last `whole').
+pending({From, To, Ms, Digest, Bytes}) -> {From, To, Ms, Digest, Bytes, unchecked};
+pending(Row = {_, _, _, _, _, _}) -> Row.
+
 promote(_Store, _DB, _P, [], N) -> {N, []};
-promote(Store, DB, P, [{{Key, {From, To, Ms, _, _}}, true} | Rest], N) ->
+promote(Store, DB, P, [{{Key, {From, To, Ms, _, _, Whole}}, true} | Rest], N) ->
     Shipped = max(To, read_int(Store, mark_key(<<"shipped">>, P), -1)),
-    ok = hb_store:write([Store], #{
+    % The first range proven whole on the share starts `whole-from': every
+    % range after it is written only once proven whole (`write_range/6').
+    WholeFrom =
+        case {Whole, read_int(Store, mark_key(<<"whole-from">>, P), -1)} of
+            {whole, -1} -> #{ mark_key(<<"whole-from">>, P) => integer_to_binary(From) };
+            _ -> #{}
+        end,
+    ok = hb_store:write([Store], WholeFrom#{
         range_key(P, To) => term_to_binary({From, To, Ms}),
         mark_key(<<"shipped">>, P) => integer_to_binary(Shipped) }, #{}),
     {ok, _} = elmdb:delete_batch(DB, [Key]),
     promote(Store, DB, P, Rest, N + 1);
-promote(Store, DB, P, [{{_Key, {From, To, _, _, _}}, false} | _] = Rest, N) ->
+promote(Store, DB, P, [{{_Key, {From, To, _, _, _, _}}, false} | _] = Rest, N) ->
     ?event(warning, {cold_range_not_on_share, P, From, To}),
     ok = hb_store:write([Store], #{
         mark_key(<<"written">>, P) => integer_to_binary(From - 1) }, #{}),
@@ -1016,9 +1029,18 @@ prune_ranges(Store, DB, P, Below, [Name | Rest], N) ->
 %% process's own ID, which links to the packed row of its slot 0, or a
 %% message stored exploded. An assignment stored exploded owns only its slot
 %% path here.
+%%
+%% Only the slot's OWN packed row goes: the one its slot path's link chain
+%% ends at. Another packed row its closure reaches is another slot's, even
+%% when reached through a row of this slot's message: a message's unsigned
+%% ID is its content, so two messages alike (UF5rr's `Ledger-Move-Result's,
+%% 41 slots of one content) share that ID's row, which points at the newest
+%% slot's packed row. Following it deleted the newest slot's packed row
+%% before that slot shipped, and its range went to the share as links to
+%% nothing (414 slots, 2026-11-30 to 12-01).
 owned(Store, P, S) ->
     Rows = closure(Store, slot_path(P, S)),
-    Packed = [ K || {K, <<?PACKED, _/binary>>} <- Rows ],
+    Packed = own_packed(maps:from_list(Rows), slot_path(P, S), 8),
     Links = [ <<"ao:", K/binary>> || K <- Packed ],
     IDs = slot_ids(Store, P, S),
     Dedupe =
@@ -1027,6 +1049,15 @@ owned(Store, P, S) ->
     {[ slot_path(P, S) | [ slot_ids_path(P, S) || IDs =/= [] ] ] ++ Dedupe ++
         [ K || {K, V} <- Rows, lists:member(K, Packed) orelse lists:member(V, Links) ],
      IDs}.
+
+%% The packed row the link chain from `Key' ends at, as `[Key]', or `[]'.
+own_packed(_Rows, _Key, 0) -> [];
+own_packed(Rows, Key, Depth) ->
+    case maps:get(Key, Rows, undefined) of
+        <<"ao:", ID/binary>> -> own_packed(Rows, ID, Depth - 1);
+        <<?PACKED, _/binary>> -> [Key];
+        _ -> []
+    end.
 
 %% The dedupe IDs the scheduler wrote for a slot (`dev_scheduler_cache:
 %% write_message_slot/4'), and the row that holds them.
@@ -1135,10 +1166,17 @@ retire_journal(_Cfg, Opts) ->
     case irr(Opts) of
         Irr = #{ <<"store-module">> := hb_store_offsite_journal } ->
             Covers = hb_store_offsite_journal:covers(Irr),
-            Shipped = fun(P) -> read_int(Irr, mark_key(<<"shipped">>, P), -1) end,
+            % A segment is the last copy of what it holds: it goes only once
+            % every slot it holds is in a range proven whole on the share
+            % (`whole-from' to `shipped'). A range shipped before ranges were
+            % proven whole never qualifies, so its segments stay.
+            Whole = fun(P, S) ->
+                From = read_int(Irr, mark_key(<<"whole-from">>, P), -1),
+                From >= 0 andalso S >= From andalso read_int(Irr, mark_key(<<"shipped">>, P), -1) >= S
+            end,
             Names =
                 [ N || {N, #{ slots := Slots, other := false }} <- Covers,
-                       lists:all(fun({P, S}) -> Shipped(P) >= S end, maps:to_list(Slots)) ],
+                       lists:all(fun({P, S}) -> Whole(P, S) end, maps:to_list(Slots)) ],
             case Names of
                 [] -> #{};
                 _ ->
@@ -1949,13 +1987,15 @@ test_env(Name, KeyType) ->
     P = hb_message:id(Proc, signed, Opts),
     #{ dir => Dir, main => Main, irr => Irr, opts => Opts, p => P, sched => Sched }.
 
-%% Schedule `Slots' of `P' as the scheduler writes them, `AgeMs' old.
-assign(#{ irr := Irr, opts := Opts, p := P }, Slots, AgeMs) ->
+%% Schedule `Slots' of `P' as the scheduler writes them, `AgeMs' old; slot
+%% `N''s message carries `n' = `Content(N)' (two alike share an unsigned ID).
+assign(Env, Slots, AgeMs) -> assign(Env, Slots, AgeMs, fun(N) -> N end).
+assign(#{ irr := Irr, opts := Opts, p := P }, Slots, AgeMs, Content) ->
     Client = #{ <<"priv-wallet">> => ar_wallet:new() },
     lists:foreach(
         fun(N) ->
             Body = hb_message:commit(#{ <<"type">> => <<"Message">>, <<"target">> => P,
-                <<"n">> => integer_to_binary(N) }, Client, <<"ans104@1.0">>),
+                <<"n">> => integer_to_binary(Content(N)) }, Client, <<"ans104@1.0">>),
             A = hb_message:commit(#{ <<"type">> => <<"Assignment">>, <<"process">> => P,
                 <<"variant">> => <<"ao.N.1">>,
                 <<"slot">> => N, <<"timestamp">> => erlang:system_time(millisecond) - AgeMs,
@@ -2887,6 +2927,32 @@ incomplete_slot_never_ships_test_() ->
         ?assertEqual(19, read_int(Irr, mark_key(<<"shipped">>, P), -1))
     end}.
 
+%% @doc UF5rr, 2026-11-30 to 12-01: messages alike (one content, so one
+%% unsigned ID) in two slots. The ID's row points at the newer slot's packed
+%% row; pruning the older slot followed it and deleted the newer one's
+%% packed row before it shipped (414 slots). Now a prune takes only the
+%% slot's own packed row: the newer slot stays whole, ships whole, and every
+%% slot reads back.
+alike_messages_prune_only_their_own_test_() ->
+    {timeout, 120, fun() ->
+        Env = #{ irr := Irr, opts := Opts0, p := P } = test_env("alike"),
+        Opts = small_ranges(Opts0),
+        Alike = fun(N) when N =:= 5; N =:= 50 -> 777; (N) -> N end,
+        assign(Env, lists:seq(0, 59), 3600000, Alike),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 5)),
+        ?assert(whole(slot_path(P, 50), Opts#{ <<"store">> => [Irr] })),
+        assign(Env, lists:seq(60, 99), 3600000),
+        ok = tick(Opts),
+        ?assertNot(is_map_key(P, maps:get(incomplete, status(), #{}))),
+        ?assertNot(local(Env, 50)),
+        {ok, A50} = read_assignment(P, 50, Opts),
+        ?assertEqual(<<"777">>, hb_ao:get(<<"body/n">>, A50, Opts)),
+        {ok, A5} = read_assignment(P, 5, Opts),
+        ?assertEqual(<<"777">>, hb_ao:get(<<"body/n">>, A5, Opts)),
+        nothing_lost(Env, Opts, 99)
+    end}.
+
 %% @doc A range whose file does not read back is repaired beside it, never
 %% over it: its rows and the ones recovered elsewhere (here, kept from the
 %% original), written only if every slot then reads back whole. Reads try
@@ -3144,6 +3210,29 @@ journaled_env(Name) ->
 manifest(Opts) ->
     {ok, B} = file:read_file(share(Opts) ++ "/irreplaceable/manifest.log"),
     [ L || L <- binary:split(B, <<"\n">>, [global]), L =/= <<>> ].
+
+%% @doc A journal segment is the last copy of what it holds once its slots
+%% leave local disk: it retires only when every slot it holds is in a range
+%% proven whole on the share (`whole-from'). Slots shipped before ranges were
+%% proven whole (here: proven only from slot 40 on) keep their segment for
+%% good; on paralith, the segments a retire deleted held 113 UF5rr slots
+%% whose range files were links to nothing.
+unproven_slots_keep_their_segment_test_() ->
+    {timeout, 180, fun() ->
+        Env = #{ irr := Irr, opts := Opts, p := P } = journaled_env("unproven"),
+        assign(Env, lists:seq(0, 39), 3600000),
+        idle = hb_store_offsite_journal:ship_now(Irr),
+        [{Seg1, #{ slots := #{ P := 39 } }}] = hb_store_offsite_journal:covers(Irr),
+        ok = tick(Opts),
+        ok = hb_store:write([Irr], #{ mark_key(<<"whole-from">>, P) => <<"40">> }, #{}),
+        assign(Env, lists:seq(40, 79), 3600000),
+        idle = hb_store_offsite_journal:ship_now(Irr),
+        ok = tick(Opts),
+        ok = tick(Opts),
+        ?assertNot(local(Env, 30)),
+        ?assertEqual([], [ L || L = <<"retired ", _/binary>> <- manifest(Opts) ]),
+        ?assert(filelib:is_file(share(Opts) ++ "/irreplaceable/" ++ binary_to_list(Seg1)))
+    end}.
 
 %% @doc Once every slot a shipped journal segment covers has a verified range
 %% file, the segment is retired: a manifest line, then the file goes, and the
