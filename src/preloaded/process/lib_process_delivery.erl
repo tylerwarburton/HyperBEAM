@@ -2107,7 +2107,9 @@ maybe_evaluate_message(Message, Opts) ->
         not_found ->
             {ok, Message};
         ResolvePath ->
-            ReqMsg = maps:without([<<"target">>], Message),
+            % The entry is process output: none of its private keys reach the
+            % request the node resolves for it.
+            ReqMsg = hb_private:reset(maps:without([<<"target">>], Message)),
             ResolveOpts = Opts#{ <<"force-message">> => true },
             case hb_ao:resolve(ReqMsg#{ <<"path">> => ResolvePath }, ResolveOpts) of
                 {ok, EvalRes} ->
@@ -2582,6 +2584,65 @@ durable_missing_target_test() ->
     lib_process_cache:blob_put(store(Opts), missing_key(Old),
         integer_to_binary(os:system_time(second) - 700), Opts),
     ?assertNot(missing(Old, 600, Opts)).
+
+%% @doc An outbox entry that asks to be evaluated (`resolve') is process
+%% output, and cannot hand the node private keys: here, a claim to the
+%% scheduler's `on/schedule' hook that the message it schedules is a delivery
+%% or came over HTTP. The hook sees it as the node's own (`local').
+evaluated_entry_has_no_private_keys_test() ->
+    application:ensure_all_started(hb),
+    Self = self(),
+    Hook =
+        #{
+            <<"device">> => #{
+                schedule =>
+                    fun(_, R, _) -> Self ! {source, maps:get(<<"source">>, R)}, {ok, R} end
+            }
+        },
+    Wallet = ar_wallet:new(),
+    Opts = #{
+        <<"priv-wallet">> => Wallet,
+        <<"store">> => [hb_test_utils:test_store()],
+        <<"scheduler-publish-remote">> => false,
+        <<"on">> => #{ <<"schedule">> => Hook }
+    },
+    Proc =
+        hb_message:commit(
+            #{
+                <<"device">> => <<"scheduler@1.0">>,
+                <<"type">> => <<"Process">>,
+                <<"scheduler-location">> => hb_util:human_id(ar_wallet:to_address(Wallet)),
+                <<"test-random-seed">> => rand:uniform(1 bsl 30)
+            },
+            Opts
+        ),
+    {ok, _} = hb_cache:write(Proc, Opts),
+    ProcID = hb_message:id(Proc, all, Opts),
+    {ok, _} =
+        hb_ao:resolve(
+            Proc,
+            #{ <<"method">> => <<"POST">>, <<"path">> => <<"schedule">>, <<"body">> => Proc },
+            Opts
+        ),
+    ?assertEqual(<<"local">>, receive {source, S0} -> S0 after 5000 -> none end),
+    Msg =
+        hb_message:commit(
+            #{ <<"target">> => ProcID, <<"type">> => <<"Message">>, <<"n">> => <<"1">> },
+            Opts
+        ),
+    Entry = #{
+        <<"resolve">> => <<"/~scheduler@1.0/schedule">>,
+        <<"method">> => <<"POST">>,
+        <<"body">> => Msg,
+        <<"target">> => ProcID,
+        <<"priv">> => #{
+            <<"schedule-source">> => <<"delivery">>,
+            <<"from-process">> => <<"forged">>,
+            <<"http-request">> => #{ <<"path">> => <<"/forged">> }
+        }
+    },
+    ?assertMatch({ok, _}, maybe_evaluate_message(Entry, Opts)),
+    ?assertEqual(<<"local">>, receive {source, S1} -> S1 after 5000 -> none end).
 
 missing_target_memory_test() ->
     ID = hb_util:human_id(crypto:strong_rand_bytes(32)),
