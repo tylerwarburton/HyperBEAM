@@ -187,7 +187,7 @@
 %%%   arweave-gateway          for the last fallback (`https://arweave.net'),
 %%%                            `false' to never ask
 -module(hb_store_cold).
--export([maybe_start/1, status/0, tick/1, config/1, shipped/2]).
+-export([maybe_start/1, status/0, tick/1, config/1]).
 -export([read_assignment/3, restore_checkpoint/3, ship_replica/3, restore_replica/4]).
 -export([seen/4, register_source/1, restore/2, repair_range/5]).
 %% A read-only store (`store-module' `hb_store_cold'): reads by ID from the share.
@@ -1639,7 +1639,8 @@ owned_table(Name) ->
 %%% Checkpoints
 
 %% Ship, per process, its newest snapshot checkpoint when it is newer than
-%% the last one shipped and at least `checkpoint-every-seconds' younger.
+%% the last one shipped and at least `checkpoint-every-seconds' younger, or
+%% itself at least that old.
 %% Only the newest is ever a candidate: retention always keeps it, and a link
 %% that falls behind skips snapshots instead of queueing them. A snapshot is
 %% derived (its process's messages rebuild it), so nothing local waits for
@@ -1661,7 +1662,12 @@ ship_newest(Cfg, Main, P) ->
         [S | _] when S > Mark ->
             Ms = case snap_ms(Main, P, S) of {ok, T} -> T; error -> erlang:system_time(millisecond) end,
             Last = read_int(Main, mark_key(<<"checkpoint-ms">>, P), -1),
-            case Last < 0 orelse Ms - Last >= maps:get(checkpoint_every_ms, Cfg) of
+            Every = maps:get(checkpoint_every_ms, Cfg),
+            % Or the newest has waited a whole cadence itself: a process that
+            % went idle within one of its last shipped checkpoint would
+            % otherwise never ship its final state.
+            case Last < 0 orelse Ms - Last >= Every
+                    orelse erlang:system_time(millisecond) - Ms >= Every of
                 true ->
                     try
                         Bytes = ship_checkpoint(Cfg, Main, P, S, Ms),
@@ -1674,18 +1680,6 @@ ship_newest(Cfg, Main, P) ->
                 false -> skip
             end;
         _ -> skip
-    end.
-
-%% @doc The newest checkpoint slot of `P' this node has shipped (its
-%% `checkpoint' mark, -1 for none), or `infinity' on a node with no cold
-%% tier: there nothing waits to ship, so nothing local waits for it
-%% (`hb_store_pstate' drops a checkpoint bucket only once it is shipped).
-shipped(P, Opts) ->
-    case config(Opts) of
-        undefined -> infinity;
-        _ ->
-            Main = hb_store_retention:store(Opts),
-            read_int(Main, mark_key(<<"checkpoint">>, hb_util:human_id(P)), -1)
     end.
 
 %% One checkpoint file; the `checkpoint' mark is the newest shipped, and

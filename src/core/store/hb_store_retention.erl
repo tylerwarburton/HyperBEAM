@@ -361,8 +361,7 @@ drop_hours(Store, Procs, Cfg, Opts) ->
                         false -> all
                     end
                 end,
-            hb_store_pstate:drop(Store,
-                #{ keep => Keep, shipped => fun(P) -> hb_store_cold:shipped(P, Opts) end })
+            hb_store_pstate:drop(Store, #{ keep => Keep })
     end.
 
 %% @doc Whether retention keeps checkpoint slot `S' of `P': the rule `walk/5'

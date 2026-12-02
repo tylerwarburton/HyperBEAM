@@ -20,8 +20,7 @@
 %%% whole hour -- closes it and removes its directory -- once it holds no
 %%% process's last copy of a checkpoint retention keeps (`drop/2'). Before
 %%% that, a kept checkpoint whose only copy is in that hour is copied into the
-%%% current one, and an hour holding a process's newest checkpoint waits for
-%%% the cold tier to have shipped it. So the disk comes back the moment an
+%%% current one. So the disk comes back the moment an
 %%% hour goes, and no free list builds up anywhere: local disk holds a couple
 %%% of hours of checkpoints, and their history is the cold tier's.
 %%%
@@ -68,6 +67,9 @@
 -define(KEY(Main), {?MODULE, maps:get(<<"name">>, Main, undefined)}).
 -define(TABLE, hb_store_pstate_hours).
 -define(OWNER, hb_store_pstate_owner).
+%% Every hours root seen: a fresh owner lists their hours again. Put once per
+%% root, when it is first resolved.
+-define(ROOTS, {?MODULE, roots}).
 -define(DEFAULT_WIDTH, 3600).
 %% An hour leaves the list of hours, and is closed and removed at the first
 %% drop at least this long after: a reader that took the list before it left
@@ -156,7 +158,7 @@ checkpoints(Main) ->
     case cfg(Main) of
         none -> [];
         Cfg ->
-            [ open_hour(Cfg, Id) || Cfg2 <- [Cfg], is_map_key(hours, Cfg2), Id <- hours(Main) ] ++
+            [ H || is_map_key(hours, Cfg), Id <- hours(Main), H <- readable_hour(Cfg, Id) ] ++
                 [ S || S <- [maps:get(single, Cfg, none)], S =/= none ]
     end.
 
@@ -189,7 +191,20 @@ open_hour(Cfg, Id) ->
     Hour = hour(Cfg, Id),
     case ets:whereis(?TABLE) =/= undefined andalso ets:lookup(?TABLE, {open, name(Hour)}) of
         [{_, Open}] -> Open;
-        _ -> call({open, Hour})
+        _ ->
+            case call({open, Hour}) of
+                {error, Why} -> erlang:error({checkpoint_hour_unavailable, name(Hour), Why});
+                Open -> Open
+            end
+    end.
+
+%% For a reader: an hour that cannot be opened is passed over (said once per
+%% read), not a failed read of every checkpoint.
+readable_hour(Cfg, Id) ->
+    try [open_hour(Cfg, Id)]
+    catch error:{checkpoint_hour_unavailable, Name, Why} ->
+        ?event(warning, {checkpoint_hour_unreadable, {hour, Name}, {reason, Why}}),
+        []
     end.
 
 current(W) -> (erlang:system_time(second) div W) * W.
@@ -229,12 +244,18 @@ hours(Main) ->
     end.
 
 discover(MainName, Root) ->
-    Ids =
-        case hb_file:list_dir(Root) of
-            {ok, Names} -> [ I || N <- Names, I <- [catch list_to_integer(N)], is_integer(I) ];
-            _ -> []
-        end,
-    call({discover, MainName, Ids}).
+    Roots = persistent_term:get(?ROOTS, #{}),
+    case maps:get(MainName, Roots, undefined) of
+        Root -> ok;
+        _ -> persistent_term:put(?ROOTS, Roots#{ MainName => Root })
+    end,
+    call({discover, MainName, on_disk(Root)}).
+
+on_disk(Root) ->
+    case hb_file:list_dir(Root) of
+        {ok, Names} -> [ I || N <- Names, I <- [catch list_to_integer(N)], is_integer(I) ];
+        _ -> []
+    end.
 
 ensure_hour(MainName, Id) ->
     case ets:whereis(?TABLE) =/= undefined andalso
@@ -252,67 +273,81 @@ call(Msg) ->
         {'DOWN', Ref, process, _, Reason} -> erlang:error({hb_store_pstate_owner_down, Reason})
     end.
 
+%% The table's owner. A request that fails (an hour that cannot be opened:
+%% a full disk or map) is answered `{error, Why}', never a crash: the table
+%% dies with its owner. Should the owner die all the same, the next one
+%% lists every known root's hours from disk again, so no hour is lost from
+%% the list (where a reader would miss it and no drop would ever take it).
 owner() ->
     case whereis(?OWNER) of
         undefined ->
             Self = self(),
-            Pid = spawn(fun() ->
+            _ = spawn(fun() ->
                 try register(?OWNER, self()) of
                     true ->
                         ?TABLE = ets:new(?TABLE, [named_table, public, set, {read_concurrency, true}]),
+                        [ catch handle({discover, MainName, on_disk(Root)})
+                        || {MainName, Root} <- maps:to_list(persistent_term:get(?ROOTS, #{})) ],
                         Self ! {?OWNER, ready},
                         owner_loop()
                 catch error:badarg -> Self ! {?OWNER, ready}
                 end
             end),
             receive {?OWNER, ready} -> ok after 5000 -> ok end,
-            _ = Pid,
             owner();
         Pid -> Pid
     end.
 
 owner_loop() ->
     receive
-        {{discover, MainName, Ids}, From, Ref} ->
-            Known = case ets:lookup(?TABLE, {hours, MainName}) of [{_, L}] -> L; [] -> [] end,
-            ets:insert(?TABLE, {{hours, MainName}, lists:reverse(lists:usort(Known ++ Ids))}),
-            From ! {Ref, ok};
-        {{add, MainName, Id}, From, Ref} ->
-            Known = case ets:lookup(?TABLE, {hours, MainName}) of [{_, L}] -> L; [] -> [] end,
-            ets:insert(?TABLE, {{hours, MainName}, lists:reverse(lists:usort([Id | Known]))}),
-            From ! {Ref, ok};
-        {{leave, MainName, Id}, From, Ref} ->
-            Known = case ets:lookup(?TABLE, {hours, MainName}) of [{_, L}] -> L; [] -> [] end,
-            ets:insert(?TABLE, {{hours, MainName}, lists:delete(Id, Known)}),
-            ets:insert(?TABLE, {{leaving, MainName, Id}, erlang:monotonic_time(millisecond)}),
-            From ! {Ref, ok};
-        {{left, MainName, Id}, From, Ref} ->
-            ets:delete(?TABLE, {leaving, MainName, Id}),
-            From ! {Ref, ok};
-        {{open, Hour}, From, Ref} ->
-            Name = name(Hour),
-            Open =
-                case ets:lookup(?TABLE, {open, Name}) of
-                    [{_, O}] -> O;
-                    [] ->
-                        {ok, Instance} = hb_store_lmdb:start(Hour, #{}, #{}),
-                        O = maps:merge(Hour, Instance),
-                        ets:insert(?TABLE, {{open, Name}, O}),
-                        O
+        {Msg, From, Ref} when is_pid(From), is_reference(Ref) ->
+            Reply =
+                try handle(Msg)
+                catch Class:Why:Stack ->
+                    ?event(error, {hb_store_pstate_request_failed, {request, Msg},
+                        {class, Class}, {reason, Why}, {stack, Stack}}),
+                    {error, {Class, Why}}
                 end,
-            From ! {Ref, Open};
-        {{close, Name}, From, Ref} ->
-            case ets:lookup(?TABLE, {open, Name}) of
-                [{_, O}] ->
-                    _ = hb_store_lmdb:stop(O, #{}, #{}),
-                    ets:delete(?TABLE, {open, Name});
-                [] -> ok
-            end,
-            hb_store_lmdb:forget(Name),
-            From ! {Ref, ok};
+            From ! {Ref, Reply};
         _ -> ok
     end,
     owner_loop().
+
+known(MainName) ->
+    case ets:lookup(?TABLE, {hours, MainName}) of [{_, L}] -> L; [] -> [] end.
+
+handle({discover, MainName, Ids}) ->
+    ets:insert(?TABLE, {{hours, MainName}, lists:reverse(lists:usort(known(MainName) ++ Ids))}),
+    ok;
+handle({add, MainName, Id}) ->
+    ets:insert(?TABLE, {{hours, MainName}, lists:reverse(lists:usort([Id | known(MainName)]))}),
+    ok;
+handle({leave, MainName, Id}) ->
+    ets:insert(?TABLE, {{hours, MainName}, lists:delete(Id, known(MainName))}),
+    ets:insert(?TABLE, {{leaving, MainName, Id}, erlang:monotonic_time(millisecond)}),
+    ok;
+handle({left, MainName, Id}) ->
+    ets:delete(?TABLE, {leaving, MainName, Id}),
+    ok;
+handle({open, Hour}) ->
+    Name = name(Hour),
+    case ets:lookup(?TABLE, {open, Name}) of
+        [{_, O}] -> O;
+        [] ->
+            {ok, Instance} = hb_store_lmdb:start(Hour, #{}, #{}),
+            O = maps:merge(Hour, Instance),
+            ets:insert(?TABLE, {{open, Name}, O}),
+            O
+    end;
+handle({close, Name}) ->
+    case ets:lookup(?TABLE, {open, Name}) of
+        [{_, O}] ->
+            _ = hb_store_lmdb:stop(O, #{}, #{}),
+            ets:delete(?TABLE, {open, Name});
+        [] -> ok
+    end,
+    hb_store_lmdb:forget(Name),
+    ok.
 
 %%% Reads, listings, deletes
 
@@ -381,13 +416,14 @@ split_keys(Keys) ->
 %% closing the ones that left the list at least `?CLOSE_AFTER_MS' ago.
 %% `Ctx': `keep' => `fun(P) -> fun(Slot) -> boolean() end | all', whether
 %% retention keeps a checkpoint slot of `P' (`all' when it does not judge
-%% `P'); `shipped' => `fun(P) -> Slot | infinity', the newest checkpoint of
-%% `P' the cold tier has. An hour is dropped once, for every process with a
-%% checkpoint in it:
-%%   - its newest checkpoint there has shipped (else the hour is held, and
-%%     said: `{checkpoint_hour_held, ...}');
-%%   - every checkpoint of it there retention keeps is also in another hour
-%%     or the main environment -- copied into the current hour first if not.
+%% `P'). An hour is dropped once every checkpoint in it that retention keeps
+%% is also in another hour or the main environment -- copied into the
+%% current hour first if not. That is the whole rule: retention keeps every
+%% live process's newest checkpoints (`store-retention-checkpoints', two at
+%% least), so the next one the cold tier ships is always local until it has
+%% shipped, and nothing waits on the cold tier. (An hour held until its
+%% newest checkpoints shipped was held forever by any process that went idle
+%% within `checkpoint-every-seconds' of its last shipped one: ~12 GB an hour.)
 %% Returns `#{ dropped, closed, copied, copied_bytes, held }': `copied_bytes'
 %% is what idle processes' kept checkpoints cost to carry forward, to set
 %% beside what checkpoints cost to write when judging the hour's width.
@@ -412,37 +448,26 @@ drop(Main, Ctx) ->
         _ -> #{ dropped => 0, closed => 0, copied => 0, copied_bytes => 0, held => [] }
     end.
 
-drop_hour(Main, Cfg, Id, Current, #{ keep := Keep, shipped := Shipped }) ->
+drop_hour(Main, Cfg, Id, Current, #{ keep := Keep }) ->
     Hour = open_hour(Cfg, Id),
     Procs = [ P || P <- names(Hour, <<"pstate">>), ?IS_ID(P) ],
-    Rows = [ {P, slots(Hour, P, <<"s">>), slots(Hour, P, <<"f">>)} || P <- Procs ],
-    Unshipped =
-        [ {P, lists:max(S), M}
-        || {P, S, _} <- Rows, S =/= [],
-           M <- [Shipped(P)], M =/= infinity, M < lists:max(S) ],
-    case Unshipped of
-        [{P, Newest, Mark} | _] ->
-            ?event(warning, {checkpoint_hour_held, {hour, Id}, {process, P},
-                {newest, Newest}, {shipped, Mark}, {unshipped, length(Unshipped)}}),
-            {held, {unshipped, P, Newest, Mark}};
-        [] ->
-            Into = writer(Main),
-            Copies =
-                    [ copy(Hour, Into, P, Kinds, S)
-                    || {P, SS, FS} <- Rows,
-                       KeepP <- [Keep(P)],
-                       S <- lists:usort(SS ++ FS),
-                       KeepP =:= all orelse KeepP(S),
-                       Kinds <- [[ K || {K, L} <- [{<<"f">>, FS}, {<<"s">>, SS}], lists:member(S, L) ]],
-                       not elsewhere(Main, Cfg, Id, P, Kinds, S, Current) ],
-            Rows = lists:sum([ N || {N, _} <- Copies ]),
-            Bytes = lists:sum([ B || {_, B} <- Copies ]),
-            Rows > 0 andalso hb_store:flush([Into], #{}),
-            Rows > 0 andalso
-                ?event(store_retention, {checkpoint_hour_copied_forward, {hour, Id},
-                    {rows, Rows}, {bytes, Bytes}}),
-            {dropped, Rows, Bytes}
-    end.
+    Held = [ {P, slots(Hour, P, <<"s">>), slots(Hour, P, <<"f">>)} || P <- Procs ],
+    Into = writer(Main),
+    Copies =
+        [ copy(Hour, Into, P, Kinds, S)
+        || {P, SS, FS} <- Held,
+           KeepP <- [Keep(P)],
+           S <- lists:usort(SS ++ FS),
+           KeepP =:= all orelse KeepP(S),
+           Kinds <- [[ K || {K, L} <- [{<<"f">>, FS}, {<<"s">>, SS}], lists:member(S, L) ]],
+           not elsewhere(Main, Cfg, Id, P, Kinds, S, Current) ],
+    Copied = lists:sum([ N || {N, _} <- Copies ]),
+    Bytes = lists:sum([ B || {_, B} <- Copies ]),
+    Copied > 0 andalso hb_store:flush([Into], #{}),
+    Copied > 0 andalso
+        ?event(store_retention, {checkpoint_hour_copied_forward, {hour, Id},
+            {rows, Copied}, {bytes, Bytes}}),
+    {dropped, Copied, Bytes}.
 
 %% Whether every kind of slot `S' of `P' the hour `Id' holds is also in
 %% another environment (the current hour included).
@@ -563,8 +588,8 @@ resolve_test() ->
 
 %% @doc An hour is dropped whole once it holds no last copy of a kept
 %% checkpoint, and its directory goes with it; a kept one is copied into the
-%% current hour first, chunks and all, and reads back the same; an hour whose
-%% newest checkpoint has not shipped stays.
+%% current hour first, chunks and all, and reads back the same; a checkpoint
+%% nothing keeps goes with its hour.
 hours_drop_test_() ->
     {timeout, 120, fun() ->
         Main = test_main(<<"hours">>),
@@ -591,12 +616,8 @@ hours_drop_test_() ->
                      key(Q, <<"s">>, 5) => <<"q5">>, key(Q, <<"f">>, 5) => <<"state-q5">> }),
         Put(Old2, #{ key(P, <<"s">>, 20) => <<"m20">>, key(P, <<"f">>, 20) => <<"state-20">> }),
         Keep = fun(X) when X == P -> fun(S) -> S >= 10 end; (_) -> fun(_) -> false end end,
-        % Not shipped: both hours held.
-        R1 = drop(Main, #{ keep => Keep, shipped => fun(_) -> -1 end }),
-        ?assertMatch(#{ dropped := 0 }, R1),
-        ?assertEqual(2, length(maps:get(held, R1))),
-        % Shipped: both go; P's slot 10 is copied first, slot 20 too.
-        R2 = drop(Main, #{ keep => Keep, shipped => fun(_) -> infinity end }),
+        % Both go; P's slot 10 is copied first, slot 20 too; Q's is not kept.
+        R2 = drop(Main, #{ keep => Keep }),
         ?assertMatch(#{ dropped := 2, held := [] }, R2),
         ?assert(maps:get(copied, R2) >= 6),
         ?assertEqual([], [ Id || Id <- hours(Main), Id < Now ]),
@@ -615,7 +636,7 @@ hours_drop_test_() ->
         ?assert(filelib:is_dir(OldDir)),
         [ ets:insert(?TABLE, {{leaving, name(Main), Id}, erlang:monotonic_time(millisecond) - ?CLOSE_AFTER_MS})
         || Id <- [Old1, Old2] ],
-        R3 = drop(Main, #{ keep => Keep, shipped => fun(_) -> infinity end }),
+        R3 = drop(Main, #{ keep => Keep }),
         ?assertMatch(#{ closed := 2 }, R3),
         ?assertNot(filelib:is_dir(OldDir))
     end}.
