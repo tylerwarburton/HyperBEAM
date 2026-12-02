@@ -22,6 +22,12 @@
 %%% strangers' bytes. The node's own subsystems queue items in process
 %%% (`queue_local/2'), which no request can reach.
 %%%
+%%% `bundler-key-location' names the keyfile of the wallet that signs and pays
+%%% for every bundle (one wallet for all of an operator's nodes, say); unset,
+%%% the node's own key does. A file that cannot be read stops the bundler: it
+%%% never falls back to another wallet, so it never spends one nobody funded.
+%%% The items keep their own signers.
+%%%
 %%% A bundle is priced by the 256 KiB chunks its data spans. A queue that the
 %%% next item would take past `bundler-max-size' is dispatched first, header
 %%% included, so a max size of N chunks never pays for N+1.
@@ -269,13 +275,23 @@ ensure_server(Opts) ->
         PID when is_pid(PID) -> PID;
         undefined ->
             ItemIDs = dev_bundler_cache:list_item_ids(Opts),
-            % Bundles use the configured identity, or the node key by default.
+            ServerOpts = server_opts(Opts),
+            hb_name:singleton(Name, fun() -> init(ItemIDs, ServerOpts) end)
+    end.
+
+%% @doc The options bundles are signed and paid under: the wallet in
+%% `bundler-key-location', else the configured identity, else the node's key.
+server_opts(Opts) ->
+    case hb_opts:get(bundler_key_location, not_found, Opts) of
+        not_found ->
             {ok, ServerOpts} =
                 case hb_opts:get(bundler_identity, not_found, Opts) of
                     not_found -> {ok, hb_http_server:with_node_committer(Opts)};
                     Identity -> hb_opts:as(Identity, Opts)
                 end,
-            hb_name:singleton(Name, fun() -> init(ItemIDs, ServerOpts) end)
+            ServerOpts;
+        Path ->
+            Opts#{ <<"priv-wallet">> => ar_wallet:load_keyfile(hb_util:list(Path)) }
     end.
 
 %% @doc Return the current bundler server state for tests.
@@ -807,6 +823,24 @@ bundle_bytes_test() ->
     ?assertMatch(#state{ queue = [] },
         make_room(101, State#state{ bundles = #{}, task_queue = queue:new(),
             opts = #{} })).
+
+%% @doc `bundler-key-location' is the wallet that signs bundles, whatever key
+%% the caller runs under; a file that is not there is an error, never another
+%% wallet.
+bundler_key_location_test() ->
+    Bundler = ar_wallet:new(),
+    Dir = filename:join("/tmp", "bundler-key-" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    File = filename:join(Dir, "bundler-wallet.json"),
+    ok = file:write_file(File, ar_wallet:to_json(Bundler)),
+    Caller = #{ <<"priv-wallet">> => ar_wallet:new(?EDDSA_KEY_TYPE) },
+    Signer = fun(Opts) ->
+        hb_util:human_id(ar_wallet:to_address(hb_opts:get(priv_wallet, undefined, server_opts(Opts))))
+    end,
+    ?assertEqual(hb_util:human_id(ar_wallet:to_address(Bundler)),
+        Signer(Caller#{ <<"bundler-key-location">> => list_to_binary(File) })),
+    ?assertError(_, server_opts(Caller#{ <<"bundler-key-location">> => <<"/nonexistent/bundler.json">> })),
+    file:delete(File).
 
 %% @doc `queue_local' skips `bundler-accept': it must never be a key a
 %% request can reach. Only `tx' and `item' are.
