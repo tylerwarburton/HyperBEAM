@@ -1648,7 +1648,7 @@ ship_checkpoints(Cfg, Opts) ->
     case catch hb_store_retention:store(Opts) of
         Main = #{} ->
             Results =
-                [ ship_newest(Cfg, Main, P) || P <- list_names(Main, <<"pstate">>), ?IS_ID(P) ],
+                [ ship_newest(Cfg, Main, P) || P <- pstate_names(Main, <<"pstate">>), ?IS_ID(P) ],
             #{ done => length([ ok || {ok, _} <- Results ]),
                bytes => lists:sum([ B || {ok, B} <- Results ]),
                failures => [ F || {error, F} <- Results ] };
@@ -1731,7 +1731,7 @@ checkpoint_name(F) ->
     end.
 
 snap_ms(Store, P, S) ->
-    case hb_store:read([Store], #{ <<"read">> => blob_key(P, <<"s">>, S), <<"exact">> => true }, #{}) of
+    case hb_store_pstate:read_exact(Store, blob_key(P, <<"s">>, S)) of
         {ok, Marker} ->
             case hb_store_retention:marker_time(Marker) of
                 {ok, Ms} -> {ok, Ms};
@@ -1753,7 +1753,7 @@ snapshot_rows(Store, P, S) ->
 
 %% Each checkpoint row must be present before the file can be shipped.
 snapshot_row(Store, Key) ->
-    case hb_store:read([Store], #{ <<"read">> => Key, <<"exact">> => true }, #{}) of
+    case hb_store_pstate:read_exact(Store, Key) of
         {ok, Value} when is_binary(Value) -> Value;
         _ -> erlang:error({incomplete_checkpoint, Key})
     end.
@@ -1820,8 +1820,16 @@ blob_key(P, Kind, S) ->
     <<"pstate/", P/binary, "/", Kind/binary, "/", (list_to_binary(pad(S)))/binary>>.
 
 pstate_slots(Store, P, Kind) ->
-    lists:sort([ I || N <- list_names(Store, <<"pstate/", P/binary, "/", Kind/binary>>),
+    lists:sort([ I || N <- pstate_names(Store, <<"pstate/", P/binary, "/", Kind/binary>>),
                       I <- [catch binary_to_integer(N)], is_integer(I) ]).
+
+%% Process-state rows are in two environments (`hb_store_pstate'): a
+%% checkpoint's `s' and `f' rows may be in either, its chunks with its head.
+pstate_names(Store, Path) ->
+    case hb_store_pstate:list(Store, Path) of
+        {ok, L} -> L;
+        _ -> []
+    end.
 
 %% @doc Put back the newest shipped checkpoint of `P' at or below `Target'
 %% that is newer than any held locally, from this node's folder or a trusted
@@ -1854,8 +1862,11 @@ restore_first(_Cfg, _Main, _P, []) -> not_found;
 restore_first(Cfg, Main, P, [{S, File} | Rest]) ->
     case read_checkpoint(Cfg, P, S, File) of
         {ok, Rows} ->
-            ok = hb_store:write([Main], Rows, #{}),
-            ok = hb_store:flush([Main], #{}),
+            % A restored checkpoint is a checkpoint like one written off the
+            % slot: into the checkpoint environment (`hb_store_pstate').
+            Into = hb_store_pstate:writer(Main),
+            ok = hb_store:write([Into], Rows, #{}),
+            ok = hb_store:flush([Into], #{}),
             {ok, S};
         error -> restore_first(Cfg, Main, P, Rest)
     end.

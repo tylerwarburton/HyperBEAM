@@ -271,7 +271,6 @@ retain(Opts, Swept0) ->
             Start = erlang:monotonic_time(millisecond),
             Store = store(Opts),
             ok = hb_store:start([Store], #{}, Opts),
-            #{ <<"db">> := DB } = hb_store:find(Store),
             Cfg = (config(Opts))#{ swept => Swept0 },
             Max = int(<<"store-retention-max-candidates">>, 1000000, Opts),
             Batch = max(1, int(<<"store-retention-batch-keys">>, 1000, Opts)),
@@ -285,7 +284,7 @@ retain(Opts, Swept0) ->
                 end,
             {Deleted0, Slept0} =
                 case hb_util:atom(hb_opts:get(<<"store-retention-delete-unlisted">>, false, Opts)) of
-                    true -> delete_unlisted(Store, DB, Unlisted, Max, Batch, Pct, Opts);
+                    true -> delete_unlisted(Store, Unlisted, Max, Batch, Pct, Opts);
                     _ -> {0, 0}
                 end,
             {Deleted, Slept, Planned, Unreadable, Swept} =
@@ -297,7 +296,7 @@ retain(Opts, Swept0) ->
                                 fun(Keys, {N, S, K}) ->
                                     Now = lists:sublist(Keys, Budget - K),
                                     ok = mark_pruned(Store, P, Now, Opts),
-                                    {N1, S1} = delete(DB, Now, Batch, Pct),
+                                    {N1, S1} = delete_rows(Store, Now, Batch, Pct),
                                     Acc1 = {N + N1, S + S1, K + length(Now)},
                                     case K + length(Now) >= Budget of
                                         true -> {halt, Acc1};
@@ -363,13 +362,13 @@ size_of(Store, P) ->
 %% Every row of each unlisted process, at most `Max' keys a run: the
 %% markers first, then the states, the outboxes and the receipts, each kind
 %% highest slot first. Delivered or not: the process is gone.
-delete_unlisted(Store, DB, Unlisted, Max, Batch, Pct, Opts) ->
+delete_unlisted(Store, Unlisted, Max, Batch, Pct, Opts) ->
     lists:foldl(
         fun(_P, Acc = {D, _}) when D >= Max -> Acc;
            (P, {D, S}) ->
                 Keys = lists:sublist(all_rows(Store, P), Max - D),
                 ok = mark_pruned(Store, P, Keys, Opts),
-                {N, S1} = delete(DB, Keys, Batch, Pct),
+                {N, S1} = delete_rows(Store, Keys, Batch, Pct),
                 ?event(store_retention, {deleted_unlisted_process, P, N}),
                 {D + N, S + S1}
         end,
@@ -865,6 +864,13 @@ undelivered(Store, Procs) ->
 
 chunk_key(P, Kind, Slot, N) -> <<(key(P, Kind, Slot))/binary, ".", N/binary>>.
 
+%% Delete a process's rows from each environment they may be in
+%% (`hb_store_pstate'): the main one first, so a crash between the two leaves
+%% an extra checkpoint, never a delta whose base is gone.
+delete_rows(Store, Keys, Batch, Pct) ->
+    lists:foldl(fun({N, S}, {N0, S0}) -> {N0 + N, S0 + S} end, {0, 0},
+        hb_store_pstate:delete(Store, Keys, fun(DB, K) -> delete(DB, K, Batch, Pct) end)).
+
 %% Delete in batches, top-down, throttled to `Pct' percent of one scheduler.
 delete(_DB, [], _Batch, _Pct) -> {0, 0};
 delete(DB, Keys, Batch, Pct) ->
@@ -949,7 +955,7 @@ slots(Store, P, Kind) ->
 names(Store, P, Kind) -> list(Store, prefix(P, Kind)).
 
 list(Store, Path) ->
-    case hb_store:list([Store], Path, #{}) of
+    case hb_store_pstate:list(Store, Path) of
         {ok, L} -> L;
         _ -> []
     end.
@@ -957,14 +963,10 @@ list(Store, Path) ->
 %% One page of a listing: at most `Limit' children of `Path', from the child
 %% `From' (inclusive) or the first one, in `Direction'.
 list_page(Store, Path, From, Direction, Limit) ->
-    Req = #{ <<"list">> => Path, <<"limit">> => Limit, <<"direction">> => Direction },
-    case hb_store:list([Store], case From of none -> Req; _ -> Req#{ <<"from">> => From } end, #{}) of
-        {ok, L} -> L;
-        _ -> []
-    end.
+    hb_store_pstate:list_page(Store, Path, From, Direction, Limit).
 
 read(Store, Key) ->
-    hb_store:read([Store], #{ <<"read">> => Key, <<"exact">> => true }, #{}).
+    hb_store_pstate:read_exact(Store, Key).
 
 exists(Store, Key) ->
     case read(Store, Key) of
@@ -989,7 +991,7 @@ store(Opts) ->
                 not is_map_key(<<"access">>, S),
                 maps:get(<<"read-only">>, S, false) =/= true,
                 not lists:member(maps:get(<<"name">>, S, undefined), IrrNames) ] of
-        [Store | _] -> Store;
+        [Store | _] -> hb_store_pstate:resolve(Store, Opts);
         [] -> erlang:error(store_retention_needs_a_writable_lmdb_store)
     end.
 

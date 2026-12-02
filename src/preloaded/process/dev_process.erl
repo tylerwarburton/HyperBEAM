@@ -1873,13 +1873,13 @@ snapshot_markers_dated_by_assignment_test_() ->
     {timeout, 180, fun() ->
         T0 = erlang:system_time(millisecond),
         {_Process, ProcID, _Head, Opts} = pruned_setup(16),
-        Store = hb_opts:get(<<"store">>, undefined, Opts),
+        Store = case hb_opts:get(<<"store">>, undefined, Opts) of [S0 | _] -> S0; S0 -> S0 end,
         Snapshots = hb_process_test_vectors:pstate_slots(ProcID, <<"s">>, Opts),
         ?assertNotEqual([], Snapshots),
         lists:foreach(
             fun(S) ->
                 {ok, Marker} =
-                    hb_store:read(Store, lib_process_cache:blob_key(ProcID, <<"s">>, S), Opts),
+                    hb_store_pstate:read_exact(Store, lib_process_cache:blob_key(ProcID, <<"s">>, S)),
                 {ok, Ms} = hb_store_retention:marker_time(Marker),
                 ?assert(Ms >= T0 - 1000 andalso Ms =< erlang:system_time(millisecond)),
                 % The stored assignment's own time, which retention reads

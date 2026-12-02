@@ -913,6 +913,10 @@ legacy_slots(ProcID, Opts) ->
 %%% A full-state process (no delta: `lua@5.3a', WASM, native devices) writes
 %%% every slot as an `f' row. Negative slots keep RC7's layout.
 %%%
+%%% A checkpoint written off the slot (`checkpoint_async/5') goes to an LMDB
+%%% environment of its own, so it never holds the commits slots and
+%%% deliverers make (`hb_store_pstate'); `f' and `s' rows are read from both.
+%%%
 %%% A value longer than `?BLOB_CHUNK' bytes is written as chunks of at most
 %%% that size, `<key>.<n>' for n = 1.., and then `<key>' itself holding
 %%% `?CHUNKED' and the chunk count. LMDB stores a value above half a page on
@@ -944,7 +948,7 @@ blob_store(Opts) ->
             case [ S || S = #{ <<"store-module">> := hb_store_lmdb } <- Stores,
                         not is_map_key(<<"access">>, S),
                         maps:get(<<"read-only">>, S, false) =/= true ] of
-                [Store | _] -> Store;
+                [Store | _] -> hb_store_pstate:resolve(Store, Opts);
                 [] -> none
             end;
         _ -> none
@@ -1006,21 +1010,41 @@ groups(List, N) ->
 
 chunk_key(Key, N) -> <<Key/binary, ".", (integer_to_binary(N))/binary>>.
 
+%% A row's chunks are read from the environment its head was found in
+%% (`hb_store_pstate').
 blob_get(Store, Key, Opts) ->
-    case blob_raw(Store, Key, Opts) of
-        {ok, <<?CHUNKED, Count/binary>>} ->
+    case blob_find(Store, Key, Opts) of
+        {ok, <<?CHUNKED, Count/binary>>, In} ->
             Parts =
-                [ blob_raw(Store, chunk_key(Key, N), Opts)
+                [ raw_in(In, chunk_key(Key, N), Opts)
                 || N <- lists:seq(1, binary_to_integer(Count)) ],
             case lists:all(fun(P) -> P =/= not_found end, Parts) of
                 true -> {ok, iolist_to_binary([ B || {ok, B} <- Parts ])};
                 false -> not_found
             end;
-        Other -> Other
+        {ok, Bin, _In} -> {ok, Bin};
+        not_found -> not_found
     end.
 
 blob_raw(Store, Key, Opts) ->
-    case hb_store:read([Store], #{ <<"read">> => Key }, Opts) of
+    case blob_find(Store, Key, Opts) of
+        {ok, Bin, _In} -> {ok, Bin};
+        not_found -> not_found
+    end.
+
+%% `{ok, Value, Environment}' from the first environment holding the key.
+blob_find(Store, Key, Opts) ->
+    blob_find_in(hb_store_pstate:stores_for(Store, Key), Key, Opts).
+
+blob_find_in([], _Key, _Opts) -> not_found;
+blob_find_in([In | Rest], Key, Opts) ->
+    case raw_in(In, Key, Opts) of
+        {ok, Bin} -> {ok, Bin, In};
+        not_found -> blob_find_in(Rest, Key, Opts)
+    end.
+
+raw_in(In, Key, Opts) ->
+    case hb_store:read([In], #{ <<"read">> => Key }, Opts) of
         {ok, Bin} when is_binary(Bin) -> {ok, Bin};
         _ -> not_found
     end.
@@ -1042,8 +1066,7 @@ blob_commit(Store, Keys, Opts) ->
             end,
             Keys
         ),
-    #{ <<"db">> := DB } = hb_store:find(Store),
-    {ok, _} = elmdb:delete_batch(DB, Doomed),
+    hb_store_pstate:delete(Store, Doomed, fun(DB, K) -> {ok, _} = elmdb:delete_batch(DB, K) end),
     ok.
 
 %% @doc The stored form of a slot from the blob namespace: its full state when
@@ -1075,10 +1098,18 @@ blob_exists(ProcID, Slot, Opts) ->
 %% @doc Up to `N' row slots of `Kind' a process holds, from `From' (a slot,
 %% inclusive, or `undefined' for the end) in `Direction', skipping the
 %% chunks of rows: a bounded cursor listing, never every row.
+%% A kind in two environments (`hb_store_pstate') is the first `N' of the
+%% union of each one's first `N'.
 blob_rows(_ProcID, _Kind, _Store, From, desc, _N) when is_integer(From), From < 0 -> [];
 blob_rows(ProcID, Kind, Store, From, Direction, N) ->
-    blob_rows(ProcID, Kind, Store,
-        case From of undefined -> none; _ -> pad_slot(max(0, From)) end, none, Direction, N, []).
+    Start = case From of undefined -> none; _ -> pad_slot(max(0, From)) end,
+    case hb_store_pstate:stores_for(Store, blob_prefix(ProcID, Kind)) of
+        [In] -> blob_rows(ProcID, Kind, In, Start, none, Direction, N, []);
+        Ins ->
+            All = lists:usort(lists:append(
+                [ blob_rows(ProcID, Kind, In, Start, none, Direction, N, []) || In <- Ins ])),
+            lists:sublist(case Direction of desc -> lists:reverse(All); _ -> All end, N)
+    end.
 %% `Seen' is the name a page continues from: the last of the page before.
 blob_rows(ProcID, Kind, Store, From, Seen, Direction, N, Acc) ->
     Req = #{ <<"list">> => blob_prefix(ProcID, Kind), <<"limit">> => ?LIST_PAGE,
@@ -1100,7 +1131,7 @@ blob_rows(ProcID, Kind, Store, From, Seen, Direction, N, Acc) ->
 %% @doc The slots of `Kind' a process holds, ascending. Every one of them:
 %% only for the kinds a process holds few of (`s', `o').
 blob_slots(ProcID, Kind, Store) ->
-    case hb_store:list([Store], blob_prefix(ProcID, Kind), #{}) of
+    case hb_store_pstate:list(Store, blob_prefix(ProcID, Kind)) of
         {ok, Names} ->
             lists:sort([ binary_to_integer(N) || N <- Names,
                          is_integer(catch binary_to_integer(N)) ]);
@@ -1188,8 +1219,10 @@ checkpoint_async(ProcID, Slot, Msg, Store, Opts) ->
         receive
             go ->
                 process_flag(priority, low),
+                % Into the checkpoint environment (`hb_store_pstate'): its
+                % commits hold none of the slots' or deliverers'.
                 Result =
-                    try full_blob(ProcID, Slot, Msg, Store, Opts), ok
+                    try full_blob(ProcID, Slot, Msg, hb_store_pstate:writer(Store), Opts), ok
                     catch Class:Reason ->
                         ?event(warning, {checkpoint_failed, {proc_id, ProcID}, {slot, Slot},
                             {class, Class}, {reason, Reason}}),

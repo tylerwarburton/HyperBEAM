@@ -143,7 +143,8 @@ pstate_slots(ProcID, Kind, Opts) ->
             L -> L
         end,
     Prefix = <<"pstate/", (hb_util:human_id(ProcID))/binary, "/", Kind/binary>>,
-    case hb_store:list([Store], Prefix, #{}) of
+    % Checkpoints may be in their own environment (`hb_store_pstate').
+    case hb_store_pstate:list(Store, Prefix) of
         {ok, Names} ->
             lists:sort([ binary_to_integer(N) || N <- Names,
                          is_integer(catch binary_to_integer(N)) ]);
