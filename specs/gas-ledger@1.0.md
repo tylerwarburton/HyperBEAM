@@ -20,10 +20,13 @@ charged itself:
 
 A charge never sends a message. Per-account counters live in ETS; a debit is
 a single conditional `ets:select_replace/2` on one row, so concurrent charges
-never overspend and never queue behind one process. Changed rows are written
-behind to the node's store under `gas-ledger/<name>/r/` at least every second
-and are read back when the device starts. A hard crash loses at most a second
-of charges, in the users' favour.
+never overspend and never queue behind one process. Balances and what was
+spent from them (spent, grant usage, pool spending, top-ups), matches and
+welcome grants are written behind to the node's store under
+`gas-ledger/<name>/r/` at least every second and are read back when the device
+starts. A hard crash loses at most a second of charges, in the users' favour.
+IP limits and hourly counts (`burn-24h`, `today`, `top`) are in memory only,
+so nothing that grows with time reaches the store; a restart resets them.
 
 ## 2. Units and the price table
 
@@ -89,7 +92,7 @@ Price 0, counted with kind `exempt` or `free`:
 | `price` | p4, after | the price if the result's `status` is 2xx, else 0 |
 | `balance` | p4 (with `target`) | `true` if a grant or the welcome grant covers the price, else the payer's own balance in PUSD units (p4 refuses with 402 when it is below the price). `true` always in `shadow`. |
 | `balance` | `~p4@1.0/balance` (no `target`) | the signer's own balance |
-| `charge` | p4, signed by the node | debits the payer; 402 if nothing covers it |
+| `charge` | p4, as the kernel (`priv/hook-caller`) or signed by the node | debits the payer; 402 if nothing covers it. Refused (403) otherwise. |
 | `topup` | operator, signed `type: gas-topup` | credits `account` (or `pool`) by `amount` in `token`, in both ledgers |
 | `schedule` | the `on/schedule` hook | see §6 |
 | `account`, `pool`, `top`, `prices` | anyone, `GET` | JSON, §7 |

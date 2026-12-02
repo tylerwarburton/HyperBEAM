@@ -4,9 +4,11 @@
 %%% One instance runs per `gas_node_name' in a VM. It holds five tables:
 %%% <ul>
 %%%   <li>`rows': the node's own counters (spent, grants spent, welcome grants,
-%%%       pool spending, matches, IP limits). Every change marks the row
-%%%       dirty; the owner writes dirty rows to the store at least every
-%%%       second, and reads them all back when the instance starts.</li>
+%%%       pool spending, matches, IP limits). A change to a row that the
+%%%       device calls durable marks it dirty; the owner writes dirty rows to
+%%%       the store at least every second, and reads them all back when the
+%%%       instance starts. Other rows (IP limits, hourly counts) live in
+%%%       memory only, so nothing that grows with time reaches the store.</li>
 %%%   <li>`dirty': the keys of `rows' changed since the last flush.</li>
 %%%   <li>`desk': an index of the gas desk's published state, rebuilt by the
 %%%       owner every two seconds. Never written per request.</li>
@@ -19,7 +21,7 @@
 %%% the row only if the sum stays within a limit, atomically, so concurrent
 %%% charges never overspend and never pass through a single process.
 -module(lib_gas_ledger).
--export([instance/2, stop/1, flush/1, tick/1]).
+-export([instance/3, stop/1, flush/1, tick/1]).
 -export([add_upto/4, take/4, add/3, get/3, sub/3, insert_new/2, put/3]).
 -export([desk_get/3, desk_replace/2, usage_add/5]).
 -export([cache_get/2, cache_put/3, cache_insert_new/3, cache_delete/2]).
@@ -37,16 +39,17 @@
 
 %% @doc Return the instance for the node, starting it if needed. `OnTick' is
 %% called by the owner as `OnTick(Instance, Opts)' once before the instance is
-%% returned for the first time, and then every two seconds.
-instance(Opts, OnTick) ->
+%% returned for the first time, and then every two seconds. `Durable(Key)'
+%% says whether a row is written to the store.
+instance(Opts, OnTick, Durable) ->
     Name = name(Opts),
     case persistent_term:get({gas_ledger, Name}, undefined) of
         I = #{ owner := Owner } ->
             case is_process_alive(Owner) of
                 true -> I;
-                false -> start(Name, Opts, OnTick)
+                false -> start(Name, Opts, {OnTick, Durable})
             end;
-        undefined -> start(Name, Opts, OnTick)
+        undefined -> start(Name, Opts, {OnTick, Durable})
     end.
 
 %% @doc The name of a node's instance: its `gas_node_name'.
@@ -68,7 +71,7 @@ start(Name, Opts, OnTick) ->
         end
     ).
 
-spawn_owner(Name, RawOpts, OnTick) ->
+spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
     Caller = self(),
     Ref = make_ref(),
     Opts = maps:without([<<"priv">>], RawOpts),
@@ -82,6 +85,7 @@ spawn_owner(Name, RawOpts, OnTick) ->
                 I = #{
                     name => Name,
                     owner => self(),
+                    durable => Durable,
                     rows => Table(set, [{write_concurrency, auto}, {read_concurrency, true}]),
                     dirty => Table(set, [{write_concurrency, auto}]),
                     desk => Table(set, [{read_concurrency, true}]),
@@ -166,15 +170,20 @@ stop(Opts) ->
 %%% Durability
 
 %% @doc Read every stored row into `rows'.
-load(#{ rows := Rows, store := Store, prefix := Prefix }, Opts) ->
+load(#{ rows := Rows, store := Store, prefix := Prefix, durable := Durable }, Opts) ->
     case hb_store:list(Store, Prefix, Opts) of
         {ok, Children} ->
             lists:foldl(
                 fun(Child, N) ->
                     case hb_store:read(Store, <<Prefix/binary, "/", Child/binary>>, Opts) of
                         {ok, Bin} when is_binary(Bin) ->
-                            ets:insert(Rows, binary_to_term(Bin, [safe])),
-                            N + 1;
+                            Row = binary_to_term(Bin, [safe]),
+                            case Durable(element(1, Row)) of
+                                true ->
+                                    ets:insert(Rows, Row),
+                                    N + 1;
+                                false -> N
+                            end;
                         _ -> N
                     end
                 end,
@@ -219,7 +228,7 @@ path(Prefix, Key) ->
 
 %% @doc Add `Amount' to the integer row `Key' if the result is at most
 %% `Limit'. A missing row counts as 0. Returns whether it was added.
-add_upto(#{ rows := Rows, dirty := Dirty }, Key, Amount, Limit) ->
+add_upto(I = #{ rows := Rows }, Key, Amount, Limit) ->
     Spec = [{{Key, '$1'}, [{'=<', {'+', '$1', Amount}, Limit}], [{{{const, Key}, {'+', '$1', Amount}}}]}],
     Added =
         case ets:select_replace(Rows, Spec) of
@@ -233,38 +242,45 @@ add_upto(#{ rows := Rows, dirty := Dirty }, Key, Amount, Limit) ->
                         ets:select_replace(Rows, Spec) =:= 1
                     end
         end,
-    Added andalso ets:insert(Dirty, {Key}),
+    Added andalso mark(I, Key),
     Added.
 
 %% @doc Take `Amount' from the integer row `Key' if at least `Amount' is left.
 %% A missing row is not taken from.
-take(#{ rows := Rows, dirty := Dirty }, Key, Amount, Floor) ->
+take(I = #{ rows := Rows }, Key, Amount, Floor) ->
     Spec =
         [{{Key, '$1'}, [{'>=', {'-', '$1', Amount}, Floor}], [{{{const, Key}, {'-', '$1', Amount}}}]}],
     Taken = ets:select_replace(Rows, Spec) =:= 1,
-    Taken andalso ets:insert(Dirty, {Key}),
+    Taken andalso mark(I, Key),
     Taken.
 
 %% @doc Add `Amount' to the integer row `Key', unconditionally.
-add(#{ rows := Rows, dirty := Dirty }, Key, Amount) ->
+add(I = #{ rows := Rows }, Key, Amount) ->
     New = ets:update_counter(Rows, Key, Amount, {Key, 0}),
-    ets:insert(Dirty, {Key}),
+    mark(I, Key),
     New.
 
 %% @doc Undo an `add_upto/4'.
 sub(I, Key, Amount) -> add(I, Key, -Amount).
 
 %% @doc Insert a row if `Key' has none. Returns whether it was inserted.
-insert_new(#{ rows := Rows, dirty := Dirty }, Row) ->
+insert_new(I = #{ rows := Rows }, Row) ->
     Inserted = ets:insert_new(Rows, Row),
-    Inserted andalso ets:insert(Dirty, {element(1, Row)}),
+    Inserted andalso mark(I, element(1, Row)),
     Inserted.
 
 %% @doc Set a row.
-put(#{ rows := Rows, dirty := Dirty }, Key, Value) ->
+put(I = #{ rows := Rows }, Key, Value) ->
     ets:insert(Rows, {Key, Value}),
-    ets:insert(Dirty, {Key}),
+    mark(I, Key),
     ok.
+
+%% Mark a durable row for the next flush.
+mark(#{ dirty := Dirty, durable := Durable }, Key) ->
+    case Durable(Key) of
+        true -> ets:insert(Dirty, {Key});
+        false -> true
+    end.
 
 %% @doc The value of a row, or `Default'.
 get(#{ rows := Rows }, Key, Default) ->
@@ -309,8 +325,8 @@ usage_add(#{ usage := Usage }, Hour, Account, Display, Units) ->
     ok.
 
 %% Drop usage rows, hourly pool and node rows and remembered deliveries older
-%% than `?USAGE_HOURS', and per-IP rows older than yesterday. Dropped rows stay
-%% in the store (it has no delete) and are dropped again after a restart.
+%% than `?USAGE_HOURS', and per-IP rows older than yesterday. None of these is
+%% durable.
 prune_usage(#{ usage := Usage, cache := Cache, rows := Rows }) ->
     Oldest = erlang:system_time(second) div 3600 - ?USAGE_HOURS,
     ets:select_delete(Usage, [{{{'$1', '_'}, '_', '_', '_'}, [{'<', '$1', Oldest}], [true]}]),

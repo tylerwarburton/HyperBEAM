@@ -1388,7 +1388,14 @@ mode(Opts) ->
 ledger(enforce) -> real;
 ledger(_) -> shadow.
 
-instance(Opts) -> lib_gas_ledger:instance(Opts, fun on_tick/2).
+instance(Opts) -> lib_gas_ledger:instance(Opts, fun on_tick/2, fun durable/1).
+
+%% @doc The rows written to the store: balances and what was spent from them
+%% (spent, grant usage, pool spending, top-ups), matches, and welcome grants.
+%% IP limits and hourly counts are in memory only: a restart resets them.
+durable({_, Tag, _}) when Tag == nodehour; Tag == issued -> false;
+durable({_, Tag, _, _}) when Tag == ipday; Tag == v6day; Tag == poolhour -> false;
+durable(_) -> true.
 
 request_of(Req, Opts) ->
     hb_maps:get(<<"request">>, Req, #{}, Opts#{ <<"hashpath">> => ignore }).
@@ -1968,6 +1975,14 @@ durability_test() ->
     timer:sleep(1500),
     ok = lib_gas_ledger:stop(Opts),
     ?assertEqual(undefined, persistent_term:get({gas_ledger, lib_gas_ledger_name(Opts)}, undefined)),
+    % Only balances, spending, matches and welcome grants reach the store:
+    % no IP or hourly rows, which would grow forever.
+    Prefix = <<"gas-ledger/", (hb_util:encode(lib_gas_ledger_name(Opts)))/binary, "/r">>,
+    {ok, Stored} = hb_store:list(hb_opts:get(store, no_store, Opts), Prefix, Opts),
+    StoredTags = lists:usort([element(2, binary_to_term(hb_util:decode(K))) || K <- Stored]),
+    ?assert(lists:member(spent, StoredTags)),
+    ?assert(lists:member(welcome, StoredTags)),
+    ?assertEqual([], StoredTags -- [spent, welcome, welcome_granted, pool, issued_total]),
     ?assertEqual(3 * ?PRICE, spent(Opts, A)),
     ?assertMatch(#{ <<"welcome">> := #{ <<"granted">> := 3, <<"left">> := 2 } },
         account_json(Opts, New)),
