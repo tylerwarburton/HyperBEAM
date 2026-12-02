@@ -1465,7 +1465,9 @@ crash_point(_Point, _State) -> ok.
 
 %% @doc Post a signed message: to the target's scheduler through this node
 %% (which proxies it to a remote scheduler the node routes to), or to the
-%% remote location a 307 named.
+%% remote location a 307 named. A local post is marked as a delivery, with
+%% the `from-process' this deliverer stamped and signed, for the scheduler's
+%% `on/schedule' hook (`dev_scheduler:schedule_source/2').
 post_signed(TargetProcess, Target, undefined, Signed, Opts) ->
     Process =
         case TargetProcess of
@@ -1474,9 +1476,20 @@ post_signed(TargetProcess, Target, undefined, Signed, Opts) ->
                 P;
             P -> P
         end,
+    Source =
+        case hb_maps:get(<<"from-process">>, Signed, undefined, Opts) of
+            undefined -> #{ <<"schedule-source">> => <<"delivery">> };
+            From ->
+                #{ <<"schedule-source">> => <<"delivery">>, <<"from-process">> => From }
+        end,
     hb_ao:resolve(
         {as, <<"process@1.0">>, Process},
-        #{ <<"path">> => <<"schedule">>, <<"method">> => <<"POST">>, <<"body">> => Signed },
+        #{
+            <<"path">> => <<"schedule">>,
+            <<"method">> => <<"POST">>,
+            <<"body">> => Signed,
+            <<"priv">> => Source
+        },
         Opts#{ <<"cache-control">> => [<<"no-store">>] }
     );
 post_signed(_TargetProcess, _Target, Location, Signed, Opts) ->
@@ -2305,7 +2318,7 @@ classify_test() ->
     [ ?assertEqual(retry, Rm({error, #{ <<"status">> => S }})) || S <- [400, 401, 403, 413] ],
     % Nothing that might yet be assigned is ever finished.
     [ ?assertEqual(retry, L({error, #{ <<"status">> => S }}))
-    || S <- [401, 403, 404, 405, 408, 410, 425, 429, 500, 502, 503, 504] ],
+    || S <- [401, 402, 403, 404, 405, 408, 410, 425, 429, 500, 502, 503, 504] ],
     ?assertEqual(retry, L({error, #{ <<"status">> => 404,
         <<"body">> => <<"Cannot fully load message to schedule.">> }})),
     ?assertEqual(retry, L({ok, #{ <<"status">> => 202, <<"slot">> => 1 }})),

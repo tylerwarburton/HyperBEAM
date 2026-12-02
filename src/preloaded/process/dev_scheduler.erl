@@ -454,7 +454,7 @@ schedule(Base, Req, Opts) ->
 %% request's path names, without resolving `process@1.0' around it. `ProcID'
 %% is that process; `Req' is the verified request; `Opts' carry
 %% `schedule_verified_by_ingress', which only the node sets, never a request. The
-%% scheduling is `post_local_schedule/4''s: the same admission, policy and
+%% scheduling is `post_local_schedule/5''s: the same admission, policy and
 %% server, the message verified once, at ingress. Anything else -- no local
 %% server running (it would need the definition to start one), a hint, a
 %% message whose type is not `Message' or whose target is not `ProcID' --
@@ -472,7 +472,7 @@ direct(ProcID, Req, Opts) ->
                 true ->
                     case hb_message:with_only_committed(ToSched, Opts) of
                         {ok, OnlyCommitted} ->
-                            post_local_schedule(ProcID, PID, OnlyCommitted, Opts);
+                            post_local_schedule(ProcID, PID, OnlyCommitted, Req, Opts);
                         {error, _} -> {ok, miss}
                     end
             end;
@@ -537,7 +537,7 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
             case find_server(ProcID, Base, ToSched, Opts) of
                 {local, PID} ->
                     ?event({scheduling_locally, {proc_id, ProcID}, {pid, PID}}),
-                    post_local_schedule(ProcID, PID, OnlyCommitted, Opts);
+                    post_local_schedule(ProcID, PID, OnlyCommitted, Req, Opts);
                 {redirect, Redirect} ->
                     ?event({process_is_remote, {redirect, Redirect}}),
                     case hb_opts:get(scheduler_follow_redirects, true, Opts) of
@@ -571,8 +571,10 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
 
 %% @doc Post schedule the message. `Req' by this point has been refined to only
 %% committed keys, and to only include the `target' message that is to be
-%% scheduled.
-post_local_schedule(ProcID, PID, Req, Opts) ->
+%% scheduled. `SchedReq' is the scheduling request it arrived in, which says
+%% where it came from (`schedule_source/2'). A verified message passes the
+%% node's `on/schedule' hook before anything is assigned or written.
+post_local_schedule(ProcID, PID, Req, SchedReq, Opts) ->
     % Should we verify the message again before scheduling?
     Verified =
         case maps:get(schedule_verified_by_ingress, Opts, false) == true orelse
@@ -603,7 +605,8 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
     % a denied process is refused before anything else; a message that claims a
     % process origin (`from-process') is admitted or refused here, never
     % assigned bare (`dev_scheduler_admission'); then the node's policy says
-    % whether it schedules the process at all (`dev_scheduler_policy').
+    % whether it schedules the process at all (`dev_scheduler_policy'); last,
+    % the node's `on/schedule' hook may refuse it (`schedule_hook/4').
     case {Verified, hb_ao:get(<<"type">>, Req, Opts)} of
         {false, _} ->
             {error,
@@ -619,6 +622,7 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
                 ok ?= dev_scheduler_policy:deny(ProcID, Opts),
                 {ok, Admitted} ?= dev_scheduler_admission:admit(ProcID, Req, Opts),
                 ok ?= dev_scheduler_policy:admit(ProcID, Type, Admitted, Opts),
+                true ?= schedule_hook(ProcID, Req, SchedReq, Opts),
                 schedule_valid(ProcID, PID, Type, Admitted, Opts)
             end
     end.
@@ -674,6 +678,66 @@ schedule_valid(ProcID, PID, Type, Req, Opts) ->
             ),
             % If Request is not a process, use the ID of Base as the PID
             scheduled(dev_scheduler_server:schedule(PID, Req))
+    end.
+
+%% @doc Run the node's `on/schedule' hook on a message about to be assigned.
+%% Returns `true' to go on, or `{error, Refusal}' if a handler returned an
+%% error; any other result goes on. With no handler this is one lookup of the
+%% node's hooks and builds nothing. The hook request is:
+%% <pre>
+%%      body:         the message to schedule (its committed keys)
+%%      process:      the target process ID
+%%      source:       `http' | `delivery' | `local' (`schedule_source/2')
+%%      from-process: the sending process, for a `delivery'
+%%      priv/hook-caller: `kernel'
+%% </pre>
+schedule_hook(ProcID, Msg, SchedReq, Opts) ->
+    case hb_hook:find(<<"schedule">>, Opts) of
+        [] -> true;
+        _ ->
+            HookReq =
+                (schedule_source(SchedReq, Opts))#{
+                    <<"body">> => Msg,
+                    <<"process">> => hb_util:human_id(ProcID),
+                    <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> }
+                },
+            HookOpts = maps:without(?NODE_KEY_OPTS, Opts),
+            case hb_hook:on(<<"schedule">>, HookReq, HookOpts) of
+                {error, Refusal} ->
+                    ?event(scheduling, {refused_by_schedule_hook,
+                        {proc_id, ProcID}, {refusal, Refusal}}),
+                    {error, hook_refusal(Refusal)};
+                _ -> true
+            end
+    end.
+
+%% A refusal without a status is a 403: the message is not assigned, and a
+%% deliverer retries it (a local 400 would end its delivery for good).
+hook_refusal(Refusal = #{ <<"status">> := _ }) -> Refusal;
+hook_refusal(Refusal) when is_map(Refusal) -> Refusal#{ <<"status">> => 403 };
+hook_refusal(Body) -> #{ <<"status">> => 403, <<"body">> => Body }.
+
+%% @doc Where a message to schedule came from, as the node's own code paths
+%% mark the scheduling request in its private keys, which no client can set
+%% (the HTTP server drops the private keys of what it is sent):
+%% `delivery' when this node's deliverer posts a process's outbox message
+%% (`lib_process_delivery'), with the sending process it stamped and signed
+%% as `from-process'; `http' when the request was parsed from an HTTP request
+%% (`hb_http_server' sets `priv/http-request'); `local' for anything else this
+%% node schedules itself, such as its own node processes.
+schedule_source(SchedReq, Opts) ->
+    case hb_private:get(<<"schedule-source">>, SchedReq, not_found, Opts) of
+        <<"delivery">> ->
+            case hb_private:get(<<"from-process">>, SchedReq, not_found, Opts) of
+                not_found -> #{ <<"source">> => <<"delivery">> };
+                From ->
+                    #{ <<"source">> => <<"delivery">>, <<"from-process">> => From }
+            end;
+        _ ->
+            case hb_private:get(<<"http-request">>, SchedReq, not_found, Opts) of
+                not_found -> #{ <<"source">> => <<"local">> };
+                _ -> #{ <<"source">> => <<"http">> }
+            end
     end.
 
 %% @doc A refusal from the scheduling server (a message it has already
@@ -2066,6 +2130,177 @@ get_local_schedule_test_parallel() ->
         },
         #{})
     ).
+
+%%% `on/schedule' hook tests
+
+%% @doc A hook handler that sends each request it is given to the test
+%% process, then answers `Reply(HookReq)'.
+recording_hook(Reply) ->
+    Self = self(),
+    #{
+        <<"device">> => #{
+            schedule =>
+                fun(_, HookReq, _) ->
+                    Self ! {schedule_hook, HookReq},
+                    Reply(HookReq)
+                end
+        }
+    }.
+
+hook_opts(Handler) -> #{ <<"on">> => #{ <<"schedule">> => Handler } }.
+
+%% The hook requests received so far, oldest first.
+hook_requests() ->
+    receive {schedule_hook, HookReq} -> [HookReq | hook_requests()]
+    after 0 -> []
+    end.
+
+hook_sched_req(Value) ->
+    #{
+        <<"path">> => <<"schedule">>,
+        <<"method">> => <<"POST">>,
+        <<"body">> =>
+            hb_message:commit(
+                #{ <<"type">> => <<"Message">>, <<"test-key">> => Value },
+                #{ <<"priv-wallet">> => hb:wallet() }
+            )
+    }.
+
+current_slot(Base) ->
+    {ok, #{ <<"current">> := Current }} =
+        hb_ao:resolve(
+            Base,
+            #{
+                <<"path">> => <<"slot">>,
+                <<"method">> => <<"GET">>,
+                <<"process">> => lib_process:process_id(Base, #{}, #{})
+            },
+            #{}
+        ),
+    hb_util:int(Current).
+
+%% @doc A hook that refuses: the request fails with the hook's status (403
+%% when it gives none), and nothing is assigned or written -- the slot does
+%% not move, and the same signed message is assigned, not refused as a
+%% duplicate, once no hook stands in its way.
+schedule_hook_refuses_test_parallel() ->
+    start(),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), #{}),
+    Before = current_slot(Base),
+    Req = hook_sched_req(<<"refused">>),
+    Refuse =
+        hook_opts(recording_hook(fun(_) ->
+            {error, #{ <<"status">> => 402, <<"body">> => <<"Payment required.">> }}
+        end)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, hb_ao:resolve(Base, Req, Refuse)),
+    [HookReq] = hook_requests(),
+    ?assertEqual(
+        hb_message:id(maps:get(<<"body">>, Req), signed, #{}),
+        hb_message:id(maps:get(<<"body">>, HookReq), signed, #{})
+    ),
+    ?assertEqual(
+        hb_util:human_id(lib_process:process_id(Base, #{}, #{})),
+        maps:get(<<"process">>, HookReq)
+    ),
+    ?assertEqual(<<"local">>, maps:get(<<"source">>, HookReq)),
+    ?assertNot(maps:is_key(<<"from-process">>, HookReq)),
+    ?assertEqual(<<"kernel">>, hb_private:get(<<"hook-caller">>, HookReq, #{})),
+    ?assertEqual(Before, current_slot(Base)),
+    Bare = hook_opts(recording_hook(fun(_) -> {error, <<"No.">>} end)),
+    ?assertMatch({error, #{ <<"status">> := 403 }}, hb_ao:resolve(Base, Req, Bare)),
+    ?assertEqual(Before, current_slot(Base)),
+    {ok, Assignment} = hb_ao:resolve(Base, Req, #{}),
+    ?assertEqual(Before + 1, hb_util:int(hb_ao:get(<<"slot">>, Assignment, #{}))),
+    ?assertEqual(Before + 1, current_slot(Base)).
+
+%% @doc A hook that allows: any result but an error is assigned, including a
+%% handler that fails (`{failure, _}').
+schedule_hook_allows_test_parallel() ->
+    start(),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), #{}),
+    lists:foreach(
+        fun({N, Reply}) ->
+            Before = current_slot(Base),
+            {ok, Assignment} =
+                hb_ao:resolve(
+                    Base,
+                    hook_sched_req(hb_util:bin(N)),
+                    hook_opts(recording_hook(Reply))
+                ),
+            ?assertEqual(Before + 1, hb_util:int(hb_ao:get(<<"slot">>, Assignment, #{}))),
+            ?assertMatch([#{ <<"source">> := <<"local">> }], hook_requests())
+        end,
+        [
+            {1, fun(HookReq) -> {ok, HookReq} end},
+            {2, fun(_) -> {ok, <<"anything">>} end},
+            {3, fun(_) -> {failure, <<"broken">>} end}
+        ]
+    ).
+
+%% @doc No `on/schedule' handler, even beside other hooks: the lookup finds
+%% nothing, and scheduling is as before.
+schedule_hook_absent_test_parallel() ->
+    start(),
+    Other = #{ <<"on">> => #{ <<"request">> => recording_hook(fun(R) -> {ok, R} end) } },
+    ?assertEqual([], hb_hook:find(<<"schedule">>, #{})),
+    ?assertEqual([], hb_hook:find(<<"schedule">>, Other)),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), Other),
+    Before = current_slot(Base),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"second">>), Other),
+    ?assertEqual(Before + 1, current_slot(Base)),
+    ?assertEqual([], hook_requests()).
+
+%% @doc A message that arrives through the HTTP request path is marked `http'
+%% (p4 has priced that request), whatever its tags say, and a refusal reaches
+%% the client with the hook's status and assigns nothing.
+http_schedule_hook_test_parallel_() ->
+    {timeout, 60, fun http_schedule_hook/0}.
+http_schedule_hook() ->
+    start(),
+    Refuse = atomics:new(1, []),
+    Hook =
+        recording_hook(fun(HookReq) ->
+            case atomics:get(Refuse, 1) of
+                0 -> {ok, HookReq};
+                1 -> {error, #{ <<"status">> => 402, <<"body">> => <<"Pay first.">> }}
+            end
+        end),
+    {N, Opts} = http_init(hook_opts(Hook)),
+    PMsg = hb_message:commit(test_process(Opts), Opts),
+    {ok, _} =
+        hb_http:post(
+            N,
+            hb_message:commit(
+                #{
+                    <<"path">> => <<"/~scheduler@1.0/schedule">>,
+                    <<"method">> => <<"POST">>,
+                    <<"body">> => PMsg
+                },
+                Opts
+            ),
+            Opts
+        ),
+    {ok, _} =
+        http_post_schedule_sign(
+            N,
+            #{ <<"source">> => <<"delivery">>, <<"schedule-source">> => <<"delivery">> },
+            PMsg,
+            Opts
+        ),
+    ?assertMatch(
+        [#{ <<"source">> := <<"http">> }, #{ <<"source">> := <<"http">> }],
+        hook_requests()
+    ),
+    atomics:put(Refuse, 1, 1),
+    ?assertMatch(
+        {error, #{ <<"status">> := 402 }},
+        http_post_schedule_sign(N, #{ <<"inner">> => <<"refused">> }, PMsg, Opts)
+    ),
+    ?assertMatch([#{ <<"source">> := <<"http">> }], hook_requests()),
+    ?assertMatch({ok, #{ <<"current">> := 1 }}, http_get_slot(N, PMsg)).
 
 %%% HTTP tests
 

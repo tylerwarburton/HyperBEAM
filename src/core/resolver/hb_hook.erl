@@ -50,6 +50,13 @@
 %%%         Req/request: The raw, unparsed singleton request that was used to
 %%%             generate the response.
 %%%         Result/body: The message to be sent in response to the request.
+%%%     schedule: A verified message is about to be assigned a slot by this
+%%%         node's scheduler (`dev_scheduler'), whatever path it came by.
+%%%         Req/body: The message to schedule (its committed keys).
+%%%         Req/process: The target process ID.
+%%%         Req/source: `http', `delivery' (with `from-process') or `local'.
+%%%         An `{error, Map}' result refuses the message with the status of
+%%%         `Map'; any other result proceeds.
 %%%     http-client-receipt: An outbound HTTP attempt completes.
 %%%         Req/body: Signed `request-method', `request-path', `status-class',
 %%%             `duration' (native time units), and configured peer `reference'.

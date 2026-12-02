@@ -1531,6 +1531,65 @@ worker_delivers_without_push_test_() ->
         ?assertEqual(Before + 1, receiver_slot(A, Opts))
     end}.
 
+%% @doc The `on/schedule' hook sees an outbox message this node delivers to
+%% another local process as `delivery', from the process that sent it, and
+%% what is scheduled here directly as `local'. A delivery the hook refuses is
+%% not assigned and is retried with the same signed message; once the hook
+%% lets it through it lands, once.
+schedule_hook_marks_delivery_test_() ->
+    {timeout, 90, fun() ->
+        Self = self(),
+        Refuse = atomics:new(1, []),
+        atomics:put(Refuse, 1, 1),
+        Hook =
+            #{
+                <<"device">> => #{
+                    schedule =>
+                        fun(_, HookReq, _) ->
+                            Self ! {schedule_hook, HookReq},
+                            case {maps:get(<<"source">>, HookReq), atomics:get(Refuse, 1)} of
+                                {<<"delivery">>, 1} ->
+                                    {error, #{ <<"status">> => 402 }};
+                                _ -> {ok, HookReq}
+                            end
+                        end
+                }
+            },
+        {Sender, SID, {A, AID}, _, Opts} =
+            delivery_setup(#{ <<"on">> => #{ <<"schedule">> => Hook } }),
+        send(Sender, 1, #{ <<"sendto">> => AID }, Opts),
+        Locals = schedule_hook_requests(0),
+        ?assert(length(Locals) >= 3),
+        ?assert(lists:all(fun(R) -> maps:get(<<"source">>, R) == <<"local">> end, Locals)),
+        Before = receiver_slot(A, Opts),
+        {ok, _} = compute(Sender, 0, Opts),
+        Delivery =
+            receive {schedule_hook, R = #{ <<"source">> := <<"delivery">> }} -> R
+            after 15000 -> error(no_delivery_hook)
+            end,
+        ?assertEqual(hb_util:human_id(AID), maps:get(<<"process">>, Delivery)),
+        ?assertEqual(hb_util:human_id(SID), hb_util:human_id(maps:get(<<"from-process">>, Delivery))),
+        ?assertEqual(
+            maps:get(<<"from-process">>, Delivery),
+            hb_ao:get(<<"from-process">>, maps:get(<<"body">>, Delivery), Opts)
+        ),
+        ?assertEqual(Before, receiver_slot(A, Opts)),
+        ?assertEqual([], rows(SID, <<"x">>, Opts)),
+        atomics:put(Refuse, 1, 0),
+        ?assert(wait_until(fun() -> delivered(SID, [0], Opts) end, 30000)),
+        ?assertEqual(Before + 1, receiver_slot(A, Opts)),
+        Deliveries =
+            [ R || R = #{ <<"source">> := <<"delivery">> } <- [Delivery | schedule_hook_requests(0)] ],
+        ?assert(length(Deliveries) >= 2),
+        ?assertEqual(1,
+            length(lists:usort([ hb_message:id(maps:get(<<"body">>, R), all, Opts) || R <- Deliveries ])))
+    end}.
+
+schedule_hook_requests(Timeout) ->
+    receive {schedule_hook, R} -> [R | schedule_hook_requests(Timeout)]
+    after Timeout -> []
+    end.
+
 %% @doc A push is a read that dies with its caller: a push killed while it
 %% waits leaves nothing behind, and delivery goes on without it.
 push_is_read_test_() ->

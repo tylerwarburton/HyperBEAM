@@ -171,6 +171,21 @@ message to schedule."}`.
      no signers, or one that fails `message@1.0` `verify`, is rejected with
      `{status: 400, body: "Message is not valid.", reason: "Given message is
      invalid."}`.
+  3a. **Schedule hook.** If the node configures handlers for `on/schedule`
+     (`hb_hook`), they run on the verified message before anything is assigned
+     or written, for a process definition too. The hook request carries:
+     `body` (the committed subject message), `process` (the target process ID),
+     `source`, and `priv/hook-caller: kernel`. `source` is `http` when the
+     scheduling request came through the HTTP request path, `delivery` when
+     this node's deliverer posts a local process's outbox message (then
+     `from-process` is the sending process, which the deliverer stamped and
+     signed), or `local` for anything else the node schedules itself (its node
+     processes, internal callers). It is decided from private keys the node's
+     own code sets on the scheduling request, never from the message's tags. A
+     handler result `{error, Map}` refuses the message with `Map`'s `status`
+     (403 if it has none) and nothing is assigned, written or indexed, so the
+     same signed message can be posted again later; any other result
+     proceeds. With no handler the only cost is the hook lookup.
   4. **Assign** the next slot to the message: construct, commit, and persist the
      assignment of §5 (this is the only point at which `current` advances; see
      §6 for the serialization guarantee). If the subject is itself a
@@ -580,6 +595,7 @@ binary-body maps). The triggering conditions:
 | `POST`: subject message cannot be fully loaded | `{status: 404, body: "Cannot fully load message to schedule."}` |
 | `POST`: committed components fail validation | `{status: 400, body: "Message invalid: Committed components cannot be validated.", reason}` |
 | `POST`: subject fails the verification policy | `{status: 400, body: "Message is not valid.", reason: "Given message is invalid."}` |
+| `POST`: an `on/schedule` handler refuses the message | the handler's error map, with `status` 403 if it gives none |
 | `POST`/read: no scheduler binding found for the process | `"No scheduler information provided."` |
 | `POST` to a legacy process without an ANS-104 signature | `{status: 422, body: "Process resides on legacy scheduler. Message must be signed with ANS-104."}` |
 | legacy POST: message cannot be encoded for the legacy scheduler | `{status: 422, body: "Incorrect encoding. Scheduler has variant: ao.TN.1"}` |
