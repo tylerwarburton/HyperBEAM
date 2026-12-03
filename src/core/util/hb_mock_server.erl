@@ -75,6 +75,21 @@ start_arweave_gateway(Responses) ->
         % HTTP items only from the signers it names (`dev_bundler').
         <<"bundler-accept">> => <<"anyone">>,
         <<"routes">> => [
+            % Chunk uploads go as JSON, as the default chunk route sends them.
+            #{
+                <<"template">> =>
+                    #{ <<"path">> => <<"^/arweave/chunk">>, <<"method">> => <<"POST">> },
+                <<"node">> => #{
+                    <<"match">> => <<"^/arweave">>,
+                    <<"with">> => MockServer,
+                    <<"opts">> =>
+                        #{
+                            <<"http-client">> => httpc,
+                            <<"protocol">> => http2,
+                            <<"http-codec">> => <<"json@1.0">>
+                        }
+                }
+            },
             #{
                 <<"template">> => <<"/arweave">>,
                 <<"node">> => #{
