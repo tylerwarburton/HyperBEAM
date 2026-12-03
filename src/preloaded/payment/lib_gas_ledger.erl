@@ -14,8 +14,10 @@
 %%%       owner every two seconds. Never written per request.</li>
 %%%   <li>`usage': per-account, per-hour spending, for the read endpoints.
 %%%       Not durable.</li>
-%%%   <li>`cache': lookups the device remembers (process owners, published
-%%%       key checks).</li>
+%%%   <li>`cache': what the device remembers for a while (process owners,
+%%%       published key checks, charged assignments). Every entry has an
+%%%       expiry, and the owner drops expired entries, so the table is bounded
+%%%       by the rate of new entries times their lifetime.</li>
 %%% </ul>
 %%% A conditional debit is one `ets:select_replace/2' on one row: it adds to
 %%% the row only if the sum stays within a limit, atomically, so concurrent
@@ -24,7 +26,7 @@
 -export([instance/3, stop/1, flush/1, tick/1]).
 -export([add_upto/4, take/4, add/3, get/3, sub/3, insert_new/2, put/3]).
 -export([desk_get/3, desk_replace/2, usage_add/5]).
--export([cache_get/2, cache_put/3, cache_insert_new/3, cache_delete/2]).
+-export([cache_get/2, cache_put/3, cache_put/4, cache_insert_new/4, cache_delete/2]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -93,6 +95,7 @@ spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
                     usage => Table(set, [{write_concurrency, auto}]),
                     cache => Table(set, [{read_concurrency, true}, {write_concurrency, auto}]),
                     store => hb_opts:get(gas_store, hb_opts:get(store, no_store, Opts), Opts),
+                    started => erlang:system_time(millisecond),
                     prefix => <<"gas-ledger/", (hb_util:encode(Name))/binary, "/r">>
                 },
                 Loaded = load(I, Opts),
@@ -130,6 +133,7 @@ loop(I, Opts, OnTick) ->
             loop(I, Opts, OnTick);
         {call, From, Ref, tick} ->
             From ! {Ref, catch OnTick(I, Opts)},
+            catch prune_usage(I),
             loop(I, Opts, OnTick);
         {call, From, Ref, stop} ->
             persistent_term:erase({gas_ledger, maps:get(name, I)}),
@@ -329,13 +333,16 @@ usage_add(#{ usage := Usage }, Hour, Account, Display, Units) ->
     ets:update_counter(Usage, Key, [{2, Units}, {3, 1}], {Key, 0, 0, Display}),
     ok.
 
-%% Drop usage rows, hourly pool and node rows and remembered deliveries older
-%% than `?USAGE_HOURS', and per-IP rows older than yesterday. None of these is
-%% durable.
+%% Drop expired cache entries; usage rows and hourly pool and node rows older
+%% than `?USAGE_HOURS'; per-IP rows older than yesterday; and free-transfer
+%% counts older than two minutes. None of these is durable.
 prune_usage(#{ usage := Usage, cache := Cache, rows := Rows }) ->
+    Now = erlang:system_time(millisecond),
+    ets:select_delete(Cache, [{{'_', '_', '$1'}, [{is_integer, '$1'}, {'<', '$1', Now}], [true]}]),
+    Minute = erlang:system_time(second) div 60,
+    ets:select_delete(Rows, [{{{'_', freeq, '_', '_', '$1'}, '_'}, [{'<', '$1', Minute - 1}], [true]}]),
     Oldest = erlang:system_time(second) div 3600 - ?USAGE_HOURS,
     ets:select_delete(Usage, [{{{'$1', '_'}, '_', '_', '_'}, [{'<', '$1', Oldest}], [true]}]),
-    ets:select_delete(Cache, [{{{delivered, '_', '_'}, '$1'}, [{'<', '$1', Oldest}], [true]}]),
     ets:select_delete(Rows, [{{{'_', poolhour, '$1', '_'}, '_'}, [{'<', '$1', Oldest}], [true]}]),
     ets:select_delete(Rows, [{{{'_', nodehour, '$1'}, '_'}, [{'<', '$1', Oldest}], [true]}]),
     % Daily IP counts: today's and yesterday's are kept.
@@ -345,18 +352,39 @@ prune_usage(#{ usage := Usage, cache := Cache, rows := Rows }) ->
 
 %%% Cache
 
+%% @doc A remembered value, or `not_found' once it has expired.
 cache_get(#{ cache := Cache }, Key) ->
     case ets:lookup(Cache, Key) of
-        [{_, Value}] -> {ok, Value};
+        [{_, Value, Expires}] ->
+            case live(Expires, erlang:system_time(millisecond)) of
+                true -> {ok, Value};
+                false -> not_found
+            end;
         [] -> not_found
     end.
 
-cache_put(#{ cache := Cache }, Key, Value) ->
-    ets:insert(Cache, {Key, Value}),
+%% @doc Remember a value for `TTL' milliseconds, or for good (`infinity').
+cache_put(I, Key, Value) -> cache_put(I, Key, Value, infinity).
+cache_put(#{ cache := Cache }, Key, Value, TTL) ->
+    ets:insert(Cache, {Key, Value, expires(TTL)}),
     ok.
 
-cache_insert_new(#{ cache := Cache }, Key, Value) ->
-    ets:insert_new(Cache, {Key, Value}).
+%% @doc Remember a value unless a live one is remembered. Returns whether it
+%% was remembered.
+cache_insert_new(#{ cache := Cache }, Key, Value, TTL) ->
+    Row = {Key, Value, expires(TTL)},
+    ets:insert_new(Cache, Row) orelse
+        begin
+            Now = erlang:system_time(millisecond),
+            ets:select_replace(Cache,
+                [{{Key, '_', '$1'}, [{is_integer, '$1'}, {'<', '$1', Now}], [{const, Row}]}]) =:= 1
+        end.
+
+expires(infinity) -> infinity;
+expires(TTL) -> erlang:system_time(millisecond) + TTL.
+
+live(infinity, _Now) -> true;
+live(Expires, Now) -> Expires >= Now.
 
 cache_delete(#{ cache := Cache }, Key) ->
     ets:delete(Cache, Key),

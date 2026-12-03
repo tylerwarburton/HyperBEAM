@@ -1,20 +1,25 @@
 # `gas-ledger@1.0` — gas priced by a desk, charged from ETS
 
 - **Device name:** `gas-ledger@1.0`
-- **Depends-on:** `p4@1.0` (as its pricing device and ledger device),
-  `message@1.0` (commitments), `process@1.0` (the desk's published state, read
-  from the local process cache). Optionally the node's `on/schedule` hook.
+- **Depends-on:** `p4@1.0` (as its pricing device and ledger device, for
+  reads), the node's `on/schedule` hook (`scheduler@1.0`, for every write),
+  `message@1.0` (commitments), `process@1.0` (published state, read from the
+  local process cache).
 - **License:** MIT.
 - **Status:** Draft
 
 ## 1. Overview
 
-`gas-ledger@1.0` is one device that `p4@1.0` uses as both its `pricing-device`
-and its `ledger-device`, as `simple-pay@1.0` is. Prices, deposits, grants and
-the sponsor pool belong to a **desk**: a process on the node that publishes
-`prices`, `accounts` and `pool`. The device reads them every two seconds from
-the local process cache, never per request, and keeps what the node has
-charged itself:
+`gas-ledger@1.0` is one device in two places. It is `p4@1.0`'s `pricing-device`
+and `ledger-device`, as `simple-pay@1.0` is, and p4 uses it to price and
+charge **reads**. It is also the handler of the node's `on/schedule` hook, and
+there it charges **every write**: each assignment the node's scheduler makes,
+at the moment it is made, against the exact message and process assigned.
+
+Prices, deposits, grants and the sponsor pool belong to a **desk**: a process
+on the node that publishes `prices`, `accounts` and `pool`. The device reads
+them every two seconds from the local process cache, never per request, and
+keeps what the node has charged itself:
 
     balance = deposited (desk) + matched + credited (top-up) - spent (node)
 
@@ -24,9 +29,16 @@ never overspend and never queue behind one process. Balances and what was
 spent from them (spent, grant usage, pool spending, top-ups), matches and
 welcome grants are written behind to the node's store under
 `gas-ledger/<name>/r/` at least every second and are read back when the device
-starts. A hard crash loses at most a second of charges, in the users' favour.
-IP limits and hourly counts (`burn-24h`, `today`, `top`) are in memory only,
-so nothing that grows with time reaches the store; a restart resets them.
+starts. A row stays marked for writing until the store has accepted it: a
+failed write is retried at the next flush. A hard crash loses at most a second
+of charges, in the users' favour. IP limits, hourly counts (`burn-24h`,
+`today`, `top`) and free-transfer counts are in memory only, so nothing that
+grows with time reaches the store; a restart resets them.
+
+**Memory is bounded.** Everything else the device remembers (process owners,
+`needs-key` answers, charged assignments, the `/top` answer) has an expiry and
+is dropped once expired; usage rows are kept 25 hours. No endpoint walks a
+table per request (§7).
 
 ## 2. Units and the price table
 
@@ -47,58 +59,87 @@ The desk publishes `prices` (JSON):
                               "actions": ["Join"] } },
   "match": { "percent": 100, "cap": 1000000 },
   "surcharge": null,
-  "free": [ { "process": "<token pid>", "action": "Transfer", "recipient": "<desk pid>" } ]
+  "free": [ { "process": "<token pid>", "action": "Transfer", "recipient": "<desk pid>",
+              "min-quantity": 1000, "balance-key": "balance-{address}" } ]
 }
 ```
 
 `processes` are multipliers in basis points (10,000 = 1x). A table that does
 not parse is ignored and the previous one stays in force. `surcharge` is not
 implemented and is ignored. Until the desk has published a table, everything
-is priced 0.
+is priced 0 (fail-open, §9).
 
 `accounts`: `{ <addr>: { "d": { <token>: deposited }, "g": { <grantee>: [limit, expires, token, created] } } }`.
 `expires` is epoch milliseconds (0 or null: never); `token` null means any
 token in `pay-order`. `pool`: `{ <token>: deposited }`. Each key may be a JSON
 string or a published map. Account and process IDs are compared lowercased.
 
-## 3. Requests and classes
+## 3. What is charged, and to whom
 
-The **payer** is the committer of a request's commitments that are
-private-key signatures (`rsa-pss-*`, `ecdsa-*`, `ed25519*`, `eddsa`,
-`ethereum`, `typed_ethereum`, `solana`; algorithm from `type` or `alg`) and
-that verify. An `hmac-*` commitment never names a payer.
+**Payers.** A payer is named only by a commitment that is a private-key
+signature (`rsa-pss-*`, `ecdsa-*`, `ed25519*`, `eddsa`, `ethereum`,
+`typed_ethereum`, `solana`; algorithm from `type` or `alg`) and that verifies.
+An `hmac-*` commitment never names a payer. A message with a signer that is
+the node or in `gas_exempt_signers` is exempt.
+
+**Writes are charged at assignment, by `on/schedule` (§6), never by p4.** One
+invariant covers every path: each assignment this node makes is charged once,
+before it is made, for the message and process the scheduler actually
+assigns, whatever the request around it says (its `subject`, its `target`,
+its path spelling). The class is `spawn` for a `type: Process` message, else
+`write`; the price is `ceil(classes[class] * multiplier(process) / 10000)`.
+
+| Source of the assignment | Payer |
+|---|---|
+| `http` | the single private-key signer of the assigned message |
+| `local` | the same |
+| `delivery` (an outbox message of a process on this node) | the owner of the sending process: the single private-key signer of its definition |
+
+Nothing non-exempt is free because nobody can be named: in `enforce`, an
+assignment with no single payer is refused, which also refuses a spawn whose
+definition does not have exactly one private-key signer. Deliveries from
+processes in `gas_exempt_processes` are exempt.
+
+**Reads are charged by p4.** p4 prices a request through `estimate`/`price`:
 
 | Class | Request |
 |---|---|
-| `write` | `POST` to a path with a `schedule` or `push` key (a `GET` push only waits for the node's own delivery, which `on/schedule` charges: a read) |
-| `spawn` | a `write` whose scheduled message has `type: Process` |
+| `write`, `spawn` | a `POST` to a path with a `schedule` or `push` key: priced **0** by p4 (charged at assignment) |
 | `read-signed` | anything else with a payer |
 | `read` | anything else |
 
-The scheduled message is the request's `body` if it is a message, else the
-request itself (an ANS-104 item). Its **target** is its own signed `target`,
-else the process at the head of the path, which is where the scheduler puts a
-message with no `target`. Price = `ceil(classes[class] * multiplier / 10000)`.
+A path spelling that p4 does not see as a write is at worst priced as a read
+by p4, and is still charged as a write when it is assigned.
 
-Price 0, counted with kind `exempt` or `free`:
-- signers in node option `gas_exempt_signers`;
-- a `write` matching a `free` rule: target, `Action`, and `Recipient` if given.
+**Free writes.** A `write` whose target, `Action` and (if the rule names one)
+`Recipient` match a `free` rule is free only if it moves money: its
+`Quantity` is at least `min-quantity` and at least what the write would have
+cost (in the token's units), and the sender's balance, as the token publishes
+it under `balance-key` (default `balance-{address}`, from the local process
+cache, never a scheduled read; anything but an integer is 0), covers it after
+the free transfers this node let through for that sender in the last two
+minutes. The sender is the payer, or the sending process for a delivery.
+Otherwise it is priced as a write.
+
+**Tags** are matched with `-` and `_` removed and case ignored. If two keys of
+a message match one name (`a-ction` and `action`), that tag is ambiguous and
+no rule (`free`, `needs-key.actions`) applies to it.
 
 ## 4. Keys
 
 | Key | Caller | Result |
 |---|---|---|
-| `estimate` | p4, before | the price |
+| `estimate` | p4, before | the price of a read; 0 for a write, and always 0 in `shadow` |
 | `price` | p4, after | the price if the result's `status` is 2xx, else 0 |
 | `balance` | p4 (with `target`) | `true` if a grant or the welcome grant covers the price, else the payer's own balance in PUSD units (p4 refuses with 402 when it is below the price). `true` always in `shadow`. |
 | `balance` | `~p4@1.0/balance` (no `target`) | the signer's own balance |
 | `charge` | p4, as the kernel (`priv/hook-caller`) or signed by the node | debits the payer; 402 if nothing covers it. Refused (403) otherwise. |
 | `topup` | operator, signed `type: gas-topup` | credits `account` (or `pool`) by `amount` in `token`, in both ledgers |
-| `schedule` | the `on/schedule` hook | see §6 |
+| `schedule` | the `on/schedule` hook | §6 |
 | `account`, `pool`, `top`, `prices` | anyone, `GET` | JSON, §7 |
 
-A replayed write is free: the scheduler answers a known message ID with 409,
-and `price` prices any non-2xx result at 0. No `timestamp` tag is needed.
+p4 hands the payers it verified to the ledger in the request's
+`priv/p4-payers`; without it the ledger verifies them itself.
 
 ## 5. Who pays
 
@@ -107,16 +148,17 @@ The first that covers the whole price:
 1. the payer's own balance, tokens in `pay-order`;
 2. grants to the payer, oldest `created` first, within the grant's `limit`
    (tracked by the node per grant) and the granter's own balance;
-3. the welcome grant (class `write` only): a wallet with no deposits and no
-   spending gets `welcome.writes` writes, once, each paid by the pool, if
+3. the welcome grant (class `write` from `http` only): a wallet with no
+   deposits and no spending gets `welcome.writes` writes, once, each paid by
+   the pool, if
    - `needs-key` is unset, or that process publishes the key for the wallet,
-     or the request is a write to that process whose signed `Action` is in
+     or the write is to that process and its signed `Action` is in
      `needs-key.actions`;
-   - the client IP (`priv/ip`, set from `http_trusted_proxies`) has room in
-     `per-ip-day`, its IPv6 /48 in `per-v6-48-day`, and the node in
-     `per-node-hour`; a request with no IP gets no welcome;
+   - the client IP (given to the hook as `priv/ip`, set from
+     `http_trusted_proxies`) has room in `per-ip-day`, its IPv6 /48 in
+     `per-v6-48-day`, and the node in `per-node-hour`; no IP, no welcome;
    - the pool has funds;
-4. otherwise 402 (p4's shape: `status`, `price`, `balance`).
+4. otherwise 402 (p4's shape: `status`, `body`, `price`, `balance`).
 
 **First-deposit match.** The first time the device sees a wallet with a
 deposit, it credits `min(deposit * percent / 100, cap)` from the pool, if the
@@ -124,19 +166,32 @@ pool has it, and records that it did, durably, whether or not it paid.
 
 ## 6. `on/schedule`
 
-Input `{ body, process, source, from-process?, priv/hook-caller = kernel }`.
-`source = http` passes (p4 charged it). `delivery` is charged to the owner
-(definition signer) of `from-process`; `local` to the body's signer. The
-node's own messages, exempt signers and processes in `gas_exempt_processes`
-pass free. Price: `write` at the target's multiplier. Own balance, then grants;
-no welcome grant. Each message is charged once: the hook runs before the
-scheduler's duplicate check, and a refused delivery is retried. A message
-charged in the last 25 hours is remembered in memory, and a message that the
-scheduler has already assigned on the target (its
-`~scheduler@1.0/message-slots/<pid>/<signature id>` index, which survives a
-restart) is not charged. A double charge needs a message charged, never
-assigned, and offered again after a restart. Refusal: `{error, #{status => 402, ...}}`. A crash is
-counted in `gas_hook_errors_total` and allows.
+Input `{ body, process, source, from-process?, remote?, priv/ip?,
+priv/hook-caller = kernel }` (`scheduler@1.0` §3a). The scheduler runs the
+hook for every assignment, for every source, spawns included, after it has
+verified the message and before it assigns it; and the node runs it for an
+outbox delivery that leaves for another node's scheduler, with
+`remote: true`, before it is sent (proxied by the scheduler, or posted to a
+location a 307 named). **The node whose process sent a message charges for
+it, wherever it goes**; a peer node's deliveries arrive over HTTP signed by
+that node, so list peer node wallets in `gas_exempt_signers`.
+
+Price, payer and exemptions are §3; who pays is §5. Each assignment is
+charged once. A message is offered again after a refusal or a retry, and the
+scheduler refuses one it has assigned (409), so a charged assignment is
+remembered: in memory for 10 minutes (25 hours for a delivery that left),
+and after that by the scheduler's own index of what it assigned
+(`~scheduler@1.0/message-slots/<pid>/<signature id>`, which survives a
+restart). An assignment is the target process with the message's signed ID,
+or, for a delivery, with its origin (`from-process`, `from-slot`,
+`from-outbox-key`), so a copy re-signed for a redirect is the same delivery.
+A double charge needs a message charged, never assigned, and offered again
+after a restart (or, for a remote delivery, more than 25 hours later).
+
+Refusal: `{error, #{ status => 402, body, price, balance }}`, which reaches an
+HTTP client as p4's 402. The node makes every refusal of a delivery a 402,
+which its deliverer retries. A crash in the handler is counted in
+`gas_hook_errors_total` and allows.
 
 ## 7. Read endpoints
 
@@ -148,19 +203,23 @@ counted in `gas_hook_errors_total` and allows.
 - `GET /~gas-ledger@1.0/prices` → `{ prices, desk, refreshed-at }`
 
 Usage for `today` and `top` is kept in memory, per hour, for 25 hours.
+`account` reads only that account's rows. `top` walks the usage table at most
+once every 10 seconds, one caller at a time; the others get the last answer.
 
 ## 8. Modes and node options
 
-`gas_mode`: `off` (prices 0), `shadow` (the default: everything priced and
-metered against a separate shadow ledger; `balance` always passes; real
-balances untouched), `enforce`. The shadow and real ledgers are separate
-rows, so switching to `enforce` starts from the real ledger.
+`gas_mode`: `off` (prices 0; p4 and the scheduler behave as without the
+device), `shadow` (the default: everything priced and metered against a
+separate shadow ledger, and **no response or status is ever changed**:
+`estimate` is 0, `balance` passes, `charge` and the hook allow and only
+count, and a crash in any key allows), `enforce`. The shadow and real ledgers
+are separate rows, so switching to `enforce` starts from the real ledger.
 
 | Option | Meaning |
 |---|---|
 | `gas_mode` | `off` / `shadow` / `enforce` |
 | `gas_desk` | the desk's process ID on this node |
-| `gas_exempt_signers` | signers whose requests are free |
+| `gas_exempt_signers` | signers whose messages are free: the operator, the node itself, peer node wallets |
 | `gas_exempt_processes` | processes whose deliveries are free |
 | `gas_node_name` | the instance name: state and store prefix. One instance per name per VM. |
 | `gas_store` | the store for the write-behind (default: the node's `store`) |
@@ -174,7 +233,11 @@ No per-address labels. `gas_charges_total{class,kind}`,
 `gas_welcome_issued_total`, `gas_desk_refresh_age_seconds`,
 `gas_charge_seconds` (histogram), `gas_hook_errors_total`.
 Refusal reasons: `no_funds`, `welcome_used`, `needs_key`, `pool_empty`,
-`ip_limit`, `node_limit`, `no_ip`, `unsigned`.
+`ip_limit`, `node_limit`, `no_ip`, `unsigned` (no single payer can be named).
+
+Until the desk has been read the device fails open: everything is priced 0.
+`gas_desk_refresh_age_seconds` then counts from the instance's start, and the
+node logs a `warning` once.
 
 ## 10. Example node configuration (`config.json`)
 
@@ -193,12 +256,12 @@ Refusal reasons: `no_funds`, `welcome_used`, `needs_key`, `pool_empty`,
   "gas_mode": "shadow",
   "gas_node_name": "paralith",
   "gas_desk": "<gas desk pid on this node>",
-  "gas_exempt_signers": ["<operator address>"],
+  "gas_exempt_signers": ["<operator address>", "<this node's address>", "<each peer node's address>"],
   "gas_exempt_processes": ["<every process we run on this node, incl. the PUSD lane>"],
   "http_trusted_proxies": ["127.0.0.1"]
 }
 ```
 
 `http_trusted_proxies` must name the reverse proxy, or every request carries
-the proxy's IP and the welcome limits count the proxy. The `schedule` hook
-needs a node with the `on/schedule` hook point.
+the proxy's IP and the welcome limits count the proxy. Without the `schedule`
+hook no write is charged.

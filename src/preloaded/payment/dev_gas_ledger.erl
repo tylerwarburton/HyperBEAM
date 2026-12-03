@@ -18,10 +18,22 @@
 
 %% Basis points in one times multiplier.
 -define(BP, 10000).
-%% How long a missing `needs-key' answer is remembered, in milliseconds.
+%% How long a `needs-key' answer is remembered, in milliseconds: a missing
+%% key briefly, a present one for longer.
 -define(NEEDS_KEY_RETRY_MS, 10000).
-%% The most rows that `/top' returns.
+-define(NEEDS_KEY_FOUND_MS, 600000).
+%% How long a process's owner is remembered.
+-define(OWNER_MS, 600000).
+%% How long a charged assignment is remembered in memory: a local one until
+%% the scheduler's index answers for it, one that left for another node for
+%% as long as its deliverer may offer it again.
+-define(ONCE_MS, 600000).
+-define(ONCE_REMOTE_MS, 25 * 3600 * 1000).
+%% The keys that name one emitted outbox message.
+-define(ORIGIN_KEYS, [<<"from-process">>, <<"from-slot">>, <<"from-outbox-key">>]).
+%% The most rows that `/top' returns, and how long its answer is reused.
 -define(TOP_MAX, 500).
+-define(TOP_CACHE_MS, 10000).
 
 device_info(_) ->
     #{
@@ -35,31 +47,49 @@ device_info(_) ->
 
 %%% p4 keys
 
-%% @doc The price of a request before it runs, in PUSD units.
+%% @doc The price of a request before it runs, in PUSD units. In `shadow' the
+%% estimate is 0, so p4 admits every request as it would without gas: shadow
+%% only counts, at the response (`price', `charge') and at assignment.
 estimate(_Base, Req, Opts) ->
     case mode(Opts) of
         off -> {ok, 0};
-        _ ->
+        shadow -> {ok, 0};
+        enforce ->
             I = instance(Opts),
             {Price, _Quote} = price_request(I, request_of(Req, Opts), Opts),
             {ok, Price}
     end.
 
 %% @doc The price of a request after it ran. A request whose result is not a
-%% success (a refusal, or the scheduler's 409 for a message it already has)
-%% costs nothing: that is what makes a replayed write free.
+%% success costs nothing.
 price(_Base, Req, Opts) ->
+    shadow_safe(Opts, {ok, 0}, fun() ->
+        case mode(Opts) of
+            off -> {ok, 0};
+            _ ->
+                case hb_maps:get(<<"status">>, Req, 200, Opts) of
+                    Status when is_integer(Status), Status >= 200, Status < 300 ->
+                        I = instance(Opts),
+                        {Price, Quote} = price_request(I, request_of(Req, Opts), Opts),
+                        count_special(I, Quote),
+                        {ok, Price};
+                    _ -> {ok, 0}
+                end
+        end
+    end).
+
+%% @doc In `shadow', a key never changes a response: a crash gives `Allow'
+%% (and is counted), as if the device were not there.
+shadow_safe(Opts, Allow, Fun) ->
     case mode(Opts) of
-        off -> {ok, 0};
-        _ ->
-            case hb_maps:get(<<"status">>, Req, 200, Opts) of
-                Status when is_integer(Status), Status >= 200, Status < 300 ->
-                    I = instance(Opts),
-                    {Price, Quote} = price_request(I, request_of(Req, Opts), Opts),
-                    count_special(I, Quote),
-                    {ok, Price};
-                _ -> {ok, 0}
-            end
+        shadow ->
+            try Fun()
+            catch Class:Reason:Stack ->
+                ?event(gas_ledger, {shadow_crash, Class, Reason, {trace, Stack}}),
+                catch metric(instance(Opts), inc, gas_hook_errors_total, []),
+                Allow
+            end;
+        _ -> Fun()
     end.
 
 %% @doc A balance. With a `target' (p4's admission check), whether the
@@ -68,6 +98,9 @@ price(_Base, Req, Opts) ->
 %% In `shadow' mode the check always passes. Without a `target', the signer's
 %% own balance.
 balance(_Base, Req, Opts) ->
+    shadow_safe(Opts, {ok, true}, fun() -> do_balance(Req, Opts) end).
+
+do_balance(Req, Opts) ->
     Request = request_of(Req, Opts),
     case {mode(Opts), hb_maps:is_key(<<"target">>, Req, Opts)} of
         {off, true} -> {ok, true};
@@ -119,7 +152,9 @@ charge(_Base, RawReq, Opts) ->
             % did not sign (the path and method an ANS-104 item arrived with,
             % the client's IP), which the node gave it.
             Request = hb_maps:get(<<"request">>, RawReq, #{}, Opts#{ <<"hashpath">> => ignore }),
-            Res = do_charge(Charge#{ <<"request">> => Request }, Opts),
+            Res =
+                shadow_safe(Opts, {ok, true},
+                    fun() -> do_charge(Charge#{ <<"request">> => Request }, Opts) end),
             metric(instance(Opts), observe, gas_charge_seconds, [],
                 erlang:monotonic_time() - Start),
             Res
@@ -136,24 +171,33 @@ do_charge(Charge, Opts) ->
         {Mode, _} ->
             I = instance(Opts),
             {_Price, Quote} = price_request(I, Request, Opts),
-            case context(I, ledger(Mode), Quote, Request, Opts) of
-                #{ account := undefined } ->
+            case {Mode, context(I, ledger(Mode), Quote, Request, Opts)} of
+                {shadow, #{ account := undefined }} ->
+                    refused(I, shadow, unsigned),
+                    {ok, true};
+                {enforce, #{ account := undefined }} ->
                     {error, #{ <<"status">> => 400, <<"body">> => <<"No single signer.">> }};
-                Ctx ->
+                {_, Ctx} ->
                     case {Mode, pay(Ctx, Quantity)} of
                         {_, {ok, _}} -> {ok, true};
-                        {shadow, {refused, _}} -> {ok, true};
+                        {shadow, {refused, Reason}} ->
+                            refused(I, shadow, Reason),
+                            {ok, true};
                         {enforce, {refused, Reason}} ->
                             refused(I, enforce, Reason),
-                            {error, #{
-                                <<"status">> => 402,
-                                <<"body">> => <<"Insufficient funds">>,
-                                <<"price">> => Quantity,
-                                <<"balance">> => own_balance(Ctx)
-                            }}
+                            payment_required(Quantity, own_balance(Ctx))
                     end
             end
     end.
+
+%% @doc p4's refusal, which clients read as "gas required".
+payment_required(Price, Balance) ->
+    {error, #{
+        <<"status">> => 402,
+        <<"body">> => <<"Insufficient funds">>,
+        <<"price">> => Price,
+        <<"balance">> => Balance
+    }}.
 
 %% @doc Credit an account, or the pool, outside the desk. Operator only; for
 %% tests and emergencies. Credits both the real and the shadow ledger.
@@ -187,12 +231,13 @@ topup(_Base, Req, Opts) ->
 bad_request(Key) ->
     {error, #{ <<"status">> => 400, <<"body">> => <<"Bad ", Key/binary, ".">> }}.
 
-%% @doc The `on/schedule' hook: charge a message that is scheduled without
-%% coming through p4. A `delivery' (a process's outbox) is charged to the
-%% owner of the sending process; a `local' message to its signer. A message
-%% that arrived over HTTP was priced by p4 already, and passes. The hook runs
-%% before the scheduler refuses a duplicate, and a refused delivery is sent
-%% again, so each message ID is charged once. Returns the hook request to
+%% @doc The `on/schedule' hook: every assignment this node makes is charged
+%% here, once, before it is made, against the exact message and process the
+%% scheduler assigns -- whatever path it came by (`http', `delivery',
+%% `local'), spawns included -- and so is every outbox delivery that leaves
+%% this node for another scheduler (`remote'). p4 never prices a write. A
+%% `delivery' is charged to the owner of the sending process; anything else to
+%% the single private-key signer of the message. Returns the hook request to
 %% allow, or a 402 to refuse. A crash is counted and allows.
 schedule(_Base, Req, Opts) ->
     case hb_private:get(<<"hook-caller">>, Req, Opts) of
@@ -207,102 +252,159 @@ schedule(_Base, Req, Opts) ->
     end.
 
 schedule_hook(Req, Opts) ->
-    Source = hb_maps:get(<<"source">>, Req, <<"local">>, Opts),
     Msg = hb_maps:get(<<"body">>, Req, #{}, Opts#{ <<"hashpath">> => ignore }),
-    case {mode(Opts), Source, is_map(Msg)} of
-        {off, _, _} -> {ok, Req};
-        {_, <<"http">>, _} -> {ok, Req};
-        {_, _, false} -> {ok, Req};
-        {_, <<"delivery">>, true} ->
-            I = instance(Opts),
-            From = hb_maps:get(<<"from-process">>, Req, undefined, Opts),
-            Exempt = [key(P) || P <- hb_opts:get(gas_exempt_processes, [], Opts)],
-            case From =/= undefined andalso lists:member(key(From), Exempt) of
-                true -> charge_scheduled(I, Req, Msg, exempt, Opts);
-                false ->
-                    Payer =
-                        case From of
-                            undefined -> undefined;
-                            _ -> owner_of(I, hb_util:bin(From), Opts)
-                        end,
-                    charge_scheduled(I, Req, Msg, Payer, Opts)
-            end;
-        {_, _Local, true} ->
-            I = instance(Opts),
-            Payer =
-                case payers(Msg, Opts) of
-                    [Signer] ->
-                        Display = hb_util:committer_address(Signer),
-                        {Display, key(Display)};
-                    _ -> undefined
-                end,
-            charge_scheduled(I, Req, Msg, Payer, Opts)
+    case {mode(Opts), is_map(Msg)} of
+        {off, _} -> {ok, Req};
+        {_, false} -> {ok, Req};
+        {Mode, true} -> charge_assignment(instance(Opts), Mode, Req, Msg, Opts)
     end.
 
-%% @doc Charge a scheduled message to `Payer' (`{Display, Key}'), at the
-%% `write' price of its target. The node's own messages, exempt signers and
-%% exempt processes are free; a message with no payer passes uncharged.
-charge_scheduled(I, Req, Msg, Payer, Opts) ->
-    Mode = mode(Opts),
+%% @doc Charge one assignment. With no price table yet, everything passes
+%% (fail-open, `gas_desk_refresh_age_seconds'). An exempt payer passes free.
+%% An assignment that nobody can be named for is refused: nothing non-exempt
+%% is free because it has no single payer.
+charge_assignment(I, Mode, Req, Msg, Opts) ->
     L = ledger(Mode),
     Prices = prices_of(I),
-    Target = key(hb_maps:get(<<"process">>, Req, <<>>, Opts)),
-    Quote0 = #{ class => <<"write">>, target => Target, msg => Msg, special => none },
-    Special =
-        case Payer of
-            exempt -> exempt;
-            undefined -> unattributed;
-            {_, Key} ->
-                case Key == node_key(Opts) orelse is_exempt_signer(Key, Opts) of
-                    true -> exempt;
-                    false when Prices == undefined -> no_prices;
-                    false -> special(Prices, Quote0)
-                end
+    Source = hb_maps:get(<<"source">>, Req, <<"local">>, Opts),
+    ProcID = hb_util:bin(hb_maps:get(<<"process">>, Req, <<>>, Opts)),
+    Target = key(ProcID),
+    Class =
+        case hb_maps:get(<<"type">>, Msg, undefined, Opts) of
+            <<"Process">> -> <<"spawn">>;
+            _ -> <<"write">>
         end,
-    Quote = Quote0#{ special => Special },
-    Price =
-        case Special of
-            none -> class_price(Prices, <<"write">>, Target);
-            _ -> 0
-        end,
-    case Price of
-        0 ->
-            count_special(I, Quote),
+    Quote0 = #{ class => Class, target => Target, process => ProcID, msg => Msg },
+    case {Prices, assignment_payer(I, Source, Req, Msg, Opts)} of
+        {undefined, _} ->
+            count_special(I, Quote0#{ special => no_prices }),
             {ok, Req};
-        _ ->
-            {Display, Account} = Payer,
-            % One charge per message ID, as a refused or duplicate message is
-            % offered again.
-            Once = {delivered, L, hb_message:id(Msg, signed, Opts)},
-            ProcID = hb_maps:get(<<"process">>, Req, <<>>, Opts),
-            case
-                lib_gas_ledger:cache_insert_new(I, Once, hour()) andalso
-                    not already_assigned(ProcID, Msg, Opts)
-            of
-                false -> {ok, Req};
-                true ->
-                    Ctx = (context(I, L, Quote, #{}, Opts))#{
-                        account => Account,
-                        display => Display,
-                        welcome => false
-                    },
-                    case {Mode, pay(Ctx, Price)} of
-                        {_, {ok, _}} -> {ok, Req};
-                        {shadow, {refused, Reason}} ->
-                            refused(I, shadow, Reason),
-                            {ok, Req};
-                        {enforce, {refused, Reason}} ->
-                            lib_gas_ledger:cache_delete(I, Once),
-                            refused(I, enforce, Reason),
-                            {error, #{
-                                <<"status">> => 402,
-                                <<"body">> => <<"Insufficient funds">>,
-                                <<"price">> => Price,
-                                <<"balance">> => own_balance(Ctx),
-                                <<"account">> => Display
-                            }}
-                    end
+        {_, exempt} ->
+            count_special(I, Quote0#{ special => exempt }),
+            {ok, Req};
+        {_, undefined} ->
+            case Mode of
+                shadow ->
+                    refused(I, shadow, unsigned),
+                    {ok, Req};
+                enforce ->
+                    refused(I, enforce, unsigned),
+                    payment_required(class_price(Prices, Class, Target), 0)
+            end;
+        {_, {Display, Account}} ->
+            Ctx =
+                (context(I, L, Quote0#{ special => none, payers => [] }, client_request(Req, Opts), Opts))#{
+                    account => Account,
+                    display => Display,
+                    welcome => Source == <<"http">>
+                },
+            Sender =
+                case Source of
+                    <<"delivery">> -> hb_util:bin(hb_maps:get(<<"from-process">>, Req, <<>>, Opts));
+                    _ -> Display
+                end,
+            Price = class_price(Prices, Class, Target),
+            case Price > 0 andalso free_rule(Ctx, Sender, Price) of
+                free ->
+                    count_special(I, Quote0#{ special => free }),
+                    {ok, Req};
+                _ when Price == 0 -> {ok, Req};
+                _ -> charge_once(Ctx, Mode, Req, Msg, Price, Opts)
             end
+    end.
+
+%% @doc Charge `Price' unless this assignment was charged already: a refused
+%% or repeated message is offered again, and the scheduler refuses a message
+%% it has assigned (409). In memory, an assignment is remembered for 10
+%% minutes, after which the scheduler's own index of what it assigned
+%% (`already_assigned/3', which survives a restart) answers; a delivery that
+%% leaves for another node is remembered for 25 hours. A delivery is known by
+%% where it came from (`from-process', `from-slot', `from-outbox-key'), so a
+%% re-signed copy of it is the same delivery.
+charge_once(Ctx = #{ i := I, l := L }, Mode, Req, Msg, Price, Opts) ->
+    Source = hb_maps:get(<<"source">>, Req, <<"local">>, Opts),
+    ProcID = hb_util:bin(hb_maps:get(<<"process">>, Req, <<>>, Opts)),
+    Remote = hb_maps:get(<<"remote">>, Req, false, Opts) == true,
+    Once = {once, L, key(ProcID), assignment_id(Source, Msg, Opts)},
+    TTL =
+        case Remote of
+            true -> ?ONCE_REMOTE_MS;
+            false -> ?ONCE_MS
+        end,
+    New =
+        lib_gas_ledger:cache_insert_new(I, Once, true, TTL) andalso
+            (Remote orelse not already_assigned(ProcID, Msg, Opts)),
+    case New of
+        false -> {ok, Req};
+        true ->
+            case {Mode, pay(Ctx, Price)} of
+                {_, {ok, _}} -> {ok, Req};
+                {shadow, {refused, Reason}} ->
+                    refused(I, shadow, Reason),
+                    {ok, Req};
+                {enforce, {refused, Reason}} ->
+                    lib_gas_ledger:cache_delete(I, Once),
+                    refused(I, enforce, Reason),
+                    payment_required(Price, own_balance(Ctx))
+            end
+    end.
+
+%% @doc What makes two offers of a message the same assignment: a delivery's
+%% origin, else the message's signed ID.
+assignment_id(<<"delivery">>, Msg, Opts) ->
+    Origin = [hb_maps:get(K, Msg, undefined, Opts) || K <- ?ORIGIN_KEYS],
+    case lists:member(undefined, Origin) of
+        false -> {origin, [hb_util:bin(V) || V <- Origin]};
+        true -> hb_message:id(Msg, signed, Opts)
+    end;
+assignment_id(_, Msg, Opts) -> hb_message:id(Msg, signed, Opts).
+
+%% @doc Who pays for an assignment: `exempt', `undefined' (nobody can be
+%% named), or `{Display, Key}'. A delivery is paid by the owner of the
+%% process that sent it (deliveries from `gas_exempt_processes' are exempt);
+%% anything else by the private-key signer of the message itself. A message
+%% signed by the node or an exempt signer is exempt.
+assignment_payer(I, <<"delivery">>, Req, _Msg, Opts) ->
+    case hb_maps:get(<<"from-process">>, Req, undefined, Opts) of
+        undefined -> undefined;
+        From ->
+            Exempt = [key(P) || P <- hb_opts:get(gas_exempt_processes, [], Opts)],
+            case lists:member(key(From), Exempt) of
+                true -> exempt;
+                false -> one_payer(owner_signers(I, hb_util:bin(From), Opts), Opts)
+            end
+    end;
+assignment_payer(_I, _Source, _Req, Msg, Opts) ->
+    one_payer(assigned_signers(Msg, Opts), Opts).
+
+%% @doc The private-key signers of a message the scheduler is about to assign.
+%% With `verify_assignments' the scheduler has verified every signer already.
+assigned_signers(Msg, Opts) ->
+    case hb_opts:get(verify_assignments, true, Opts) of
+        false -> payers(Msg, Opts);
+        _ -> signature_signers(Msg, Opts)
+    end.
+
+one_payer(Signers, Opts) ->
+    Keys = [key(hb_util:committer_address(S)) || S <- Signers],
+    Node = node_key(Opts),
+    case lists:any(fun(K) -> K == Node orelse is_exempt_signer(K, Opts) end, Keys) of
+        true -> exempt;
+        false ->
+            case Signers of
+                [Signer] ->
+                    Display = hb_util:committer_address(Signer),
+                    {Display, key(Display)};
+                _ -> undefined
+            end
+    end.
+
+%% @doc The request the welcome grant reads the client IP from: the hook's
+%% `priv/ip', which the scheduler sets for a message that came over HTTP.
+client_request(Req, Opts) ->
+    case hb_private:get(<<"ip">>, Req, undefined, Opts) of
+        IP when is_binary(IP) -> hb_private:set(#{}, <<"ip">>, IP, Opts);
+        _ -> #{}
     end.
 
 %% @doc Whether the scheduler has already assigned the message on the target
@@ -339,26 +441,96 @@ node_key(Opts) ->
         _ -> undefined
     end.
 
-%% @doc The owner of a process: the signer of its definition, as
-%% `{Display, Key}', or `undefined'. Remembered once found.
-owner_of(I, ProcID, Opts) ->
+%% @doc The signers of a process's definition, remembered for ten minutes.
+owner_signers(I, ProcID, Opts) ->
     case lib_gas_ledger:cache_get(I, {owner, key(ProcID)}) of
-        {ok, Owner} -> Owner;
+        {ok, Signers} -> Signers;
         not_found ->
-            Owner =
+            Signers =
                 try hb_cache:read(ProcID, Opts) of
-                    {ok, Proc} ->
-                        case signature_signers(hb_cache:ensure_all_loaded(Proc, Opts), Opts) of
-                            [Signer] ->
-                                Display = hb_util:committer_address(Signer),
-                                {Display, key(Display)};
-                            _ -> undefined
-                        end;
-                    _ -> undefined
-                catch _:_ -> undefined
+                    {ok, Proc} -> signature_signers(hb_cache:ensure_all_loaded(Proc, Opts), Opts);
+                    _ -> []
+                catch _:_ -> []
                 end,
-            Owner =/= undefined andalso lib_gas_ledger:cache_put(I, {owner, key(ProcID)}, Owner),
-            Owner
+            Signers =/= [] andalso
+                lib_gas_ledger:cache_put(I, {owner, key(ProcID)}, Signers, ?OWNER_MS),
+            Signers
+    end.
+
+%% @doc Whether a write matches a `free' rule (its target process, `Action'
+%% and, if the rule names one, `Recipient'), and moves money: its `Quantity'
+%% is at least the rule's `min-quantity' and at least what the write would
+%% have cost, and the sender's balance published by the token covers it after
+%% the free transfers this node let through in the last two minutes. Those
+%% are counted against the balance so that one balance cannot be spent on
+%% many free messages before the token has processed them. A tag spelled two
+%% ways is ambiguous (`tag/3'), and matches no rule.
+free_rule(#{ prices := #{ free := Rules } = Prices, quote := Quote, i := I, l := L, opts := Opts },
+        Sender, Price) ->
+    #{ class := Class, target := Target, process := Token, msg := Msg } = Quote,
+    Action = tag(<<"action">>, Msg, Opts),
+    Recipient = tag(<<"recipient">>, Msg, Opts),
+    Matches =
+        [
+            Rule
+        ||
+            Rule = #{ process := P, action := A, recipient := R } <- Rules,
+            Class == <<"write">>,
+            is_binary(Action),
+            Recipient =/= ambiguous,
+            P =:= Target,
+            A =:= Action,
+            R =:= any orelse (is_binary(Recipient) andalso R =:= key(Recipient))
+        ],
+    case Matches of
+        [] -> none;
+        [#{ min := Min, balance_key := Template } | _] ->
+            Quantity =
+                case tag(<<"quantity">>, Msg, Opts) of
+                    Q when is_binary(Q) -> nonneg(Q);
+                    _ -> 0
+                end,
+            Needed = max(max(Min, 1), units(Prices, Target, Price)),
+            case Quantity >= Needed andalso is_binary(Sender) andalso Sender =/= <<>> of
+                false -> none;
+                true ->
+                    Balance = published_balance(Token, Template, Sender, Opts),
+                    Minute = erlang:system_time(second) div 60,
+                    Who = key(Sender),
+                    Earlier = lib_gas_ledger:get(I, {L, freeq, Target, Who, Minute - 1}, 0),
+                    case
+                        lib_gas_ledger:add_upto(I, {L, freeq, Target, Who, Minute},
+                            Quantity, Balance - Earlier)
+                    of
+                        true -> free;
+                        false -> none
+                    end
+            end
+    end;
+free_rule(_, _, _) -> none.
+
+%% @doc An account's balance as a token process publishes it, under the key
+%% `Template' names (`{address}' replaced), from the local process cache.
+%% Never a scheduled read. Anything that is not an integer is 0.
+published_balance(Token, Template, Account, Opts) ->
+    try lib_process_cache:latest(Token, [], Opts#{ <<"hashpath">> => ignore }) of
+        {ok, _, State} when is_map(State) ->
+            Candidates =
+                lists:usort([
+                    binary:replace(Template, <<"{address}">>, A, [global])
+                ||
+                    A <- [Account, string:lowercase(Account)]
+                ]),
+            Values =
+                [
+                    nonneg(hb_cache:ensure_all_loaded(V, Opts))
+                ||
+                    K <- Candidates,
+                    (V = hb_maps:get(K, State, undefined, Opts)) =/= undefined
+                ],
+            lists:max([0 | Values]);
+        _ -> 0
+    catch _:_ -> 0
     end.
 
 %%% Read endpoints
@@ -464,9 +636,46 @@ pool(_Base, _Req, Opts) ->
 top(_Base, Req, Opts) ->
     I = instance(Opts),
     L = ledger(mode(Opts)),
-    N = max(1, min(?TOP_MAX, int(hb_maps:get(<<"n">>, Req, 50, Opts)))),
+    N = max(1, min(?TOP_MAX, nonneg(hb_maps:get(<<"n">>, Req, 50, Opts)))),
+    Prices = prices_of(I),
+    json([
+        #{
+            <<"account">> => Display,
+            <<"spent-24h">> => Spent,
+            <<"writes-24h">> => Writes,
+            <<"kind">> => account_kind(I, L, Prices, Acc)
+        }
+    ||
+        {Acc, Spent, Writes, Display} <- lists:sublist(top_spenders(I), N)
+    ]).
+
+%% @doc The `?TOP_MAX' accounts that spent the most in the last 24 hours.
+%% Walking the usage table is the one read that grows with the accounts, so
+%% its answer is reused for `?TOP_CACHE_MS', one caller at a time walks it,
+%% and the others are given the last answer.
+top_spenders(I) ->
+    Now = now_ms(),
+    case lib_gas_ledger:cache_get(I, top) of
+        {ok, {At, Top}} when Now - At < ?TOP_CACHE_MS -> Top;
+        Cached ->
+            case lib_gas_ledger:cache_insert_new(I, top_walk, true, 60000) of
+                false ->
+                    case Cached of
+                        {ok, {_, Last}} -> Last;
+                        _ -> []
+                    end;
+                true ->
+                    Top =
+                        try walk_top(I)
+                        after lib_gas_ledger:cache_delete(I, top_walk)
+                        end,
+                    lib_gas_ledger:cache_put(I, top, {Now, Top}),
+                    Top
+            end
+    end.
+
+walk_top(#{ usage := Usage }) ->
     Since = hour() - 23,
-    #{ usage := Usage } = I,
     Totals =
         ets:foldl(
             fun({{H, Acc}, Spent, Writes, Display}, Acc0) when H >= Since, is_binary(Acc) ->
@@ -477,19 +686,8 @@ top(_Base, Req, Opts) ->
             #{},
             Usage
         ),
-    Sorted = lists:sublist(lists:reverse(lists:keysort(2,
-        [{Acc, S, W, D} || {Acc, {S, W, D}} <- maps:to_list(Totals)])), N),
-    Prices = prices_of(I),
-    json([
-        #{
-            <<"account">> => Display,
-            <<"spent-24h">> => Spent,
-            <<"writes-24h">> => Writes,
-            <<"kind">> => account_kind(I, L, Prices, Acc)
-        }
-    ||
-        {Acc, Spent, Writes, Display} <- Sorted
-    ]).
+    lists:sublist(lists:reverse(lists:keysort(2,
+        [{Acc, S, W, D} || {Acc, {S, W, D}} <- maps:to_list(Totals)])), ?TOP_MAX).
 
 %% @doc `GET /~gas-ledger@1.0/prices': the table in force.
 prices(_Base, _Req, Opts) ->
@@ -514,66 +712,44 @@ account_kind(I, L, Prices, Acc) ->
         _ -> <<"grant">>
     end.
 
-today(I = #{ usage := Usage }, Acc) ->
-    _ = I,
-    DayStart = day() * 24,
-    ets:foldl(
-        fun({{H, A}, Spent, Writes, _}, {S, W}) when A =:= Acc, H >= DayStart ->
-                {S + Spent, W + Writes};
-           (_, SW) -> SW
+%% @doc An account's spending and writes today: one lookup per hour of the
+%% day, never a walk of the usage table.
+today(#{ usage := Usage }, Acc) ->
+    lists:foldl(
+        fun(H, {S, W}) ->
+            case ets:lookup(Usage, {H, Acc}) of
+                [{_, Spent, Writes, _}] -> {S + Spent, W + Writes};
+                [] -> {S, W}
+            end
         end,
         {0, 0},
-        Usage
+        lists:seq(day() * 24, hour())
     ).
 
 %%% Pricing
 
-%% @doc Price a request: `{Price, Quote}', where the quote holds its class,
-%% target process, the message it schedules, and whether it is exempt or free.
+%% @doc Price a request that p4 sees: `{Price, Quote}', where the quote holds
+%% its class, target process, the message it schedules, its payers, and
+%% whether it is exempt. A write costs nothing here: p4 prices reads only,
+%% and every write is charged when it is assigned (`schedule/3'), against
+%% the message the scheduler actually assigns. However a path is spelled, a
+%% request is at worst priced as a read by p4 and charged as a write at
+%% assignment.
 price_request(I, Request, Opts) ->
     Prices = prices_of(I),
     Quote0 = classify(Request, Opts),
-    Payers = payers(Request, Opts),
-    Quote = Quote0#{ payers => Payers },
-    case Prices of
-        undefined -> {0, Quote#{ special => no_prices }};
-        _ ->
-            Special =
-                case Payers of
-                    [Payer] ->
-                        case is_exempt_signer(key(hb_util:committer_address(Payer)), Opts) of
-                            true -> exempt;
-                            false -> special(Prices, Quote)
-                        end;
-                    _ -> special(Prices, Quote)
-                end,
-            case Special of
-                none ->
-                    #{ class := Class, target := Target } = Quote,
-                    {class_price(Prices, Class, Target), Quote#{ special => none }};
-                _ -> {0, Quote#{ special => Special }}
+    case {Prices, Quote0} of
+        {undefined, _} -> {0, Quote0#{ special => no_prices }};
+        {_, #{ class := Class }} when Class == <<"write">>; Class == <<"spawn">> ->
+            {0, Quote0#{ special => assignment }};
+        {_, #{ class := Class, target := Target }} ->
+            Payers = payers(Request, Opts),
+            Quote = Quote0#{ payers => Payers },
+            case one_payer(Payers, Opts) of
+                exempt -> {0, Quote#{ special => exempt }};
+                _ -> {class_price(Prices, Class, Target), Quote#{ special => none }}
             end
     end.
-
-%% @doc Whether a write matches a `free' rule: its target process, its
-%% `Action' and, if the rule names one, its `Recipient'.
-special(#{ free := Rules }, #{ class := <<"write">>, target := Target, msg := Msg }) ->
-    Opts = #{},
-    Action = tag(<<"action">>, Msg, Opts),
-    Recipient = key(tag(<<"recipient">>, Msg, Opts)),
-    Free =
-        lists:any(
-            fun({P, A, R}) ->
-                P =:= Target andalso A =:= Action andalso
-                    (R =:= any orelse R =:= Recipient)
-            end,
-            Rules
-        ),
-    case Free of
-        true -> free;
-        false -> none
-    end;
-special(_, _) -> none.
 
 class_price(Prices = #{ classes := Classes }, Class, Target) ->
     Base = maps:get(Class, Classes, 0),
@@ -583,11 +759,11 @@ class_price(Prices = #{ classes := Classes }, Class, Target) ->
 %% @doc The class of a request, its target process and the message it
 %% schedules. A write is a `POST' that schedules a message, to `schedule' or
 %% to `push' (which schedules its body, then pushes); a spawn is a write of a
-%% `Process'. A `GET .../push&slot=N' schedules nothing: it waits for the
-%% node's own delivery of an outbox, which the `on/schedule' hook charges to
-%% the sending process's owner, so it is a read. The target comes from the
-%% message's own signed `target', else from the process the path names, which
-%% is where the scheduler puts a message without one.
+%% `Process'. Writes are not priced by p4 (`price_request/3'), so a path
+%% spelling this misses is only priced as a read. A `GET .../push&slot=N'
+%% schedules nothing: it waits for the node's own delivery of an outbox,
+%% which the `on/schedule' hook charges to the sending process's owner, so it
+%% is a read.
 classify(Request, Opts) when is_map(Request) ->
     Method = string:uppercase(hb_util:bin(hb_maps:get(<<"method">>, Request, <<"GET">>, Opts))),
     {BaseID, Keys} = path_parts(hb_maps:get(<<"path">>, Request, <<"/">>, Opts)),
@@ -657,27 +833,24 @@ count_special(_, _) -> ok.
 %%% Payers
 
 %% @doc The signers of a request whose commitments are private-key signatures
-%% that verify. An HMAC commitment never names a payer. Remembered for the
-%% request's process, as p4 asks several keys about one request.
+%% that verify. An HMAC commitment never names a payer. p4 verifies them once
+%% per request and hands them on in the request's `priv/p4-payers', which no
+%% HTTP request can carry; without it they are verified here.
 payers(Request, Opts) when is_map(Request) ->
-    case maps:get(<<"commitments">>, Request, undefined) of
-        Comms when is_map(Comms), map_size(Comms) > 0 ->
-            CacheKey = {gas_ledger_payers, erlang:phash2(Comms)},
-            case erlang:get(CacheKey) of
-                undefined ->
+    case hb_private:get(<<"p4-payers">>, Request, not_found, Opts) of
+        Payers when is_list(Payers) -> Payers;
+        _ ->
+            case maps:get(<<"commitments">>, Request, undefined) of
+                Comms when is_map(Comms), map_size(Comms) > 0 ->
                     Signed = only_signatures(Request),
-                    Payers =
-                        [
-                            S
-                        ||
-                            S <- hb_message:signers(Signed, Opts),
-                            verifies(Signed, S, Opts)
-                        ],
-                    erlang:put(CacheKey, Payers),
-                    Payers;
-                Payers -> Payers
-            end;
-        _ -> []
+                    [
+                        S
+                    ||
+                        S <- hb_message:signers(Signed, Opts),
+                        verifies(Signed, S, Opts)
+                    ];
+                _ -> []
+            end
     end;
 payers(_, _) -> [].
 
@@ -720,10 +893,16 @@ is_signature_alg(_) -> false.
 
 %%% Who pays
 
-%% @doc The context of a charge: the ledger, prices, payer and request.
+%% @doc The context of a charge: the ledger, prices, payer and request. The
+%% payer is the quote's, or the request's if the quote did not need one.
 context(I, L, Quote, Request, Opts) ->
+    Payers =
+        case maps:find(payers, Quote) of
+            {ok, P} -> P;
+            error -> payers(Request, Opts)
+        end,
     {Display, Account} =
-        case maps:get(payers, Quote, []) of
+        case Payers of
             [Payer] ->
                 D = hb_util:committer_address(Payer),
                 {D, key(D)};
@@ -950,11 +1129,9 @@ has_needed_key(Ctx = #{ quote := Quote }, #{ needs_key := {Process, ProcessID, T
     end.
 
 key_published(#{ i := I, account := Acc, display := Display, opts := Opts }, Process, Template) ->
-    Now = erlang:system_time(millisecond),
     case lib_gas_ledger:cache_get(I, {needs_key, Acc}) of
-        {ok, true} -> true;
-        {ok, {false, Until}} when Until > Now -> false;
-        _ ->
+        {ok, Found} -> Found;
+        not_found ->
             Key = binary:replace(Template, <<"{address}">>, Display, [global]),
             Found =
                 try lib_process_cache:latest(Process, [], Opts#{ <<"hashpath">> => ignore }) of
@@ -966,10 +1143,10 @@ key_published(#{ i := I, account := Acc, display := Display, opts := Opts }, Pro
                     _ -> false
                 catch _:_ -> false
                 end,
-            lib_gas_ledger:cache_put(I, {needs_key, Acc},
+            lib_gas_ledger:cache_put(I, {needs_key, Acc}, Found,
                 case Found of
-                    true -> true;
-                    false -> {false, Now + ?NEEDS_KEY_RETRY_MS}
+                    true -> ?NEEDS_KEY_FOUND_MS;
+                    false -> ?NEEDS_KEY_RETRY_MS
                 end),
             Found
     end.
@@ -1216,13 +1393,17 @@ parse_prices(Raw) when is_map(Raw) ->
             },
         free =>
             [
-                {
-                    key(field(<<"process">>, Rule, <<>>)),
-                    hb_util:bin(field(<<"action">>, Rule, <<>>)),
-                    case field(<<"recipient">>, Rule, null) of
-                        null -> any;
-                        R -> key(R)
-                    end
+                #{
+                    process => key(field(<<"process">>, Rule, <<>>)),
+                    action => hb_util:bin(field(<<"action">>, Rule, <<>>)),
+                    recipient =>
+                        case field(<<"recipient">>, Rule, null) of
+                            null -> any;
+                            R -> key(R)
+                        end,
+                    min => nonneg(field(<<"min-quantity">>, Rule, 0)),
+                    balance_key =>
+                        hb_util:bin(field(<<"balance-key">>, Rule, <<"balance-{address}">>))
                 }
             ||
                 Rule0 <- as_list(field(<<"free">>, Raw, [])),
@@ -1252,8 +1433,23 @@ on_tick(I, Opts0) ->
     end,
     Mode = mode(Opts),
     Mode =/= off andalso (catch apply_matches(I, ledger(Mode))),
+    Mode =/= off andalso warn_unread_desk(I, Opts),
     set_gauges(I, Mode),
     ok.
+
+%% @doc Until the desk has been read there is no price table, and everything
+%% passes free (fail-open). Say so once, as a warning; the refresh age gauge
+%% counts from the instance's start meanwhile.
+warn_unread_desk(I, Opts) ->
+    case lib_gas_ledger:desk_get(I, refreshed_at, undefined) of
+        undefined ->
+            lib_gas_ledger:cache_insert_new(I, desk_warned, true, infinity) andalso
+                ?event(warning,
+                    {gas_desk_never_read,
+                        {desk, hb_opts:get(gas_desk, undefined, Opts)},
+                        {pricing, free_until_read}});
+        _ -> ok
+    end.
 
 %% @doc The node's current options: they may change after the instance
 %% starts.
@@ -1430,6 +1626,7 @@ instance(Opts) -> lib_gas_ledger:instance(Opts, fun on_tick/2, fun durable/1).
 %% IP limits and hourly counts are in memory only: a restart resets them.
 durable({_, Tag, _}) when Tag == nodehour; Tag == issued -> false;
 durable({_, Tag, _, _}) when Tag == ipday; Tag == v6day; Tag == poolhour -> false;
+durable({_, freeq, _, _, _}) -> false;
 durable(_) -> true.
 
 request_of(Req, Opts) ->
@@ -1495,12 +1692,15 @@ set_gauges(I, Mode) ->
             ||
                 T <- tokens(Prices)
             ],
-            case lib_gas_ledger:desk_get(I, refreshed_at, undefined) of
-                undefined -> ok;
-                At -> catch prometheus_gauge:set(gas_desk_refresh_age_seconds, (now_ms() - At) / 1000)
-            end;
+            catch prometheus_gauge:set(gas_desk_refresh_age_seconds, refresh_age(I));
         _ -> ok
     end.
+
+%% @doc Seconds since the desk was last read. Never read: the age of the
+%% instance, which has priced everything at 0 since it started.
+refresh_age(I) ->
+    At = lib_gas_ledger:desk_get(I, refreshed_at, maps:get(started, I)),
+    (now_ms() - At) / 1000.
 
 %%% Values
 
@@ -1513,11 +1713,14 @@ key(V) when is_binary(V) -> string:lowercase(hb_util:committer_address(V));
 key(V) -> key(hb_util:bin(V)).
 
 %% @doc A tag of a message, matching its name with `-' and `_' removed and
-%% case ignored, as the name may arrive either way.
+%% case ignored, as the name may arrive either way. Two keys that match (say
+%% `a-ction' and `action') make the tag `ambiguous': a process may read
+%% either, so it matches no rule.
 tag(Name, Msg, _Opts) when is_map(Msg) ->
     Want = norm_name(Name),
     case [V || {K, V} <- maps:to_list(Msg), is_binary(K), norm_name(K) == Want] of
-        [V | _] when is_binary(V) -> V;
+        [V] when is_binary(V) -> V;
+        [_, _ | _] -> ambiguous;
         _ -> undefined
     end;
 tag(_, _, _) -> undefined.
@@ -1668,16 +1871,30 @@ write_req(Wallet, Target, Tags, IP) ->
 admit(Request, Opts) ->
     balance(#{}, #{ <<"target">> => <<"x">>, <<"request">> => Request }, Opts).
 
-%% p4's charge: estimate, admission, then the node-signed charge.
-p4_charge(Request, Opts) ->
-    case estimate(#{}, #{ <<"request">> => Request }, Opts) of
-        {ok, 0} -> {ok, free};
-        {ok, Price} ->
-            case admit(Request, Opts) of
-                {ok, true} -> kernel_charge(Request, Price, Opts);
-                {ok, B} when is_integer(B), B >= Price -> kernel_charge(Request, Price, Opts);
-                {ok, B} -> {error, #{ <<"status">> => 402, <<"balance">> => B }}
-            end
+%% A write as the ledger charges it: the scheduler offers the signed item to
+%% the `on/schedule' hook, as it came over HTTP with the client's IP, before
+%% it assigns it to its target. `{ok, true}' when it may be assigned.
+write(Request, Opts) -> write(Request, #{}, Opts).
+write(Request, Extra, Opts) ->
+    Msg = maps:without([<<"path">>, <<"method">>, <<"priv">>], Request),
+    Priv =
+        case hb_private:get(<<"ip">>, Request, undefined, #{}) of
+            undefined -> #{};
+            IP -> #{ <<"ip">> => IP }
+        end,
+    HookReq =
+        maps:merge(
+            #{
+                <<"source">> => <<"http">>,
+                <<"body">> => Msg,
+                <<"process">> => maps:get(<<"target">>, Msg, new_id()),
+                <<"priv">> => Priv#{ <<"hook-caller">> => <<"kernel">> }
+            },
+            Extra
+        ),
+    case schedule(#{}, HookReq, Opts) of
+        {ok, _} -> {ok, true};
+        Error -> Error
     end.
 
 node_charge(Request, Price, Opts) ->
@@ -1723,8 +1940,8 @@ hmac_impersonation_refused_test() ->
     Req =
         hb_private:set(
             hb_message:commit(
-                #{ <<"path">> => <<"/", Target/binary, "~process@1.0/schedule">>,
-                    <<"method">> => <<"POST">>, <<"target">> => Target },
+                #{ <<"path">> => <<"/", Target/binary, "~process@1.0/now">>,
+                    <<"method">> => <<"GET">>, <<"target">> => Target },
                 #{ <<"priv-wallet">> => Attacker }
             ),
             <<"ip">>, <<"10.0.0.9">>, #{}
@@ -1749,7 +1966,10 @@ hmac_impersonation_refused_test() ->
         node_charge(ForgedHMAC, ?PRICE, Opts)),
     ?assertMatch({error, #{ <<"status">> := S }} when S == 400; S == 403,
         node_charge(Forged, ?PRICE, Opts)),
-    ?assertEqual({ok, 0}, admit(ForgedHMAC, Opts)),
+    % A forged signature names no payer: refused (0); an HMAC is no signature,
+    % so the request is a plain read.
+    ?assertEqual({ok, 0}, admit(Forged, Opts)),
+    ?assertEqual({ok, true}, admit(ForgedHMAC, Opts)),
     ?assertEqual(0, spent(Opts, Victim)),
     % A charge the kernel makes needs no signature.
     ?assertMatch({error, #{ <<"status">> := 400 }},
@@ -1792,7 +2012,7 @@ payer_order_and_grants_test() ->
             }
         ),
     set_desk(Opts, Accounts, #{ token(Opts) => 100000 }),
-    Write = fun() -> p4_charge(write_req(A, new_id()), Opts) end,
+    Write = fun() -> write(write_req(A, new_id()), Opts) end,
     % The node-signed path (a ledger reached through a signature) charges too.
     ?assertEqual({ok, true}, node_charge(write_req(A, new_id()), ?PRICE, Opts)),
     ?assertEqual({ok, true}, Write()),
@@ -1815,7 +2035,7 @@ payer_order_and_grants_test() ->
             address(G1) => #{ <<"d">> => #{ token(Opts) => 1000 },
                 <<"g">> => #{ address(B) => [1000, Now - 1, null, 3] } } }),
         #{ token(Opts) => 100000 }),
-    ?assertMatch({error, #{ <<"status">> := 402 }}, p4_charge(write_req(B, new_id()), Opts)).
+    ?assertMatch({error, #{ <<"status">> := 402 }}, write(write_req(B, new_id()), Opts)).
 
 %% @doc The welcome grant: `writes' writes once, paid by the pool, limited by
 %% IP, IPv6 /48 and node-hour, and only with the `needs-key' -- except for the
@@ -1826,7 +2046,7 @@ welcome_grant_test() ->
     set_desk(Opts, #{}, #{ Token => 100000 }),
     New = ar_wallet:new(),
     Target = new_id(),
-    W = fun(Wallet, IP) -> p4_charge(write_req(Wallet, Target, #{}, IP), Opts) end,
+    W = fun(Wallet, IP) -> write(write_req(Wallet, Target, #{}, IP), Opts) end,
     [?assertEqual({ok, true}, W(New, <<"10.0.0.1">>)) || _ <- lists:seq(1, 3)],
     ?assertMatch({error, #{ <<"status">> := 402 }}, W(New, <<"10.0.0.1">>)),
     ?assertEqual(0, spent(Opts, New)),
@@ -1844,13 +2064,13 @@ welcome_grant_test() ->
     ?assertMatch({error, #{ <<"status">> := 402 }}, W(ar_wallet:new(), V6(11))),
     % A request with no client IP gets no welcome.
     NoIP = maps:remove(<<"priv">>, write_req(ar_wallet:new(), Target)),
-    ?assertMatch({error, #{ <<"status">> := 402 }}, p4_charge(NoIP, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, write(NoIP, Opts)),
     % The node-hour limit.
     Opts2 = test_opts(#{}),
     set_desk(Opts2, #{}, #{ token(Opts2) => 100000 },
         #{ <<"welcome">> => #{ <<"writes">> => 1, <<"per-ip-day">> => 5,
             <<"per-v6-48-day">> => 5, <<"per-node-hour">> => 2 } }),
-    W2 = fun(IP) -> p4_charge(write_req(ar_wallet:new(), Target, #{}, IP), Opts2) end,
+    W2 = fun(IP) -> write(write_req(ar_wallet:new(), Target, #{}, IP), Opts2) end,
     ?assertEqual({ok, true}, W2(<<"10.0.1.1">>)),
     ?assertEqual({ok, true}, W2(<<"10.0.1.2">>)),
     ?assertMatch({error, #{ <<"status">> := 402 }}, W2(<<"10.0.1.3">>)),
@@ -1858,7 +2078,7 @@ welcome_grant_test() ->
     Opts3 = test_opts(#{}),
     set_desk(Opts3, #{}, #{}),
     ?assertMatch({error, #{ <<"status">> := 402 }},
-        p4_charge(write_req(ar_wallet:new(), Target), Opts3)).
+        write(write_req(ar_wallet:new(), Target), Opts3)).
 
 %% @doc With `needs-key', a wallet without the published key gets no welcome,
 %% except for a write to the key's process whose action is in `actions'.
@@ -1875,18 +2095,18 @@ welcome_needs_key_test() ->
     set_desk(Opts, #{}, #{ token(Opts) => 100000 }, NeedsKey),
     Player = ar_wallet:new(),
     ?assertMatch({error, #{ <<"status">> := 402 }},
-        p4_charge(write_req(Player, Game), Opts)),
+        write(write_req(Player, Game), Opts)),
     ?assertMatch({error, #{ <<"status">> := 402 }},
-        p4_charge(write_req(Player, new_id(), #{ <<"action">> => <<"Join">> }), Opts)),
+        write(write_req(Player, new_id(), #{ <<"action">> => <<"Join">> }), Opts)),
     ?assertEqual({ok, true},
-        p4_charge(write_req(Player, Game, #{ <<"action">> => <<"Join">> }), Opts)),
-    ?assertEqual({ok, true}, p4_charge(write_req(Player, Game), Opts)),
+        write(write_req(Player, Game, #{ <<"action">> => <<"Join">> }), Opts)),
+    ?assertEqual({ok, true}, write(write_req(Player, Game), Opts)),
     % A wallet whose key the game publishes qualifies for any write.
     Known = ar_wallet:new(),
     {ok, _} =
         lib_process_cache:write(Game, 1,
             #{ <<"player-", (address(Known))/binary>> => <<"{}">> }, Opts),
-    ?assertEqual({ok, true}, p4_charge(write_req(Known, new_id()), Opts)).
+    ?assertEqual({ok, true}, write(write_req(Known, new_id()), Opts)).
 
 %% @doc The first deposit is matched once, from the pool, up to the cap.
 match_once_test() ->
@@ -1913,46 +2133,54 @@ match_once_test() ->
     {ok, #{ <<"body">> := PoolJSON }} = pool(#{}, #{}, Opts),
     ?assertMatch(#{ <<"matched-total">> := 1400 }, hb_json:decode(PoolJSON)).
 
-%% @doc A `free' rule lets a wallet with nothing top up; a read is free and a
-%% signed read costs its class.
-free_rule_and_classes_test() ->
+%% @doc p4 prices reads only: a read is free, a signed read costs its class,
+%% and no write costs anything at p4, however its path is spelled -- every
+%% write is charged at assignment, at its class times its target's
+%% multiplier.
+classes_test() ->
     Opts = test_opts(#{}),
     Token = token(Opts),
-    set_desk(Opts, #{}, #{}),
     Broke = ar_wallet:new(),
-    TopUp = write_req(Broke, Token, #{ <<"action">> => <<"Transfer">>, <<"recipient">> => desk_id(Opts) }),
-    ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => TopUp }, Opts)),
-    ?assertEqual({ok, free}, p4_charge(TopUp, Opts)),
-    Elsewhere = write_req(Broke, Token, #{ <<"action">> => <<"Transfer">>, <<"recipient">> => new_id() }),
-    ?assertEqual({ok, ?PRICE}, estimate(#{}, #{ <<"request">> => Elsewhere }, Opts)),
+    Heavy = new_id(),
+    set_desk(Opts, deposit(Opts, address(Broke), 1000), #{},
+        #{ <<"processes">> => #{ Heavy => 15000 } }),
+    Estimate = fun(Req, O) -> estimate(#{}, #{ <<"request">> => Req }, O) end,
     SignedRead =
         hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> }, #{ <<"priv-wallet">> => Broke }),
-    ?assertEqual({ok, 1}, estimate(#{}, #{ <<"request">> => SignedRead }, Opts)),
-    ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => #{ <<"path">> => <<"/x/now">> } }, Opts)),
+    ?assertEqual({ok, 1}, Estimate(SignedRead, Opts)),
+    ?assertEqual({ok, 0}, Estimate(#{ <<"path">> => <<"/x/now">> }, Opts)),
     % An unsigned GET push waits for the node's own delivery: a read, free.
     PushRead = #{ <<"path">> => <<"/", (new_id())/binary, "~process@1.0/push&slot=3">>, <<"method">> => <<"GET">> },
-    ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => PushRead }, Opts)),
-    Spawn =(write_req(Broke, new_id(), #{ <<"type">> => <<"Process">> })),
-    ?assertEqual({ok, 1000000}, estimate(#{}, #{ <<"request">> => Spawn }, Opts)),
+    ?assertEqual({ok, 0}, Estimate(PushRead, Opts)),
+    % Writes and spawns: nothing at p4, however the path names the key.
+    Spellings =
+        [<<"/schedule">>, <<"/schedule=1">>, <<"/schedule.x">>, <<"/\"schedule\"">>, <<"/push">>],
+    [
+        ?assertMatch({ok, P} when P =< 1,
+            Estimate((write_req(Broke, Token))#{
+                <<"path">> => <<"/", Token/binary, "~process@1.0", S/binary>> }, Opts))
+    ||
+        S <- Spellings
+    ],
+    ?assertEqual({ok, 0}, Estimate(write_req(Broke, new_id(), #{ <<"type">> => <<"Process">> }), Opts)),
     % Exempt signers are free.
     Exempt = test_opts(#{ <<"gas-exempt-signers">> => [address(Broke)] }),
     set_desk(Exempt, #{}, #{}),
-    ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => Elsewhere }, Exempt)),
-    % A per-process multiplier.
-    Heavy = new_id(),
-    set_desk(Opts, #{}, #{}, #{ <<"processes">> => #{ Heavy => 15000 } }),
-    ?assertEqual({ok, 75},
-        estimate(#{}, #{ <<"request">> => write_req(Broke, Heavy) }, Opts)).
+    ?assertEqual({ok, 0}, Estimate(SignedRead, Exempt)),
+    % At assignment: a write costs its class at its target's multiplier.
+    {ok, true} = write(write_req(Broke, Heavy), Opts),
+    ?assertEqual(75, spent(Opts, Broke)),
+    {ok, true} = write(write_req(Broke, new_id()), Opts),
+    ?assertEqual(75 + ?PRICE, spent(Opts, Broke)).
 
-%% @doc A request that did not succeed, such as the scheduler's 409 for a
-%% message it already has, is priced 0.
-replay_costs_nothing_test() ->
+%% @doc A read that did not succeed is priced 0.
+failed_read_costs_nothing_test() ->
     Opts = test_opts(#{}),
     A = ar_wallet:new(),
     set_desk(Opts, deposit(Opts, address(A), 1000), #{}),
-    Req = write_req(A, new_id()),
-    ?assertEqual({ok, ?PRICE}, price(#{}, #{ <<"request">> => Req, <<"status">> => 200 }, Opts)),
-    ?assertEqual({ok, 0}, price(#{}, #{ <<"request">> => Req, <<"status">> => 409 }, Opts)),
+    Req = hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> }, #{ <<"priv-wallet">> => A }),
+    ?assertEqual({ok, 1}, price(#{}, #{ <<"request">> => Req, <<"status">> => 200 }, Opts)),
+    ?assertEqual({ok, 0}, price(#{}, #{ <<"request">> => Req, <<"status">> => 404 }, Opts)),
     ?assertEqual({ok, 0}, price(#{}, #{ <<"request">> => Req, <<"status">> => 500 }, Opts)).
 
 %% @doc Shadow mode never refuses and never touches real balances; enforce
@@ -1962,16 +2190,16 @@ shadow_and_enforce_test() ->
     A = ar_wallet:new(),
     Broke = ar_wallet:new(),
     set_desk(Opts, deposit(Opts, address(A), ?PRICE), #{}),
-    ?assertEqual({ok, true}, p4_charge(write_req(A, new_id()), Opts)),
-    ?assertEqual({ok, true}, p4_charge(write_req(A, new_id()), Opts)),
-    ?assertEqual({ok, true}, p4_charge(write_req(Broke, new_id()), Opts)),
+    ?assertEqual({ok, true}, write(write_req(A, new_id()), Opts)),
+    ?assertEqual({ok, true}, write(write_req(A, new_id()), Opts)),
+    ?assertEqual({ok, true}, write(write_req(Broke, new_id()), Opts)),
     ?assertEqual(0, spent(Opts, A, real)),
     ?assertEqual(?PRICE, spent(Opts, A, shadow)),
     ?assertMatch(#{ <<"mode">> := <<"shadow">> }, account_json(Opts, A)),
     Enforce = Opts#{ <<"gas-mode">> => <<"enforce">> },
-    ?assertEqual({ok, true}, p4_charge(write_req(A, new_id()), Enforce)),
-    ?assertMatch({error, #{ <<"status">> := 402 }}, p4_charge(write_req(A, new_id()), Enforce)),
-    ?assertMatch({error, #{ <<"status">> := 402 }}, p4_charge(write_req(Broke, new_id()), Enforce)),
+    ?assertEqual({ok, true}, write(write_req(A, new_id()), Enforce)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, write(write_req(A, new_id()), Enforce)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, write(write_req(Broke, new_id()), Enforce)),
     ?assertEqual(?PRICE, spent(Opts, A, real)),
     ?assertEqual(?PRICE, spent(Opts, A, shadow)),
     Off = Opts#{ <<"gas-mode">> => <<"off">> },
@@ -1992,7 +2220,7 @@ topup_test() ->
         end,
     ?assertMatch({error, #{ <<"status">> := 403 }}, TopUp(A, address(A))),
     ?assertEqual({ok, 2 * ?PRICE}, TopUp(maps:get(<<"priv-wallet">>, Opts), address(A))),
-    ?assertEqual({ok, true}, p4_charge(write_req(A, new_id()), Opts)),
+    ?assertEqual({ok, true}, write(write_req(A, new_id()), Opts)),
     Token = token(Opts),
     ?assertMatch(#{ <<"balances">> := #{ Token := #{ <<"credited">> := 100, <<"balance">> := 50 } } },
         account_json(Opts, A)),
@@ -2006,9 +2234,9 @@ durability_test() ->
     Opts = test_opts(#{}),
     A = ar_wallet:new(),
     set_desk(Opts, deposit(Opts, address(A), 10 * ?PRICE), #{ token(Opts) => 1000 }),
-    [{ok, true} = p4_charge(write_req(A, new_id()), Opts) || _ <- lists:seq(1, 3)],
+    [{ok, true} = write(write_req(A, new_id()), Opts) || _ <- lists:seq(1, 3)],
     New = ar_wallet:new(),
-    {ok, true} = p4_charge(write_req(New, new_id()), Opts),
+    {ok, true} = write(write_req(New, new_id()), Opts),
     % The write-behind timer, not an explicit flush.
     timer:sleep(1500),
     ok = lib_gas_ledger:stop(Opts),
@@ -2024,8 +2252,8 @@ durability_test() ->
     ?assertEqual(3 * ?PRICE, spent(Opts, A)),
     ?assertMatch(#{ <<"welcome">> := #{ <<"granted">> := 3, <<"left">> := 2 } },
         account_json(Opts, New)),
-    [{ok, true} = p4_charge(write_req(A, new_id()), Opts) || _ <- lists:seq(1, 7)],
-    ?assertMatch({error, _}, p4_charge(write_req(A, new_id()), Opts)),
+    [{ok, true} = write(write_req(A, new_id()), Opts) || _ <- lists:seq(1, 7)],
+    ?assertMatch({error, _}, write(write_req(A, new_id()), Opts)),
     ok = lib_gas_ledger:flush(instance(Opts)),
     ok = lib_gas_ledger:stop(Opts),
     ?assertEqual(10 * ?PRICE, spent(Opts, A)).
@@ -2061,8 +2289,9 @@ concurrent_charges_never_overspend_test_() ->
 %% A charge without p4's signature: the ledger's own debit path.
 node_charge_pay(Request, Opts) ->
     I = instance(Opts),
-    {Price, Quote} = price_request(I, Request, Opts),
-    case pay(context(I, real, Quote, Request, Opts), Price) of
+    {_, Quote} = price_request(I, Request, Opts),
+    Ctx = context(I, real, Quote#{ payers => payers(Request, Opts) }, Request, Opts),
+    case pay(Ctx, ?PRICE) of
         {ok, _} -> {ok, true};
         Refused -> Refused
     end.
@@ -2104,8 +2333,8 @@ schedule_hook_test() ->
     set_desk(Opts, deposit(Opts, address(Owner), 2 * ?PRICE), #{}),
     ?assertMatch({ok, _}, Hook(<<"delivery">>, M2, From)),
     ?assertEqual(2 * ?PRICE, spent(Opts, Owner)),
-    % HTTP was charged by p4; the node's own local messages are free; a local
-    % message is charged to its signer.
+    % The node's own messages are free, from HTTP or not; a local message is
+    % charged to its signer.
     ?assertMatch({ok, _}, Hook(<<"http">>, NodeMsg(), #{})),
     ?assertMatch({ok, _}, Hook(<<"local">>, NodeMsg(), #{})),
     ?assertEqual(2 * ?PRICE, spent(Opts, Owner)),
@@ -2132,8 +2361,8 @@ schedule_hook_test() ->
             <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Opts)).
 
 %% @doc The read endpoints over HTTP, and an ANS-104 item POSTed to a
-%% process's schedule through p4: charged once, a replay is a free 409, and an
-%% unfunded wallet gets 402.
+%% process's schedule: charged once at assignment, a replay is a free 409,
+%% and an unfunded wallet gets p4's 402 (`status', `price', `balance').
 ans104_through_p4_test_() ->
     {timeout, 120, fun ans104_through_p4/0}.
 ans104_through_p4() ->
@@ -2153,8 +2382,8 @@ ans104_through_p4() ->
                     #{ <<"template">> => <<"^/~gas-ledger@1\\.0/(account|pool|top|prices)">> },
                     #{ <<"template">> => <<"^/~meta@1\\.0">> }
                 ],
-            % With the `on/schedule' hook point, a message that came over
-            % HTTP is not charged a second time by the hook.
+            % Writes are charged by the `on/schedule' hook when they are
+            % assigned; p4 prices reads.
             <<"on">> => #{
                 <<"request">> => Processor,
                 <<"response">> => Processor,
@@ -2196,11 +2425,12 @@ ans104_through_p4() ->
     ?assertNotEqual(ok, Status),
     ?assertEqual(?PRICE, spent(Opts, Player)),
     Broke = ar_wallet:new(),
-    ?assertMatch(
-        {error, #{ <<"status">> := 402 }},
+    {error, Refused} =
         Post(hb_message:commit(#{ <<"target">> => PID, <<"data">> => <<"x">> },
-            #{ <<"priv-wallet">> => Broke }, <<"ans104@1.0">>))
-    ),
+            #{ <<"priv-wallet">> => Broke }, <<"ans104@1.0">>)),
+    ?assertMatch(#{ <<"status">> := 402 }, Refused),
+    ?assertEqual(?PRICE, hb_util:int(hb_ao:get(<<"price">>, Refused, #{}))),
+    ?assertEqual(0, hb_util:int(hb_ao:get(<<"balance">>, Refused, #{}))),
     % A charge sent over HTTP cannot claim to be the kernel, unsigned or
     % signed by a user.
     CraftedCharge =
@@ -2262,8 +2492,9 @@ throughput_benchmark() ->
     set_desk(Opts, Accounts, #{}),
     I = instance(Opts),
     Req = write_req(hd(Wallets), new_id()),
-    {Price, Quote} = price_request(I, Req, Opts),
-    Ctx0 = context(I, real, Quote, Req, Opts),
+    Price = ?PRICE,
+    {_, Quote} = price_request(I, Req, Opts),
+    Ctx0 = context(I, real, Quote#{ payers => payers(Req, Opts) }, Req, Opts),
     Run =
         fun(CtxFun) ->
             Parent = self(),
@@ -2310,3 +2541,311 @@ throughput_benchmark() ->
     ?assertEqual(Procs * PerProc * Price + 2200 * Price, spent(Opts, hd(Wallets))),
     ?assert(HotRate > 1000).
 
+
+%%% Regression tests for the audit of 2026-12-02. Each one is an attack that
+%%% used to be free and now pays or is refused.
+
+%% A process definition signed by `Wallets', in the cache, and its ID.
+owned_process(Wallets, Opts) ->
+    Proc =
+        lists:foldl(
+            fun(W, M) -> hb_message:commit(M, #{ <<"priv-wallet">> => W }) end,
+            #{ <<"type">> => <<"Process">>, <<"x">> => new_id() },
+            Wallets
+        ),
+    {ok, _} = hb_cache:write(Proc, Opts),
+    hb_util:human_id(hb_message:id(Proc, all, Opts)).
+
+%% The hook, as the scheduler calls it, for a message from `Source'.
+hook(Source, Msg, Process, Extra, Opts) ->
+    schedule(#{},
+        maps:merge(
+            #{ <<"source">> => Source, <<"body">> => Msg, <<"process">> => Process,
+                <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } },
+            Extra),
+        Opts).
+
+%% @doc (1) The scheduler assigns the `subject' of a request, and puts a
+%% message on the process its own `target' names, whatever the request around
+%% it says. An unsigned request dressed as a free top-up, carrying a signed
+%% message to another process as its `subject', paid nothing. Now p4 prices
+%% no write, and the hook charges the message the scheduler assigns, to its
+%% signer, on the process it is assigned to.
+assigned_subject_is_charged_test_() ->
+    {timeout, 60, fun assigned_subject_is_charged/0}.
+assigned_subject_is_charged() ->
+    Opts0 = test_opts(#{}),
+    Host = maps:get(<<"priv-wallet">>, Opts0),
+    Opts =
+        Opts0#{
+            <<"on">> => #{ <<"schedule">> => #{ <<"device">> => <<"gas-ledger@1.0">> } },
+            <<"gas-exempt-signers">> => [address(Host)]
+        },
+    Token = token(Opts),
+    Payer = ar_wallet:new(),
+    Broke = ar_wallet:new(),
+    Game = hb_message:commit(
+        #{
+            <<"device">> => <<"scheduler@1.0">>,
+            <<"type">> => <<"Process">>,
+            <<"scheduler-location">> => address(Host),
+            <<"test-random-seed">> => rand:uniform(1000000)
+        },
+        Opts
+    ),
+    GameID = hb_util:human_id(hb_message:id(Game, all, Opts)),
+    set_desk(Opts, deposit(Opts, address(Payer), 10 * ?PRICE), #{},
+        #{ <<"processes">> => #{ GameID => 20000 } }),
+    Schedule =
+        fun(Req) ->
+            hb_ao:resolve(Game,
+                Req#{ <<"path">> => <<"schedule">>, <<"method">> => <<"POST">>,
+                    <<"priv">> => #{ <<"http-request">> => #{}, <<"ip">> => <<"10.9.9.9">> } },
+                Opts)
+        end,
+    % The spawn is the node's own, so exempt.
+    {ok, _} = Schedule(#{ <<"body">> => Game }),
+    Inner =
+        fun(Wallet) ->
+            hb_message:commit(#{ <<"target">> => GameID, <<"action">> => <<"Ping">>,
+                <<"n">> => new_id() }, #{ <<"priv-wallet">> => Wallet })
+        end,
+    Dressed =
+        fun(Wallet) ->
+            #{
+                <<"subject">> => <<"inner">>,
+                <<"inner">> => Inner(Wallet),
+                <<"action">> => <<"Transfer">>,
+                <<"recipient">> => desk_id(Opts),
+                <<"quantity">> => <<"1000000">>,
+                <<"target">> => Token
+            }
+        end,
+    % p4 prices the dressed request at nothing: it is a write.
+    ?assertEqual({ok, 0},
+        estimate(#{}, #{ <<"request">> =>
+            (Dressed(Broke))#{ <<"path">> => <<"/", Token/binary, "~process@1.0/schedule">>,
+                <<"method">> => <<"POST">> } }, Opts)),
+    % The scheduler assigns the inner message, to the game, and charges its
+    % signer the game's price: a broke signer is refused.
+    ?assertMatch({error, #{ <<"status">> := 402, <<"price">> := 100 }}, Schedule(Dressed(Broke))),
+    {ok, _} = Schedule(Dressed(Payer)),
+    ?assertEqual(2 * ?PRICE, spent(Opts, Payer)),
+    % The same assignment again is refused by the scheduler, and not charged.
+    Same = Dressed(Payer),
+    {ok, _} = Schedule(Same),
+    ?assertNotMatch({ok, _}, Schedule(Same)),
+    ?assertEqual(4 * ?PRICE, spent(Opts, Payer)).
+
+%% @doc (2) A process whose definition has no single signer had no owner to
+%% charge, so its deliveries were free. Now a delivery nobody can be named
+%% for is refused, and so is a spawn that would make such a process.
+unattributed_is_refused_test() ->
+    Opts = test_opts(#{}),
+    A = ar_wallet:new(),
+    B = ar_wallet:new(),
+    set_desk(Opts,
+        maps:merge(deposit(Opts, address(A), 2000000), deposit(Opts, address(B), 2000000)), #{}),
+    Twice = owned_process([A, B], Opts),
+    Once = owned_process([A], Opts),
+    Msg = fun() -> hb_message:commit(#{ <<"n">> => new_id() }, Opts) end,
+    Deliver = fun(From, O) -> hook(<<"delivery">>, Msg(), new_id(), #{ <<"from-process">> => From }, O) end,
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Deliver(Twice, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Deliver(new_id(), Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        hook(<<"delivery">>, Msg(), new_id(), #{}, Opts)),
+    ?assertMatch({ok, _}, Deliver(Once, Opts)),
+    ?assertEqual(?PRICE, spent(Opts, A)),
+    % An exempt process may have any definition.
+    ?assertMatch({ok, _}, Deliver(Twice, Opts#{ <<"gas-exempt-processes">> => [Twice] })),
+    % Spawns: two signers are refused, one is charged the spawn class.
+    Spawn =
+        fun(Wallets, O) ->
+            Proc =
+                lists:foldl(
+                    fun(W, M) -> hb_message:commit(M, #{ <<"priv-wallet">> => W }) end,
+                    #{ <<"type">> => <<"Process">>, <<"x">> => new_id() },
+                    Wallets
+                ),
+            hook(<<"http">>, Proc, hb_util:human_id(hb_message:id(Proc, all, O)), #{}, O)
+        end,
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Spawn([A, B], Opts)),
+    ?assertMatch({ok, _}, Spawn([B], Opts)),
+    ?assertEqual(1000000, spent(Opts, B)),
+    % Shadow counts the same refusals and allows them.
+    Shadow = Opts#{ <<"gas-mode">> => <<"shadow">> },
+    ?assertMatch({ok, _}, Deliver(Twice, Shadow)),
+    ?assertMatch({ok, _}, Spawn([A, B], Shadow)).
+
+%% @doc (3) Shadow must never change a response: p4 refused a request with
+%% several signers (422), and a charge with no single signer replaced the
+%% response with a 400. Now shadow estimates 0, so p4 asks nothing, and a
+%% charge or a crash in shadow only counts.
+shadow_never_refuses_test() ->
+    Opts = test_opts(#{ <<"gas-mode">> => <<"shadow">> }),
+    set_desk(Opts, #{}, #{}),
+    Two =
+        hb_message:commit(
+            hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> },
+                #{ <<"priv-wallet">> => ar_wallet:new() }),
+            #{ <<"priv-wallet">> => ar_wallet:new() }),
+    ?assertEqual(2, length(payers(Two, Opts))),
+    ?assertEqual({ok, 0}, estimate(#{}, #{ <<"request">> => Two }, Opts)),
+    ?assertEqual({ok, true}, kernel_charge(Two, 1, Opts)),
+    ?assertEqual({ok, true}, kernel_charge(#{ <<"path">> => <<"/x">> }, 1, Opts)),
+    ?assertEqual({ok, true}, balance(#{}, #{ <<"target">> => <<"x">>, <<"request">> => bad }, Opts)),
+    % The same in enforce: p4's 422, and the ledger's refusal.
+    Enforce = Opts#{ <<"gas-mode">> => <<"enforce">> },
+    ?assertEqual({ok, 1}, estimate(#{}, #{ <<"request">> => Two }, Enforce)),
+    ?assertMatch({error, #{ <<"status">> := 400 }}, kernel_charge(Two, 1, Enforce)).
+
+%% @doc (4) A tag was read through the first key that matched it once `-' and
+%% `_' were removed, so `a-ction: Transfer' beside `action: Ping' was a
+%% Transfer to the free rule (and a `Join' to the welcome grant). Two keys
+%% that match make the tag ambiguous: no rule applies, and it is a write.
+ambiguous_tags_match_no_rule_test() ->
+    Opts = test_opts(#{}),
+    Token = token(Opts),
+    Game = new_id(),
+    Rich = ar_wallet:new(),
+    set_desk(Opts, #{}, #{ Token => 100000 },
+        #{ <<"welcome">> =>
+            #{ <<"writes">> => 3, <<"per-ip-day">> => 10, <<"per-v6-48-day">> => 10,
+                <<"per-node-hour">> => 300,
+                <<"needs-key">> =>
+                    #{ <<"process">> => Game, <<"key">> => <<"player-{address}">>,
+                        <<"actions">> => [<<"Join">>] } } }),
+    publish_balance(Opts, Token, Rich, 1000000),
+    TopUp =
+        fun(Tags) ->
+            write_req(Rich, Token,
+                maps:merge(#{ <<"recipient">> => desk_id(Opts), <<"quantity">> => <<"1000">> }, Tags))
+        end,
+    ?assertEqual(<<"Transfer">>, tag(<<"action">>, #{ <<"Action">> => <<"Transfer">> }, #{})),
+    ?assertEqual(ambiguous,
+        tag(<<"action">>, #{ <<"a-ction">> => <<"Transfer">>, <<"action">> => <<"Ping">> }, #{})),
+    % Unambiguous: free.
+    ?assertEqual({ok, true}, write(TopUp(#{ <<"action">> => <<"Transfer">> }), Opts)),
+    % Ambiguous: a plain write, which this wallet (no gas, no welcome, as the
+    % game does not know it) cannot pay.
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        write(TopUp(#{ <<"a-ction">> => <<"Transfer">>, <<"action">> => <<"Ping">> }), Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        write(write_req(ar_wallet:new(), Game,
+            #{ <<"a-ction">> => <<"Join">>, <<"action">> => <<"Ping">> }), Opts)),
+    ?assertEqual({ok, true},
+        write(write_req(ar_wallet:new(), Game, #{ <<"action">> => <<"Join">> }), Opts)),
+    ?assertEqual(0, spent(Opts, Rich)).
+
+%% Publish a token's state with `balance-<address>' for one wallet.
+publish_balance(Opts, Token, Wallet, Amount) ->
+    {ok, _} =
+        lib_process_cache:write(Token, erlang:unique_integer([positive, monotonic]),
+            #{ <<"balance-", (address(Wallet))/binary>> => integer_to_binary(Amount) }, Opts),
+    ok.
+
+%% @doc (5) The `free' rule let any wallet send the token's `Transfer' to the
+%% desk for nothing, so a wallet holding nothing could spam the lane free. A
+%% free message must move money: its `Quantity' covers at least what it would
+%% have cost (and the rule's `min-quantity'), and the sender's published
+%% balance covers it after the free transfers of the last two minutes.
+free_rule_needs_funds_test() ->
+    Opts = test_opts(#{}),
+    Token = token(Opts),
+    set_desk(Opts, #{}, #{},
+        #{ <<"free">> =>
+            [#{ <<"process">> => Token, <<"action">> => <<"Transfer">>,
+                <<"recipient">> => desk_id(Opts), <<"min-quantity">> => 100 }] }),
+    TopUp =
+        fun(Wallet, Q) ->
+            write(write_req(Wallet, Token, #{ <<"action">> => <<"Transfer">>,
+                <<"recipient">> => desk_id(Opts), <<"quantity">> => integer_to_binary(Q) }), Opts)
+        end,
+    Broke = ar_wallet:new(),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, TopUp(Broke, 1000)),
+    Rich = ar_wallet:new(),
+    publish_balance(Opts, Token, Rich, 1000),
+    % Below the rule's minimum, and below the price: not free.
+    ?assertMatch({error, #{ <<"status">> := 402 }}, TopUp(Rich, 99)),
+    ?assertEqual({ok, true}, TopUp(Rich, 600)),
+    ?assertEqual({ok, true}, TopUp(Rich, 400)),
+    % The balance is spoken for until the token has moved it.
+    ?assertMatch({error, #{ <<"status">> := 402 }}, TopUp(Rich, 100)),
+    % A delivery from a process is free when the process can fund it.
+    Owner = ar_wallet:new(),
+    Proc = owned_process([Owner], Opts),
+    {ok, _} =
+        lib_process_cache:write(Token, erlang:unique_integer([positive, monotonic]),
+            #{ <<"balance-", Proc/binary>> => <<"500">> }, Opts),
+    Transfer = hb_message:commit(#{ <<"action">> => <<"Transfer">>,
+        <<"recipient">> => desk_id(Opts), <<"quantity">> => <<"500">>, <<"n">> => new_id() }, Opts),
+    ?assertMatch({ok, _}, hook(<<"delivery">>, Transfer, Token, #{ <<"from-process">> => Proc }, Opts)),
+    ?assertEqual(0, spent(Opts, Owner)).
+
+%% @doc (6) Nothing the device remembers grows without bound: cache entries
+%% expire and are pruned, payers are not remembered in the caller's process,
+%% `/top' reuses its answer, and `/account' reads only its own rows.
+memory_is_bounded_test() ->
+    Opts = test_opts(#{}),
+    I = instance(Opts),
+    A = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(A), 100 * ?PRICE), #{}),
+    [payers(write_req(A, new_id()), Opts) || _ <- lists:seq(1, 5)],
+    ?assertEqual([], [K || {K = {gas_ledger_payers, _}, _} <- erlang:get()]),
+    ok = lib_gas_ledger:cache_put(I, short, 1, 1),
+    ?assert(lib_gas_ledger:cache_insert_new(I, gone, 1, 1)),
+    timer:sleep(5),
+    ?assertEqual(not_found, lib_gas_ledger:cache_get(I, short)),
+    % An expired entry is as good as absent.
+    ?assert(lib_gas_ledger:cache_insert_new(I, gone, 2, 60000)),
+    ok = lib_gas_ledger:cache_put(I, short, 1, 1),
+    timer:sleep(5),
+    ok = lib_gas_ledger:tick(I),
+    #{ cache := Cache } = I,
+    ?assertEqual([], ets:lookup(Cache, short)),
+    % Every entry the device keeps has an expiry, or is one of a fixed few.
+    {ok, true} = write(write_req(A, new_id()), Opts),
+    Forever = [K || {K, _, infinity} <- ets:tab2list(Cache)],
+    ?assertEqual([], Forever -- [metrics, top, desk_warned]),
+    {ok, #{ <<"body">> := Top1 }} = top(#{}, #{}, Opts),
+    {ok, true} = write(write_req(ar_wallet:new(), new_id()), Opts#{ <<"gas-mode">> => <<"shadow">> }),
+    {ok, true} = write(write_req(A, new_id()), Opts),
+    {ok, #{ <<"body">> := Top2 }} = top(#{}, #{}, Opts),
+    ?assertEqual(Top1, Top2),
+    ?assertMatch(#{ <<"today">> := #{ <<"writes">> := 2 } }, account_json(Opts, A)).
+
+%% @doc (8) Until the desk has been read everything is free, and the refresh
+%% age counts from the instance's start; it is said once, as a warning.
+unread_desk_is_visible_test() ->
+    Opts = test_opts(#{ <<"gas-desk">> => new_id() }),
+    I = instance(Opts),
+    timer:sleep(20),
+    ok = lib_gas_ledger:tick(I),
+    ?assertEqual({ok, true}, lib_gas_ledger:cache_get(I, desk_warned)),
+    ?assert(refresh_age(I) >= 0.02),
+    set_desk(Opts, #{}, #{}),
+    ?assert(refresh_age(I) < 5).
+
+%% @doc (9) A delivery that leaves for another node is charged here, to its
+%% sender's owner, once: a copy re-signed for a redirect is the same
+%% delivery, as it has the same origin.
+departing_delivery_is_charged_once_test() ->
+    Opts = test_opts(#{}),
+    Owner = ar_wallet:new(),
+    Proc = owned_process([Owner], Opts),
+    set_desk(Opts, deposit(Opts, address(Owner), 3 * ?PRICE), #{}),
+    Target = new_id(),
+    Out =
+        fun(Slot) ->
+            hb_message:commit(#{ <<"from-process">> => Proc, <<"from-slot">> => Slot,
+                <<"from-outbox-key">> => <<"1">>, <<"n">> => new_id() }, Opts)
+        end,
+    Leave = fun(Msg) -> hook(<<"delivery">>, Msg, Target,
+        #{ <<"from-process">> => Proc, <<"remote">> => true }, Opts) end,
+    ?assertMatch({ok, _}, Leave(Out(1))),
+    ?assertMatch({ok, _}, Leave(Out(1))),
+    ?assertEqual(?PRICE, spent(Opts, Owner)),
+    ?assertMatch({ok, _}, Leave(Out(2))),
+    ?assertMatch({ok, _}, Leave(Out(3))),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Leave(Out(4))),
+    ?assertEqual(3 * ?PRICE, spent(Opts, Owner)).
