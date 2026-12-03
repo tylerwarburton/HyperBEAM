@@ -794,11 +794,13 @@ bundle_size_test_parallel() ->
             <<"bundler-max-size">> => floor(3.6 * ?DATA_CHUNK_SIZE),
             <<"bundler-max-bundle-dispatch-delay">> => 600_000
         }),
-        Item1 = new_data_item(1, floor(2.5 * ?DATA_CHUNK_SIZE)),
+        % One signer for all three: an RSA key each timed out under load.
+        Signer = ar_wallet:new(),
+        Item1 = new_data_item(1, floor(2.5 * ?DATA_CHUNK_SIZE), Signer),
         ?assertMatch({ok, _}, post_data_item(Node, Item1, ClientOpts)),
-        Item2 = new_data_item(2, ?DATA_CHUNK_SIZE),
+        Item2 = new_data_item(2, ?DATA_CHUNK_SIZE, Signer),
         ?assertMatch({ok, _}, post_data_item(Node, Item2, ClientOpts)),
-        Item3 = new_data_item(3, floor(0.25 * ?DATA_CHUNK_SIZE)),
+        Item3 = new_data_item(3, floor(0.25 * ?DATA_CHUNK_SIZE), Signer),
         ?assertMatch({ok, _}, post_data_item(Node, Item3, ClientOpts)),
         [TX] = hb_mock_server:get_requests(tx, 1, ServerHandle),
         Proofs = hb_mock_server:get_requests(chunk, 4, ServerHandle),
