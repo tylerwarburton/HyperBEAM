@@ -208,8 +208,13 @@ repair_index(ProcID, Latest, LatestAssignment, Opts) ->
     ),
     dev_scheduler_cache:flush(Opts).
 
-%% @doc Determine the appropriate list of keys to use to commit assignments for
-%% a process.
+%% @doc The keys this node holds that the process's definition names as its
+%% scheduler, in the definition's order. They are looked up among the node's
+%% own identities as well as the caller's: `hb_opts:as/2' adds the node's
+%% only when the caller carries no wallet, and a server woken by an uploader
+%% (`dev_scheduler_uploader:wake/2') carries the node's wallet and no
+%% identities. Such servers found no key, signed nothing, and archived with
+%% the node's key: public's YAP and WIN, 2026-11-29 to 11-30.
 commitment_wallets(ProcMsg, Opts) ->
     SchedulerVal =
         hb_ao:get_first(
@@ -220,9 +225,10 @@ commitment_wallets(ProcMsg, Opts) ->
             [],
             Opts
         ),
+    Held = with_node_identities(Opts),
     lists:filtermap(
         fun(Scheduler) ->
-            case hb_opts:as(Scheduler, Opts) of
+            case hb_opts:as(Scheduler, Held) of
                 {ok, SchedulerOpts} ->
                     case hb_opts:get(priv_wallet, not_found, SchedulerOpts) of
                         not_found -> false;
@@ -234,6 +240,10 @@ commitment_wallets(ProcMsg, Opts) ->
         end,
         dev_scheduler:parse_schedulers(SchedulerVal)
     ).
+
+with_node_identities(Opts) ->
+    Node = hb_opts:get(identities, #{}, hb_http_server:get_opts(Opts)),
+    Opts#{ <<"identities">> => maps:merge(Node, hb_opts:get(identities, #{}, Opts)) }.
 
 %% @doc Returns the commitment specification which should be used to commit
 %% assignments for a process.
@@ -259,13 +269,18 @@ commitment_spec(Proc, Opts) ->
 %% @doc The keys that sign a process's assignments, and the codec they sign
 %% with. A key the codec cannot carry stops the server before it assigns
 %% anything: HTTP message signatures here are RSA only, so a scheduler key of
-%% another type (`scheduler-key-type') signs ANS-104 items.
+%% another type (`scheduler-key-type') signs ANS-104 items. So does holding
+%% none of the keys the definition names: a slot nobody signed is a slot no
+%% follower can verify.
 signing(Proc, Opts) ->
-    Wallets = commitment_wallets(Proc, Opts),
     Spec = commitment_spec(Proc, Opts),
-    case [ Type || #{ <<"type">> := Type } <- Wallets, not can_sign(Spec, Type) ] of
-        [] -> {Wallets, Spec};
-        Types -> throw({scheduler_key_cannot_sign, {codec, Spec}, {key_types, Types}})
+    case commitment_wallets(Proc, Opts) of
+        [] -> throw(scheduler_holds_no_named_key);
+        Wallets ->
+            case [ Type || #{ <<"type">> := Type } <- Wallets, not can_sign(Spec, Type) ] of
+                [] -> {Wallets, Spec};
+                Types -> throw({scheduler_key_cannot_sign, {codec, Spec}, {key_types, Types}})
+            end
     end.
 
 can_sign(<<"ans104@1.0">>, _Type) -> true;
@@ -282,8 +297,7 @@ signer_opts([Wallet | _], Opts) ->
         <<"priv-wallet">> => Wallet,
         <<"scheduler-upload-paid-by">> =>
             hb_opts:get(scheduler_upload_paid_by, hb_opts:address(Opts), Opts)
-    };
-signer_opts([], Opts) -> Opts.
+    }.
 
 %% @doc Call the appropriate scheduling server to assign a message.
 schedule(AOProcID, Message) when is_binary(AOProcID) ->
@@ -1080,7 +1094,8 @@ scheduler_time() ->
 new_proc_test() ->
     Wallet = ar_wallet:new(),
     SignedItem = hb_message:commit(
-        #{ <<"data">> => <<"test">>, <<"random-key">> => rand:uniform(10000) },
+        #{ <<"data">> => <<"test">>, <<"random-key">> => rand:uniform(10000),
+           <<"scheduler">> => node_address() },
         #{ <<"priv-wallet">> => Wallet }
     ),
     SignedItem2 = hb_message:commit(
@@ -1103,14 +1118,19 @@ new_proc_test() ->
         #{ current := 2 },
         dev_scheduler_server:info(dev_scheduler_registry:find(ID))
     ).
-    
+
+%% The address of the key a server started with the node's options holds: a
+%% process names its scheduler, and a server that holds none of the keys
+%% named signs nothing and so starts nothing (`signing/2').
+node_address() -> hb_util:human_id(ar_wallet:to_address(hb:wallet())).
 
 benchmark_test() ->
     BenchTime = 1,
     Wallet = hb:wallet(),
     Opts = #{ <<"priv-wallet">> => Wallet },
     SignedItem = hb_message:commit(
-        #{ <<"data">> => <<"test">>, <<"random-key">> => rand:uniform(10000) },
+        #{ <<"data">> => <<"test">>, <<"random-key">> => rand:uniform(10000),
+           <<"scheduler">> => node_address() },
         Opts
     ),
     ID = hb_message:id(SignedItem, all, Opts),
@@ -1310,6 +1330,35 @@ ed25519_scheduler_key_test_() ->
         ?assertThrow({scheduler_key_cannot_sign, {codec, <<"httpsig@1.0">>}, _},
             start(ProcID2, Proc2, HttpsigOpts)),
         ?assertEqual(not_found, dev_scheduler_cache:latest(ProcID2, Opts))
+    end}.
+
+%% @doc A server signs with the key the definition names whatever wallet its
+%% caller carries: an uploader woke servers with the node's wallet and no
+%% identities, and those signed nothing (public, 2026-11-29). Holding none
+%% of the named keys, no server starts and no slot is taken.
+named_key_only_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, _, _, _} = dedupe_setup(<<"sched-named-key">>, ?EDDSA_KEY_TYPE),
+        Ref = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        persistent_term:put({hb_http_server, node_msg, Ref}, Opts),
+        Bare = maps:remove(<<"identities">>, Opts),
+        try
+            Woken = Bare#{ <<"priv-wallet">> => ar_wallet:new(), <<"http-server">> => Ref },
+            Proc = dedupe_proc(Opts),
+            ProcID = hb_util:human_id(hb_message:id(Proc, all, Opts)),
+            Server = start(ProcID, Proc, Woken),
+            A = schedule(Server,
+                hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => 1 }, Opts)),
+            {ok, Stored} = dev_scheduler_cache:read(ProcID, slot_of(A), Opts),
+            assert_signed_by_scheduler(Stored, Opts),
+            Unheld = dedupe_proc(Opts),
+            UnheldID = hb_util:human_id(hb_message:id(Unheld, all, Opts)),
+            ?assertThrow(scheduler_holds_no_named_key,
+                start(UnheldID, Unheld, Bare#{ <<"priv-wallet">> => ar_wallet:new() })),
+            ?assertEqual(not_found, dev_scheduler_cache:latest(UnheldID, Opts))
+        after
+            persistent_term:erase({hb_http_server, node_msg, Ref})
+        end
     end}.
 
 %% @doc A message whose slot the cold tier moved off local disk is still
