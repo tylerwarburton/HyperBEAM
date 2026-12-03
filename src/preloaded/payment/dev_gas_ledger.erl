@@ -571,29 +571,76 @@ free_rule(#{ prices := #{ free := Rules } = Prices, quote := Quote, i := I, l :=
     end;
 free_rule(_, _, _) -> none.
 
-%% @doc An account's balance as a token process publishes it, under the key
-%% `Template' names (`{address}' replaced), from the local process cache.
-%% Never a scheduled read. Anything that is not an integer is 0.
+%% @doc An account's balance as a token process publishes it, from the local
+%% process cache: under the key `Template' names (`{address}' replaced), or
+%% in its `balances-<n>' bucket, the layout PUSD and the lua-patch tokens
+%% publish (`token_bucket/3'). Never a scheduled read. Anything that is not
+%% an integer is 0.
 published_balance(Token, Template, Account, Opts) ->
     try lib_process_cache:latest(Token, [], Opts#{ <<"hashpath">> => ignore }) of
         {ok, _, State} when is_map(State) ->
-            Candidates =
-                lists:usort([
-                    binary:replace(Template, <<"{address}">>, A, [global])
-                ||
-                    A <- [Account, string:lowercase(Account)]
-                ]),
-            Values =
+            Accounts = lists:usort([Account, string:lowercase(Account)]),
+            Keyed =
                 [
                     nonneg(hb_cache:ensure_all_loaded(V, Opts))
                 ||
-                    K <- Candidates,
+                    A <- Accounts,
+                    K <- [binary:replace(Template, <<"{address}">>, A, [global])],
                     (V = hb_maps:get(K, State, undefined, Opts)) =/= undefined
                 ],
-            lists:max([0 | Values]);
+            Folded = [folded_balance(State, A, Opts) || A <- Accounts],
+            lists:max([0 | Keyed ++ Folded]);
         _ -> 0
     catch _:_ -> 0
     end.
+
+%% @doc `Account''s entry in the token's `balances-<n>' bucket, or 0.
+folded_balance(State, Account, Opts) ->
+    Key = <<"balances-", (integer_to_binary(token_bucket(State, Account, Opts)))/binary>>,
+    case hb_maps:get(Key, State, undefined, Opts) of
+        undefined -> 0;
+        Bucket ->
+            case published_map(hb_cache:ensure_all_loaded(Bucket, Opts)) of
+                #{ Account := V } -> nonneg(V);
+                _ -> 0
+            end
+    end.
+
+%% @doc The bucket `Account' falls in (packages/sdk folded-keys.mjs): under
+%% the linear-hash geometry the token publishes as `buckets', else the fixed
+%% 256 (the sum of the address's first four characters).
+token_bucket(State, Account, Opts) ->
+    Geometry =
+        case published_map(hb_cache:ensure_all_loaded(
+                hb_maps:get(<<"buckets">>, State, undefined, Opts), Opts)) of
+            #{ <<"balances-">> := G } when is_map(G) -> G;
+            _ -> undefined
+        end,
+    case Geometry of
+        #{ <<"n0">> := N0, <<"level">> := Level, <<"split">> := Split } ->
+            M = nonneg(N0) bsl nonneg(Level),
+            H = lists:foldl(fun(C, Acc) -> (Acc * 31 + C) rem 1000000007 end, 0, binary_to_list(Account)),
+            case M > 0 of
+                false -> 0;
+                true ->
+                    B = H rem M,
+                    case B < nonneg(Split) of
+                        true -> H rem (2 * M);
+                        false -> B
+                    end
+            end;
+        _ ->
+            lists:sum(binary_to_list(binary:part(Account, 0, min(4, byte_size(Account))))) rem 256
+    end.
+
+%% @doc A published value as a map: a map as is, a JSON object decoded.
+published_map(M) when is_map(M) -> M;
+published_map(Bin) when is_binary(Bin) ->
+    case catch hb_json:decode(Bin) of
+        M when is_map(M) -> M;
+        _ -> undefined
+    end;
+published_map(_) -> undefined.
 
 %%% Read endpoints
 
@@ -2842,6 +2889,26 @@ free_rule_needs_funds_test() ->
     ?assertMatch({error, #{ <<"status">> := 402 }}, TopUp(Rich, 99)),
     ?assertEqual({ok, true}, TopUp(Rich, 600)),
     ?assertEqual({ok, true}, TopUp(Rich, 400)),
+    % A token that folds balances into `balances-<n>' buckets (PUSD): the
+    % fixed 256 when it publishes no geometry, else its linear hash.
+    Folded = ar_wallet:new(),
+    FoldedAddr = address(Folded),
+    Fixed = lists:sum(binary_to_list(binary:part(FoldedAddr, 0, 4))) rem 256,
+    {ok, _} =
+        lib_process_cache:write(Token, erlang:unique_integer([positive, monotonic]),
+            #{ <<"balances-", (integer_to_binary(Fixed))/binary>> =>
+                hb_json:encode(#{ FoldedAddr => <<"300">> }) }, Opts),
+    ?assertEqual({ok, true}, TopUp(Folded, 300)),
+    Hashed = ar_wallet:new(),
+    HashedAddr = address(Hashed),
+    H = lists:foldl(fun(C, Acc) -> (Acc * 31 + C) rem 1000000007 end, 0, binary_to_list(HashedAddr)),
+    {ok, _} =
+        lib_process_cache:write(Token, erlang:unique_integer([positive, monotonic]),
+            #{ <<"buckets">> => hb_json:encode(#{ <<"balances-">> =>
+                    #{ <<"n0">> => 4, <<"level">> => 1, <<"split">> => 0 } }),
+               <<"balances-", (integer_to_binary(H rem 8))/binary>> =>
+                    hb_json:encode(#{ HashedAddr => <<"300">> }) }, Opts),
+    ?assertEqual({ok, true}, TopUp(Hashed, 300)),
     % The balance is spoken for until the token has moved it.
     ?assertMatch({error, #{ <<"status">> := 402 }}, TopUp(Rich, 100)),
     % A delivery from a process is free when the process can fund it.
