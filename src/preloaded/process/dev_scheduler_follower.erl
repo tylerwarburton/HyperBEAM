@@ -17,7 +17,9 @@
 %%%      `To-Slot': that assignment's `base-hashpath' chain (checked by the
 %%%      replica) commits to every slot before it, so the tags alone are read
 %%%      and the window's data never is. A window that disagrees is a fork:
-%%%      S is frozen and the IDs kept as evidence (S signed both).
+%%%      S is frozen and the IDs kept as evidence (S signed both). A slot no
+%%%      window of S covers is vouched for by the lowest format 2 window of
+%%%      S above it, through the same chain (`beyond/3').
 %%%   3. Every input of the slot that claims a process origin passes THIS
 %%%      node's door for P (`dev_scheduler_admission:check/3'), as if it had
 %%%      been delivered here, and names an outbox entry no earlier slot of P
@@ -435,13 +437,13 @@ readmit(A, P, ROpts, Opts, TakenHere) ->
 %% `ok' when every confirmed archive window over slot N agrees with the
 %% replica (`IdAt(Slot)': the replica's assignment ID at a slot it holds,
 %% else `not_held'; a bare ID is slot N's); `{fork, Archived}' when any
-%% disagrees; `not_yet' when none covers N, or a format 2 window over N ends
-%% at a slot the replica does not hold yet.
+%% disagrees; `not_yet' when no window vouches for N yet (`beyond/3'), or a
+%% format 2 window over N ends at a slot the replica does not hold yet.
 archived(N, AssignmentID, F) when is_binary(AssignmentID) ->
     archived(N, fun(S) when S =:= N -> AssignmentID; (_) -> not_held end, F);
 archived(N, IdAt, #{ windows := Windows }) ->
     case [ W || W = #{ from := From, to := To } <- Windows, From =< N, N =< To ] of
-        [] -> not_yet;
+        [] -> beyond(N, IdAt, Windows);
         Ws ->
             Verdicts = [ agrees(W, N, IdAt) || W <- Ws ],
             case lists:member(false, Verdicts) of
@@ -451,6 +453,21 @@ archived(N, IdAt, #{ windows := Windows }) ->
                         true -> not_yet;
                         false -> ok
                     end
+            end
+    end.
+
+%% A slot no window of S covers: S archived its range under a key it does not
+%% schedule with (public's node key, YAP and WIN on 2026-11-29), or no
+%% gateway lists the window. The lowest format 2 window of S above it commits
+%% to it all the same, through its last assignment's chain.
+beyond(N, IdAt, Windows) ->
+    case lists:keysort(1, [ {From, W} || W = #{ from := From, last := _ } <- Windows, From > N ]) of
+        [] -> not_yet;
+        [{_, W} | _] ->
+            case agrees(W, N, IdAt) of
+                true -> ok;
+                not_held -> not_yet;
+                false -> {fork, [maps:get(id, W)]}
             end
     end.
 
@@ -1402,6 +1419,26 @@ written_process(Slots, Opts) ->
         || S <- Slots ],
     ok = dev_scheduler_cache:flush(Opts),
     {P, IDs}.
+
+%% A slot no window of S covers (S archived its range under another key, or
+%% no gateway lists it) is vouched for by the lowest format 2 window above it,
+%% as the slots inside that window are. A format 1 window above vouches for
+%% nothing: it holds its own slots' assignments, not a chain.
+uncovered_slot_vouched_from_above_test() ->
+    IDs = [ hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(0, 29) ],
+    Id = fun(S) -> lists:nth(S + 1, IDs) end,
+    At = fun(Held) -> fun(S) when S =< Held -> Id(S); (_) -> not_held end end,
+    W = fun(From, To) ->
+        #{ id => integer_to_binary(From), from => From, to => To, last => Id(To) }
+    end,
+    F = #{ windows => [W(0, 9), W(25, 29), W(20, 24)] },
+    ?assertEqual(ok, archived(15, At(29), F)),
+    ?assertEqual(not_yet, archived(15, At(23), F)),
+    ?assertMatch({fork, [<<"20">>]},
+        archived(15, fun(24) -> <<"forged">>; (S) -> Id(S) end, F)),
+    ?assertEqual(not_yet, archived(30, At(29), F)),
+    Legacy = #{ windows => [W(0, 9), #{ id => <<"l">>, from => 20, to => 29, ids => IDs }] },
+    ?assertEqual(not_yet, archived(15, At(29), Legacy)).
 
 %% @doc A format 2 window, full or fingerprint, as the uploader signs it: read
 %% from its listing's tags alone (the gateway is never asked for its data)

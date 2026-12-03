@@ -10,7 +10,9 @@
 %%%   - The process: what a real signature vouches for, and only if that is
 %%%     the message whose ID is PUSD's.
 %%%   - An assignment: what PUSD's scheduler's signature vouches for, if it is
-%%%     the next slot of PUSD and its `base-hashpath' continues the chain.
+%%%     the next slot of PUSD and its `base-hashpath' continues the chain. One
+%%%     that carries no signature at all counts once a later slot the
+%%%     scheduler signed continues the chain through it (`advance/2').
 %%%   - Its message: what a real signature on it vouches for, if it names no
 %%%     other process as its `target'. A message with no signature at all is
 %%%     an unsigned input, exactly as PUSD receives it: the assignment, not
@@ -68,6 +70,10 @@
 %% Assignments asked of a peer scheduler per request: a busy node builds a
 %% page of this size well inside the 300 s a request may wait.
 -define(PAGE_SLOTS, 500).
+%% Slots the scheduler did not sign held at once, waiting on a later slot it
+%% did sign (`advance_each/3'); past this the replica stops there. The longest
+%% such run on 2026-12-02 was 3,489 slots (WIN on public).
+-define(MAX_HELD, 10000).
 %% Slots `view/3' verifies and computes between looks at its deadline.
 -define(SLICE_SLOTS, 25).
 %% The cursor's layout: 2 is the verified and computed stores apart.
@@ -625,11 +631,20 @@ forward(R) ->
 %% Accept up to `Left' assignments: `{R, LeftOver}', and a left-over of 0
 %% means the share was used up before the schedule was. Left over, `stopped'
 %% says why: null only when the replica is at the schedule's head.
+%%
+%% A slot the scheduler did not sign is held, not accepted, and takes
+%% nothing of the share: it is accepted with the first later slot the
+%% scheduler did sign, whose `base-hashpath' commits to it through the chain.
+%% Public's scheduler assigned thousands of slots of YAP and WIN unsigned
+%% (2026-11-29), each chained into a signed one after it. Held slots are
+%% memory only: a call that ends with some starts from the cursor again.
 advance(R, 0) -> {R, 0};
 advance(R = #{ slot := Slot }, Left) ->
-    case fetch(R, Slot + 1, min(Left, ?PAGE_SLOTS)) of
+    Pos = Slot + length(held(R)),
+    case fetch(R, Pos + 1, min(Left, ?PAGE_SLOTS)) of
         {error, Why} -> {R#{ stopped := Why }, Left};
-        {Head, []} when Slot >= Head -> {R#{ head := Head, stopped := null }, Left};
+        {Head, []} when Pos >= Head ->
+            {R#{ head := Head, stopped := waiting_on_signature(R) }, Left};
         {Head, []} ->
             % The source holds slots it did not hand over: behind, not done.
             R1 = R#{ head := Head },
@@ -639,13 +654,33 @@ advance(R = #{ slot := Slot }, Left) ->
 
 advance_each([], R, Left) -> advance(R, Left);
 advance_each(_, R, 0) -> {R, 0};
-advance_each([A | Rest], R = #{ slot := Slot }, Left) ->
-    case step(A, R) of
-        {ok, Kept, Id} -> advance_each(Rest, accept(Kept, Id, R), Left - 1);
-        {refused, Why} ->
-            ?event(bridge, {replica_stopped, Slot + 1, Why}),
-            {R#{ stopped := <<Why/binary, " at slot ", (integer_to_binary(Slot + 1))/binary>> }, Left}
+advance_each([A | Rest], R = #{ slot := Slot, chain := Chain }, Left) ->
+    Held = held(R),
+    Tip = case Held of [] -> Chain; [{_, _, After} | _] -> After end,
+    Pos = Slot + length(Held),
+    case step(A, R#{ slot := Pos, chain := Tip }) of
+        {ok, Kept, Id} ->
+            Accepted = lists:foldl(fun({K, I, _}, Acc) -> accept(K, I, Acc) end,
+                R#{ held => [] }, lists:reverse([{Kept, Id, none} | Held])),
+            advance_each(Rest, Accepted, max(0, Left - length(Held) - 1));
+        {held, Kept, Id} when length(Held) < ?MAX_HELD ->
+            advance_each(Rest, R#{ held => [{Kept, Id, next_chain(R, Tip, Id)} | Held] }, Left);
+        {held, _, _} -> stop(R, Slot + 1, <<"assignment not signed by the scheduler">>, Left);
+        {refused, Why} -> stop(R, Pos + 1, Why, Left)
     end.
+
+held(R) -> maps:get(held, R, []).
+
+waiting_on_signature(R = #{ slot := Slot }) ->
+    case held(R) of
+        [] -> null;
+        _ -> <<"waiting for the scheduler's signature over slot ",
+            (integer_to_binary(Slot + 1))/binary>>
+    end.
+
+stop(R, Slot, Why, Left) ->
+    ?event(bridge, {replica_stopped, Slot, Why}),
+    {R#{ stopped := <<Why/binary, " at slot ", (integer_to_binary(Slot))/binary>> }, Left}.
 
 %% @doc `{Head, Assignments}': the schedule's head as its source states it, and
 %% up to `Max' of its assignments from `From' on; or `{error, Why}'.
@@ -732,14 +767,16 @@ step(A, R = #{ pusd := Pusd, slot := Slot, chain := Chain, schedulers := Schedul
         signed_scheduler -> maps:without(?NODE_KEY_OPTS, HTTPOpts)
     end,
     try
-        Kept =
+        {Vouch, Kept} =
             case SchedulerDevice of
                 <<"arweave-scheduler@1.0">> ->
-                    need(arweave_assignment(A, Pusd, Slot + 1, Opts),
-                        <<"invalid Arweave assignment provenance">>);
+                    {ok, need(arweave_assignment(A, Pusd, Slot + 1, Opts),
+                        <<"invalid Arweave assignment provenance">>)};
                 _ ->
-                    need(vouched(A, Schedulers, Opts),
-                        <<"assignment not signed by the scheduler">>)
+                    case vouched(A, Schedulers, Opts) of
+                        false -> {held, unsigned_assignment(A, Opts)};
+                        Signed -> {ok, Signed}
+                    end
             end,
         Get = fun(K) -> hb_maps:get(K, Kept, not_found, Opts) end,
         need(hb_util:int(Get(<<"slot">>)) =:= Slot + 1, <<"slot out of order">>),
@@ -765,7 +802,7 @@ step(A, R = #{ pusd := Pusd, slot := Slot, chain := Chain, schedulers := Schedul
                 <<"arweave-scheduler@1.0">> -> none;
                 _ -> hb_message:id(Kept, all, Opts)
             end,
-        {ok, Kept#{ <<"body">> => Body }, AssignmentID}
+        {Vouch, Kept#{ <<"body">> => Body }, AssignmentID}
     catch
         throw:{refused, Why} -> {refused, Why};
         Class:Reason:Stacktrace ->
@@ -775,6 +812,17 @@ step(A, R = #{ pusd := Pusd, slot := Slot, chain := Chain, schedulers := Schedul
             % arguments (node options, keys, RPC URLs). The detail is logged.
             {refused, <<"malformed assignment: ", (atom_to_binary(Class))/binary>>}
     end.
+
+%% An assignment the scheduler did not sign, as its fields alone: its ID is
+%% recomputed here, never read off a commitment, so only the chain a later
+%% signed slot commits to can make it count (`advance_each/3'). One signed by
+%% a key the scheduler does not hold is not one of these: it is refused.
+unsigned_assignment(A, Opts) when is_map(A) ->
+    Comms = hb_maps:get(<<"commitments">>, A, #{}, Opts),
+    need(not (is_map(Comms) andalso lists:any(fun(C) -> real(C, any) end, maps:values(Comms))),
+        <<"assignment not signed by the scheduler">>),
+    hb_message:uncommitted(A);
+unsigned_assignment(_, _) -> throw({refused, <<"assignment not signed by the scheduler">>}).
 
 arweave_assignment(A, Pusd, Slot, Opts) when is_map(A) ->
     Get = fun(K) -> hb_maps:get(K, A, not_found, Opts) end,
@@ -1070,6 +1118,70 @@ empty_read_is_not_the_head_test() ->
     ?assertMatch({error, _},
         fetch(R#{ http := #{ <<"arweave-scheduler-confirmation-depth">> => 1 } }, 1, 25)).
 
+%% Slots the scheduler did not sign are held, and accepted with the first
+%% later slot it did sign whose chain runs through them (public's YAP and WIN,
+%% 2026-11-29). A held slot whose fields were changed breaks that chain, and
+%% the replica stops there; a slot another key signed is refused outright.
+unsigned_slots_count_through_the_chain_test_() ->
+    {timeout, 60, fun() ->
+        hb:init(),
+        Name = integer_to_binary(erlang:unique_integer([positive])),
+        Verified = hb_test_utils:test_store(hb_store_volatile, <<"held-", Name/binary>>),
+        Computed = hb_test_utils:test_store(hb_store_volatile, <<"held-c-", Name/binary>>),
+        ok = hb_store:start([Verified, Computed]),
+        {ok, URL, Mock} = hb_mock_server:start([{"/[...]", schedule, {504, <<"slow">>}}]),
+        Cursor = <<"cache-test-held-", Name/binary, ".cursor.json">>,
+        Sched = ar_wallet:new(),
+        Pusd = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        R0 = #{ pusd => Pusd, url => URL, http => #{}, verified => Verified,
+            opts => execution_opts(#{}, Verified, Computed), cursor => Cursor,
+            build => <<"test">>, proc => #{ <<"type">> => <<"Process">> },
+            schedulers => [hb_committer:uri(hb_util:human_id(ar_wallet:to_address(Sched)))],
+            scheduler_device => <<"scheduler@1.0">>, slot => 0, chain => Pusd,
+            last => none, computed => 0, head => undefined, stopped => null },
+        Make = fun(Slot, Base, Signer, N) ->
+            A = #{ <<"type">> => <<"Assignment">>, <<"process">> => Pusd,
+                <<"slot">> => Slot, <<"base-hashpath">> => Base,
+                <<"body">> => #{ <<"target">> => Pusd, <<"n">> => N } },
+            case Signer of
+                none -> A;
+                W -> hb_message:commit(A, #{ <<"priv-wallet">> => W })
+            end
+        end,
+        Next = fun(Base, A) -> next_chain(R0, Base, hb_message:id(A, all, #{})) end,
+        A1 = Make(1, Pusd, Sched, 1),
+        A2 = Make(2, Next(Pusd, A1), none, 2),
+        A3 = Make(3, Next(Next(Pusd, A1), A2), none, 3),
+        C3 = Next(Next(Next(Pusd, A1), A2), A3),
+        A4 = Make(4, C3, Sched, 4),
+        try
+            % No signed slot after 2 and 3 yet: held, and not the head.
+            {R1, _} = advance_each([A1, A2, A3], R0, 100),
+            ?assertEqual(1, maps:get(slot, R1)),
+            ?assertEqual(2, length(held(R1))),
+            ?assertEqual(<<"waiting for the scheduler's signature over slot 2">>,
+                waiting_on_signature(R1)),
+            % Slot 4's signature covers them: all three accepted.
+            {R2, _} = advance_each([A1, A2, A3, A4], R0, 100),
+            ?assertEqual(4, maps:get(slot, R2)),
+            ?assertEqual([], held(R2)),
+            ?assertEqual(Next(C3, A4), maps:get(chain, R2)),
+            % Slot 3 as some other node serves it: slot 4 no longer continues it.
+            {R3, _} = advance_each([A1, A2, Make(3, Next(Next(Pusd, A1), A2), none, 33), A4],
+                R0, 100),
+            ?assertEqual(1, maps:get(slot, R3)),
+            ?assertEqual(<<"assignment breaks the hash chain at slot 4">>, maps:get(stopped, R3)),
+            % Signed, but not by the scheduler: refused, never held.
+            {R4, _} = advance_each([A1, Make(2, Next(Pusd, A1), ar_wallet:new(), 2)], R0, 100),
+            ?assertEqual(1, maps:get(slot, R4)),
+            ?assertEqual(<<"assignment not signed by the scheduler at slot 2">>,
+                maps:get(stopped, R4))
+        after
+            hb_mock_server:stop(Mock),
+            file:delete(Cursor)
+        end
+    end}.
+
 %% A peer schedule is asked for in pages a busy node can build: a 5,000-slot
 %% page (~14 MB) took longer than the 300 s a request may wait, and every
 %% retry asked for the same page (CAPACITY_LOG_1118, breakpoint 19). A page
@@ -1147,11 +1259,14 @@ accept(Kept, Id, R = #{ pusd := Pusd, slot := Slot, chain := Chain, proc := Proc
     NextChain =
         case SchedulerDevice of
             <<"arweave-scheduler@1.0">> -> Chain;
-            _ -> hb_path:hashpath(Chain, Id, hb_path:hashpath_alg(Proc, Opts), Opts)
+            _ -> next_chain(R, Chain, Id)
         end,
     Next = R#{ slot := Slot + 1, last := Stored, chain := NextChain },
     ok = write_cursor(Next),
     Next.
+
+next_chain(#{ proc := Proc, http := Opts }, Chain, Id) ->
+    hb_path:hashpath(Chain, Id, hb_path:hashpath_alg(Proc, Opts), Opts).
 
 write_cursor(#{ cursor := File, slot := Slot, chain := Chain, last := Last,
         build := Build, computed := Computed }) ->
