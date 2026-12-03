@@ -577,7 +577,7 @@ free_rule(_, _, _) -> none.
 %% publish (`token_bucket/3'). Never a scheduled read. Anything that is not
 %% an integer is 0.
 published_balance(Token, Template, Account, Opts) ->
-    try lib_process_cache:latest(Token, [], Opts#{ <<"hashpath">> => ignore }) of
+    try latest_state(Token, Opts) of
         {ok, _, State} when is_map(State) ->
             Accounts = lists:usort([Account, string:lowercase(Account)]),
             Keyed =
@@ -592,6 +592,18 @@ published_balance(Token, Template, Account, Opts) ->
             lists:max([0 | Keyed ++ Folded]);
         _ -> 0
     catch _:_ -> 0
+    end.
+
+%% @doc A process's newest published state: the node's in-memory view
+%% (`hb_process_view:held/1') first, which never waits. The process cache
+%% only for a process the view has not seen since the node started: on the
+%% scheduling path a cache read can ask the very worker whose scheduler is
+%% running this hook, and wait out its timeout (60 s a free top-up, staged
+%% on release/rc4s).
+latest_state(ProcID, Opts) ->
+    case hb_process_view:held(ProcID) of
+        {ok, _, _} = Held -> Held;
+        not_found -> lib_process_cache:latest(ProcID, [], Opts#{ <<"hashpath">> => ignore })
     end.
 
 %% @doc `Account''s entry in the token's `balances-<n>' bucket, or 0.
@@ -1248,7 +1260,7 @@ key_published(#{ i := I, account := Acc, display := Display, opts := Opts }, IDs
             Found =
                 lists:any(
                     fun(Process) ->
-                        try lib_process_cache:latest(Process, [], Opts#{ <<"hashpath">> => ignore }) of
+                        try latest_state(Process, Opts) of
                             {ok, _, State} when is_map(State) ->
                                 lists:any(fun(K) -> maps:is_key(K, State) end, Keys);
                             _ -> false
@@ -1580,7 +1592,7 @@ live_opts(Opts) ->
 
 refresh_desk(I, Desk, Opts) ->
     ReadOpts = Opts#{ <<"hashpath">> => ignore },
-    case lib_process_cache:latest(Desk, [], ReadOpts) of
+    case latest_state(Desk, ReadOpts) of
         {ok, Slot, State} ->
             case lib_gas_ledger:desk_get(I, slot, undefined) of
                 Slot -> lib_gas_ledger:desk_replace(I, keep(I, [{refreshed_at, now_ms()}]));

@@ -40,7 +40,7 @@
 %%% Rows: `{{ProcID, Key}, Value}', `{{ProcID, {results, Slot}}, Results}'
 %%% and `{{ProcID, '$slot'}, Slot}'. Waiters: `{ProcID, Slot, Pid}'.
 -module(hb_process_view).
--export([update/5, read/3, slot/1, forget/1, enabled/1]).
+-export([update/5, read/3, slot/1, held/1, forget/1, enabled/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -117,6 +117,22 @@ served(_) -> false.
 slot(ProcID) ->
     try ets:lookup_element(?TABLE, {ProcID, ?SLOT}, 2)
     catch error:badarg -> none
+    end.
+
+%% @doc `{ok, Slot, State}': the newest slot the view holds for a process and
+%% its public keys, from memory only, or `not_found'. Never computes, loads
+%% or waits, so a caller on the scheduling path (a hook) can read another
+%% process's published state without asking that process's worker.
+held(RawProcID) ->
+    ProcID = hb_util:human_id(RawProcID),
+    case slot(ProcID) of
+        none -> not_found;
+        Slot ->
+            Rows =
+                try ets:select(?TABLE, [{{{ProcID, '$1'}, '$2'}, [{is_binary, '$1'}], [{{'$1', '$2'}}]}])
+                catch error:badarg -> []
+                end,
+            {ok, Slot, maps:from_list(Rows)}
     end.
 
 %% @doc Drop a process from the view.
