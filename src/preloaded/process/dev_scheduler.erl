@@ -705,8 +705,8 @@ departure_hook(ProcID, Msg, SchedReq, Opts) ->
 %% mark the scheduling request in its private keys, which no client can set
 %% (the HTTP server drops the private keys of what it is sent): `http' when
 %% the request was parsed from an HTTP request (`hb_http_server' sets
-%% `priv/http-request', and the client's address as `priv/ip', which the hook
-%% is given); `delivery' when this node's deliverer posts a process's outbox
+%% `priv/http-request'; the hook is given the client's address as `priv/ip'
+%% and the scheduling request itself as `priv/request'); `delivery' when this node's deliverer posts a process's outbox
 %% message (`lib_process_delivery'), with the sending process it stamped and
 %% signed as `from-process'; `local' for anything else this node schedules
 %% itself, such as its own node processes. An HTTP request is `http' whatever
@@ -729,11 +729,12 @@ schedule_source(SchedReq, Opts) ->
                     not_found -> hb_private:get(<<"ip">>, HTTPReq, not_found, Opts);
                     Found -> Found
                 end,
-            case IP of
-                IP when is_binary(IP) ->
-                    #{ <<"source">> => <<"http">>, <<"priv">> => #{ <<"ip">> => IP } };
-                _ -> #{ <<"source">> => <<"http">> }
-            end
+            Priv =
+                case IP of
+                    IP when is_binary(IP) -> #{ <<"request">> => SchedReq, <<"ip">> => IP };
+                    _ -> #{ <<"request">> => SchedReq }
+                end,
+            #{ <<"source">> => <<"http">>, <<"priv">> => Priv }
     end.
 
 %% @doc A refusal from the scheduling server (a message it has already
@@ -2333,26 +2334,26 @@ schedule_hook_refusal_status_test_parallel() ->
 %% @doc A request parsed from HTTP is `http' whatever else its private keys
 %% say, and gives the hook the client's address.
 schedule_source_test() ->
+    Both =
+        #{ <<"priv">> => #{
+            <<"http-request">> => #{},
+            <<"schedule-source">> => <<"delivery">>,
+            <<"from-process">> => <<"p">>,
+            <<"ip">> => <<"1.2.3.4">>
+        } },
     ?assertEqual(
-        #{ <<"source">> => <<"http">>, <<"priv">> => #{ <<"ip">> => <<"1.2.3.4">> } },
-        schedule_source(
-            #{ <<"priv">> => #{
-                <<"http-request">> => #{},
-                <<"schedule-source">> => <<"delivery">>,
-                <<"from-process">> => <<"p">>,
-                <<"ip">> => <<"1.2.3.4">>
-            } },
-            #{}
-        )
+        #{ <<"source">> => <<"http">>,
+            <<"priv">> => #{ <<"ip">> => <<"1.2.3.4">>, <<"request">> => Both } },
+        schedule_source(Both, #{})
     ),
+    Inner =
+        #{ <<"priv">> => #{
+            <<"http-request">> => #{ <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">> } }
+        } },
     ?assertEqual(
-        #{ <<"source">> => <<"http">>, <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">> } },
-        schedule_source(
-            #{ <<"priv">> => #{
-                <<"http-request">> => #{ <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">> } }
-            } },
-            #{}
-        )
+        #{ <<"source">> => <<"http">>,
+            <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">>, <<"request">> => Inner } },
+        schedule_source(Inner, #{})
     ),
     ?assertEqual(
         #{ <<"source">> => <<"delivery">>, <<"from-process">> => <<"p">> },

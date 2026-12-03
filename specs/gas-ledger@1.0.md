@@ -91,12 +91,22 @@ its path spelling). The class is `spawn` for a `type: Process` message, else
 
 | Source of the assignment | Payer |
 |---|---|
-| `http` | the single private-key signer of the assigned message |
-| `local` | the same |
+| `http` | the single private-key signer of the assigned message **whose signature names the process**; else the single private-key signer of the HTTP request (`priv/request`) whose signature names it |
+| `local` | the single private-key signer of the assigned message whose signature names the process |
 | `delivery` (an outbox message of a process on this node) | the owner of the sending process: the single private-key signer of its definition |
 
+An assignment is charged only to someone who authorised putting it on that
+process. A signature names the process when the keys it commits include a
+`target` that is the process, a `path` that begins with it, or
+`type: Process` (a spawn, whose process ID is the message's own). Keys that
+only another commitment covers (an HMAC anyone can add) name nothing. So a
+signed message with no `target`, which anyone can put on any process, is
+never charged to its signer on a process it did not name: the request that
+chose the process pays, or nobody can and it is refused. ANS-104 items sign
+`target`; httpsig clients sign `target` too.
+
 Nothing non-exempt is free because nobody can be named: in `enforce`, an
-assignment with no single payer is refused, which also refuses a spawn whose
+assignment with no single payer (as above) is refused, which also refuses a spawn whose
 definition does not have exactly one private-key signer. Deliveries from
 processes in `gas_exempt_processes` are exempt.
 
@@ -167,7 +177,7 @@ pool has it, and records that it did, durably, whether or not it paid.
 ## 6. `on/schedule`
 
 Input `{ body, process, source, from-process?, remote?, priv/ip?,
-priv/hook-caller = kernel }` (`scheduler@1.0` §3a). The scheduler runs the
+priv/request?, priv/hook-caller = kernel }` (`scheduler@1.0` §3a). The scheduler runs the
 hook for every assignment, for every source, spawns included, after it has
 verified the message and before it assigns it; and the node runs it for an
 outbox delivery that leaves for another node's scheduler, with

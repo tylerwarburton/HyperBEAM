@@ -177,7 +177,8 @@ message to schedule."}`.
      `body` (the committed subject message), `process` (the target process ID),
      `source`, and `priv/hook-caller: kernel`. `source` is `http` when the
      scheduling request came through the HTTP request path (then `priv/ip` is
-     the client's address), `delivery` when this node's deliverer posts a
+     the client's address and `priv/request` the scheduling request itself,
+     so a handler can tell who chose the process), `delivery` when this node's deliverer posts a
      local process's outbox message (then `from-process` is the sending
      process, which the deliverer stamped and signed), or `local` for anything
      else the node schedules itself (its node processes, internal callers). It

@@ -374,16 +374,78 @@ assignment_payer(I, <<"delivery">>, Req, _Msg, Opts) ->
                 false -> one_payer(owner_signers(I, hb_util:bin(From), Opts), Opts)
             end
     end;
-assignment_payer(_I, _Source, _Req, Msg, Opts) ->
-    one_payer(assigned_signers(Msg, Opts), Opts).
-
-%% @doc The private-key signers of a message the scheduler is about to assign.
-%% With `verify_assignments' the scheduler has verified every signer already.
-assigned_signers(Msg, Opts) ->
-    case hb_opts:get(verify_assignments, true, Opts) of
-        false -> payers(Msg, Opts);
-        _ -> signature_signers(Msg, Opts)
+assignment_payer(_I, Source, Req, Msg, Opts) ->
+    ProcID = hb_maps:get(<<"process">>, Req, <<>>, Opts),
+    Verified = hb_opts:get(verify_assignments, true, Opts) =/= false,
+    case one_payer(authorisers(Msg, ProcID, Verified, Opts), Opts) of
+        undefined when Source == <<"http">> ->
+            case hb_private:get(<<"request">>, Req, undefined, Opts) of
+                Outer when is_map(Outer) ->
+                    one_payer(authorisers(Outer, ProcID, true, Opts), Opts);
+                _ -> undefined
+            end;
+        Payer -> Payer
     end.
+
+%% @doc The private-key signers of `Msg' whose own signature puts it on
+%% `ProcID': it commits to a `target' that is the process, to a `path' that
+%% begins with it, or to `type: Process' (a spawn, whose process ID is the
+%% message's own). A charge is only ever made to someone who authorised the
+%% message on THAT process: a signed message with no `target' can be put on
+%% any process by anyone, and its signer did not choose which. A key that
+%% another commitment covers (an HMAC anyone can add) names nothing. The
+%% assigned message's signatures were verified by the scheduler (when
+%% `Verified'), an HTTP request's by the node when it took it in; otherwise
+%% they are verified here.
+authorisers(Msg, ProcID, Verified, Opts) when is_map(Msg) ->
+    Comms =
+        case hb_maps:get(<<"commitments">>, Msg, #{}, Opts) of
+            C when is_map(C) -> hb_cache:ensure_all_loaded(C, Opts);
+            _ -> #{}
+        end,
+    BySigner =
+        maps:groups_from_list(
+            fun({_, C}) -> maps:get(<<"committer">>, C) end,
+            fun({ID, _}) -> ID end,
+            [
+                {ID, C}
+            ||
+                {ID, C} <- maps:to_list(Comms),
+                is_signature(C),
+                is_binary(maps:get(<<"committer">>, C, undefined))
+            ]
+        ),
+    Want = key(without_hint(hb_util:bin(ProcID))),
+    [
+        Signer
+    ||
+        {Signer, IDs} <- maps:to_list(BySigner),
+        Verified orelse verifies(Msg, Signer, Opts),
+        names_process(Msg, signed_keys(Msg, IDs, Opts), Want, Opts)
+    ];
+authorisers(_, _, _, _) -> [].
+
+signed_keys(Msg, IDs, Opts) ->
+    try hb_message:committed(Msg, IDs, Opts)
+    catch _:_ -> []
+    end.
+
+names_process(Msg, Keys, Want, Opts) ->
+    Value = fun(K) -> hb_maps:get(K, Msg, undefined, Opts) end,
+    lists:any(
+        fun(<<"target">>) ->
+                is_binary(Value(<<"target">>)) andalso
+                    key(without_hint(Value(<<"target">>))) == Want;
+           (<<"type">>) -> Value(<<"type">>) == <<"Process">>;
+           (<<"path">>) ->
+                is_binary(Value(<<"path">>)) andalso
+                    key(element(1, path_parts(Value(<<"path">>)))) == Want;
+           (_) -> false
+        end,
+        Keys
+    ).
+
+without_hint(ID) -> hd(binary:split(ID, [<<"?">>, <<"&">>])).
 
 one_payer(Signers, Opts) ->
     Keys = [key(hb_util:committer_address(S)) || S <- Signers],
@@ -2849,3 +2911,54 @@ departing_delivery_is_charged_once_test() ->
     ?assertMatch({ok, _}, Leave(Out(3))),
     ?assertMatch({error, #{ <<"status">> := 402 }}, Leave(Out(4))),
     ?assertEqual(3 * ?PRICE, spent(Opts, Owner)).
+
+%% @doc A signed message with no `target' can be put on any process by
+%% anyone, so holding one of a victim's messages used to mean charging the
+%% victim once per process. Now an assignment is charged only to someone who
+%% put the message on that process: its signer when its signature names the
+%% process, else the signer of the request that did; otherwise it is refused.
+untargeted_replay_is_not_charged_test() ->
+    Opts = test_opts(#{}),
+    Victim = ar_wallet:new(),
+    Attacker = ar_wallet:new(),
+    set_desk(Opts,
+        maps:merge(deposit(Opts, address(Victim), 10 * ?PRICE),
+            deposit(Opts, address(Attacker), 10 * ?PRICE)), #{}),
+    P1 = new_id(),
+    P2 = new_id(),
+    Assign =
+        fun(Msg, Proc, Priv, O) ->
+            hook(<<"http">>, Msg, Proc,
+                #{ <<"priv">> => Priv#{ <<"hook-caller">> => <<"kernel">> } }, O)
+        end,
+    Untargeted =
+        hb_message:commit(#{ <<"action">> => <<"Ping">>, <<"n">> => new_id() },
+            #{ <<"priv-wallet">> => Victim }, <<"ans104@1.0">>),
+    % On any process, with nobody else naming it: refused, and nobody pays.
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Assign(Untargeted, P1, #{}, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Assign(Untargeted, P2, #{}, Opts)),
+    % POSTed as the request itself, to a path its signature does not cover.
+    Direct = Untargeted#{ <<"path">> => <<"/", P2/binary, "~process@1.0/schedule">> },
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        Assign(Untargeted, P2, #{ <<"request">> => Direct }, Opts)),
+    % A `target' that its signature does not cover names nothing.
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        Assign(Untargeted#{ <<"target">> => P2 }, P2, #{}, Opts)),
+    ?assertEqual(0, spent(Opts, Victim)),
+    % A signed request that names the process: its signer chose it, and pays.
+    Chooser =
+        hb_message:commit(
+            #{ <<"path">> => <<"/", P2/binary, "~process@1.0/schedule">>,
+                <<"method">> => <<"POST">> },
+            #{ <<"priv-wallet">> => Attacker }),
+    ?assertMatch({ok, _}, Assign(Untargeted, P2, #{ <<"request">> => Chooser }, Opts)),
+    ?assertEqual(?PRICE, spent(Opts, Attacker)),
+    ?assertEqual(0, spent(Opts, Victim)),
+    % ...but only for the process it names.
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        Assign(Untargeted, P1, #{ <<"request">> => Chooser }, Opts)),
+    % Shadow counts the refusal and allows it.
+    ?assertMatch({ok, _}, Assign(Untargeted, P1, #{}, Opts#{ <<"gas-mode">> => <<"shadow">> })),
+    % The victim's own message to a process it names is the victim's to pay.
+    ?assertEqual({ok, true}, write(write_req(Victim, P1), Opts)),
+    ?assertEqual(?PRICE, spent(Opts, Victim)).
