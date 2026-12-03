@@ -546,12 +546,16 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
                                 {redirect, Redirect},
                                 {msg, OnlyCommitted}
                             }),
-                            post_remote_schedule(
-                                ProcID,
-                                Redirect,
-                                OnlyCommitted,
-                                Opts
-                            );
+                            case departure_hook(ProcID, OnlyCommitted, Req, Opts) of
+                                true ->
+                                    post_remote_schedule(
+                                        ProcID,
+                                        Redirect,
+                                        OnlyCommitted,
+                                        Opts
+                                    );
+                                {error, Refusal} -> {error, Refusal}
+                            end;
                         false -> {ok, Redirect}
                     end;
                 {error, Error} ->
@@ -680,62 +684,54 @@ schedule_valid(ProcID, PID, Type, Req, Opts) ->
             scheduled(dev_scheduler_server:schedule(PID, Req))
     end.
 
-%% @doc Run the node's `on/schedule' hook on a message about to be assigned.
-%% Returns `true' to go on, or `{error, Refusal}' if a handler returned an
-%% error; any other result goes on. With no handler this is one lookup of the
-%% node's hooks and builds nothing. The hook request is:
-%% <pre>
-%%      body:         the message to schedule (its committed keys)
-%%      process:      the target process ID
-%%      source:       `http' | `delivery' | `local' (`schedule_source/2')
-%%      from-process: the sending process, for a `delivery'
-%%      priv/hook-caller: `kernel'
-%% </pre>
+%% @doc Run the node's `on/schedule' hook on a message about to be assigned
+%% (`lib_process:schedule_hook/4'). Returns `true' to go on, or
+%% `{error, Refusal}'.
 schedule_hook(ProcID, Msg, SchedReq, Opts) ->
-    case hb_hook:find(<<"schedule">>, Opts) of
-        [] -> true;
-        _ ->
-            HookReq =
-                (schedule_source(SchedReq, Opts))#{
-                    <<"body">> => Msg,
-                    <<"process">> => hb_util:human_id(ProcID),
-                    <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> }
-                },
-            HookOpts = maps:without(?NODE_KEY_OPTS, Opts),
-            case hb_hook:on(<<"schedule">>, HookReq, HookOpts) of
-                {error, Refusal} ->
-                    ?event(scheduling, {refused_by_schedule_hook,
-                        {proc_id, ProcID}, {refusal, Refusal}}),
-                    {error, hook_refusal(Refusal)};
-                _ -> true
-            end
-    end.
+    lib_process:schedule_hook(ProcID, Msg, schedule_source(SchedReq, Opts), Opts).
 
-%% A refusal without a status is a 403: the message is not assigned, and a
-%% deliverer retries it (a local 400 would end its delivery for good).
-hook_refusal(Refusal = #{ <<"status">> := _ }) -> Refusal;
-hook_refusal(Refusal) when is_map(Refusal) -> Refusal#{ <<"status">> => 403 };
-hook_refusal(Body) -> #{ <<"status">> => 403, <<"body">> => Body }.
+%% @doc An outbox delivery that this node proxies to another node's scheduler
+%% passes the hook too, before it leaves, marked `remote': the node whose
+%% process sent it charges for it. Anything else proxied is the remote
+%% scheduler's to charge.
+departure_hook(ProcID, Msg, SchedReq, Opts) ->
+    case schedule_source(SchedReq, Opts) of
+        Source = #{ <<"source">> := <<"delivery">> } ->
+            lib_process:schedule_hook(ProcID, Msg, Source#{ <<"remote">> => true }, Opts);
+        _ -> true
+    end.
 
 %% @doc Where a message to schedule came from, as the node's own code paths
 %% mark the scheduling request in its private keys, which no client can set
-%% (the HTTP server drops the private keys of what it is sent):
-%% `delivery' when this node's deliverer posts a process's outbox message
-%% (`lib_process_delivery'), with the sending process it stamped and signed
-%% as `from-process'; `http' when the request was parsed from an HTTP request
-%% (`hb_http_server' sets `priv/http-request'); `local' for anything else this
-%% node schedules itself, such as its own node processes.
+%% (the HTTP server drops the private keys of what it is sent): `http' when
+%% the request was parsed from an HTTP request (`hb_http_server' sets
+%% `priv/http-request', and the client's address as `priv/ip', which the hook
+%% is given); `delivery' when this node's deliverer posts a process's outbox
+%% message (`lib_process_delivery'), with the sending process it stamped and
+%% signed as `from-process'; `local' for anything else this node schedules
+%% itself, such as its own node processes. An HTTP request is `http' whatever
+%% else its private keys say.
 schedule_source(SchedReq, Opts) ->
-    case hb_private:get(<<"schedule-source">>, SchedReq, not_found, Opts) of
-        <<"delivery">> ->
-            case hb_private:get(<<"from-process">>, SchedReq, not_found, Opts) of
-                not_found -> #{ <<"source">> => <<"delivery">> };
-                From ->
-                    #{ <<"source">> => <<"delivery">>, <<"from-process">> => From }
+    case hb_private:get(<<"http-request">>, SchedReq, not_found, Opts) of
+        not_found ->
+            case hb_private:get(<<"schedule-source">>, SchedReq, not_found, Opts) of
+                <<"delivery">> ->
+                    case hb_private:get(<<"from-process">>, SchedReq, not_found, Opts) of
+                        not_found -> #{ <<"source">> => <<"delivery">> };
+                        From ->
+                            #{ <<"source">> => <<"delivery">>, <<"from-process">> => From }
+                    end;
+                _ -> #{ <<"source">> => <<"local">> }
             end;
-        _ ->
-            case hb_private:get(<<"http-request">>, SchedReq, not_found, Opts) of
-                not_found -> #{ <<"source">> => <<"local">> };
+        HTTPReq ->
+            IP =
+                case hb_private:get(<<"ip">>, SchedReq, not_found, Opts) of
+                    not_found -> hb_private:get(<<"ip">>, HTTPReq, not_found, Opts);
+                    Found -> Found
+                end,
+            case IP of
+                IP when is_binary(IP) ->
+                    #{ <<"source">> => <<"http">>, <<"priv">> => #{ <<"ip">> => IP } };
                 _ -> #{ <<"source">> => <<"http">> }
             end
     end.
@@ -2301,6 +2297,115 @@ http_schedule_hook() ->
     ),
     ?assertMatch([#{ <<"source">> := <<"http">> }], hook_requests()),
     ?assertMatch({ok, #{ <<"current">> := 1 }}, http_get_slot(N, PMsg)).
+
+%% @doc A handler's refusal of a delivery is always a 402, which its deliverer
+%% retries: a handler cannot make a deliverer drop (400, 413), redirect (307)
+%% or finish (200, 409) a message. Any other refusal keeps an error status,
+%% and one that gives a success status is a 403.
+schedule_hook_refusal_status_test_parallel() ->
+    start(),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), #{}),
+    Refuse =
+        fun(Status) ->
+            hook_opts(recording_hook(fun(_) -> {error, #{ <<"status">> => Status }} end))
+        end,
+    Delivery =
+        fun(Value) ->
+            (hook_sched_req(Value))#{
+                <<"priv">> => #{ <<"schedule-source">> => <<"delivery">> }
+            }
+        end,
+    [
+        ?assertMatch({error, #{ <<"status">> := 402 }},
+            hb_ao:resolve(Base, Delivery(hb_util:bin(S)), Refuse(S)))
+    ||
+        S <- [200, 307, 400, 409, 413, 500]
+    ],
+    ?assertMatch({error, #{ <<"status">> := 403 }},
+        hb_ao:resolve(Base, hook_sched_req(<<"ok">>), Refuse(200))),
+    ?assertMatch({error, #{ <<"status">> := 403 }},
+        hb_ao:resolve(Base, hook_sched_req(<<"redirect">>), Refuse(307))),
+    ?assertMatch({error, #{ <<"status">> := 429 }},
+        hb_ao:resolve(Base, hook_sched_req(<<"busy">>), Refuse(429))),
+    hook_requests().
+
+%% @doc A request parsed from HTTP is `http' whatever else its private keys
+%% say, and gives the hook the client's address.
+schedule_source_test() ->
+    ?assertEqual(
+        #{ <<"source">> => <<"http">>, <<"priv">> => #{ <<"ip">> => <<"1.2.3.4">> } },
+        schedule_source(
+            #{ <<"priv">> => #{
+                <<"http-request">> => #{},
+                <<"schedule-source">> => <<"delivery">>,
+                <<"from-process">> => <<"p">>,
+                <<"ip">> => <<"1.2.3.4">>
+            } },
+            #{}
+        )
+    ),
+    ?assertEqual(
+        #{ <<"source">> => <<"http">>, <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">> } },
+        schedule_source(
+            #{ <<"priv">> => #{
+                <<"http-request">> => #{ <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">> } }
+            } },
+            #{}
+        )
+    ),
+    ?assertEqual(
+        #{ <<"source">> => <<"delivery">>, <<"from-process">> => <<"p">> },
+        schedule_source(
+            #{ <<"priv">> => #{
+                <<"schedule-source">> => <<"delivery">>, <<"from-process">> => <<"p">>
+            } },
+            #{}
+        )
+    ),
+    ?assertEqual(#{ <<"source">> => <<"local">> }, schedule_source(#{}, #{})).
+
+%% @doc An outbox delivery to a process on another scheduler passes the hook
+%% here, marked `remote', before this node proxies it, and is not sent when
+%% refused. Without following redirects the deliverer is given the location,
+%% and its post there passes the hook (`lib_process_delivery').
+departing_delivery_hook_test_parallel() ->
+    start(),
+    RandAddr = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Proc =
+        hb_message:commit(
+            test_process(<<RandAddr/binary, "?hint=http://test.computer">>),
+            #{ <<"priv-wallet">> => hb:wallet() }
+        ),
+    ProcID = hb_util:human_id(lib_process:process_id(Proc, #{}, #{})),
+    Msg =
+        hb_message:commit(
+            #{ <<"target">> => ProcID, <<"type">> => <<"Message">>, <<"n">> => <<"1">> },
+            #{ <<"priv-wallet">> => hb:wallet() }
+        ),
+    Req = #{
+        <<"path">> => <<"schedule">>,
+        <<"method">> => <<"POST">>,
+        <<"body">> => Msg,
+        <<"priv">> => #{
+            <<"schedule-source">> => <<"delivery">>,
+            <<"from-process">> => <<"sender">>
+        }
+    },
+    Opts =
+        (hook_opts(recording_hook(fun(_) -> {error, #{ <<"status">> => 400 }} end)))#{
+            <<"scheduler-follow-hints">> => true,
+            <<"scheduler-follow-redirects">> => true
+        },
+    ?assertMatch({error, #{ <<"status">> := 402 }}, hb_ao:resolve(Proc, Req, Opts)),
+    ?assertMatch(
+        [#{ <<"source">> := <<"delivery">>, <<"remote">> := true,
+            <<"from-process">> := <<"sender">>, <<"process">> := ProcID }],
+        hook_requests()
+    ),
+    ?assertMatch({ok, #{ <<"location">> := _ }},
+        hb_ao:resolve(Proc, Req, Opts#{ <<"scheduler-follow-redirects">> => false })),
+    ?assertEqual([], hook_requests()).
 
 %%% HTTP tests
 

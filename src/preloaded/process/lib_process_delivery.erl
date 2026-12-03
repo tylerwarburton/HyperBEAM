@@ -1467,7 +1467,10 @@ crash_point(_Point, _State) -> ok.
 %% (which proxies it to a remote scheduler the node routes to), or to the
 %% remote location a 307 named. A local post is marked as a delivery, with
 %% the `from-process' this deliverer stamped and signed, for the scheduler's
-%% `on/schedule' hook (`dev_scheduler:schedule_source/2').
+%% `on/schedule' hook (`dev_scheduler:schedule_source/2'), which also runs
+%% when the scheduler proxies it. A post to a remote location passes the hook
+%% here, as a delivery that leaves (`remote'), before it is sent: the node
+%% whose process sent a message charges for it, wherever it goes.
 post_signed(TargetProcess, Target, undefined, Signed, Opts) ->
     Process =
         case TargetProcess of
@@ -1492,14 +1495,28 @@ post_signed(TargetProcess, Target, undefined, Signed, Opts) ->
         },
         Opts#{ <<"cache-control">> => [<<"no-store">>] }
     );
-post_signed(_TargetProcess, _Target, Location, Signed, Opts) ->
-    {Node, RedirectPath} = parse_redirect(Location, Opts),
-    Path =
-        case find_type(Signed, Opts) of
-            <<"Process">> -> <<"/schedule">>;
-            _ -> RedirectPath
+post_signed(_TargetProcess, Target, Location, Signed, Opts) ->
+    Departure =
+        case hb_maps:get(<<"from-process">>, Signed, undefined, Opts) of
+            undefined -> #{ <<"source">> => <<"delivery">>, <<"remote">> => true };
+            From ->
+                #{
+                    <<"source">> => <<"delivery">>,
+                    <<"from-process">> => From,
+                    <<"remote">> => true
+                }
         end,
-    hb_http:post(Node, Path, hb_maps:without([<<"path">>], Signed, Opts), Opts).
+    case lib_process:schedule_hook(Target, Signed, Departure, Opts) of
+        true ->
+            {Node, RedirectPath} = parse_redirect(Location, Opts),
+            Path =
+                case find_type(Signed, Opts) of
+                    <<"Process">> -> <<"/schedule">>;
+                    _ -> RedirectPath
+                end,
+            hb_http:post(Node, Path, hb_maps:without([<<"path">>], Signed, Opts), Opts);
+        {error, Refusal} -> {error, Refusal}
+    end.
 
 %% @doc What a scheduler's answer to a POST means for the entry. Only an
 %% answer that proves the message was assigned (with its integer slot), or
@@ -2643,6 +2660,39 @@ evaluated_entry_has_no_private_keys_test() ->
     },
     ?assertMatch({ok, _}, maybe_evaluate_message(Entry, Opts)),
     ?assertEqual(<<"local">>, receive {source, S1} -> S1 after 5000 -> none end).
+
+%% @doc An outbox message posted to a remote location passes the node's
+%% `on/schedule' hook first, as a delivery that leaves this node, and is not
+%% sent when refused. The refusal is a 402, which the deliverer retries.
+departing_post_passes_hook_test() ->
+    application:ensure_all_started(hb),
+    Self = self(),
+    Hook =
+        #{
+            <<"device">> => #{
+                schedule =>
+                    fun(_, R, _) -> Self ! {hook, R}, {error, #{ <<"status">> => 400 }} end
+            }
+        },
+    Opts = #{ <<"on">> => #{ <<"schedule">> => Hook } },
+    Target = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Signed =
+        hb_message:commit(
+            #{ <<"target">> => Target, <<"from-process">> => <<"sender">>, <<"n">> => <<"1">> },
+            #{ <<"priv-wallet">> => ar_wallet:new() }
+        ),
+    Res = post_signed(undefined, Target, <<"http://127.0.0.1:1/x">>, Signed, Opts),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Res),
+    ?assertEqual(retry, classify(Res, remote, Opts)),
+    receive
+        {hook, R} ->
+            ?assertMatch(
+                #{ <<"source">> := <<"delivery">>, <<"remote">> := true,
+                    <<"from-process">> := <<"sender">>, <<"process">> := Target },
+                R
+            )
+    after 1000 -> error(no_hook)
+    end.
 
 missing_target_memory_test() ->
     ID = hb_util:human_id(crypto:strong_rand_bytes(32)),

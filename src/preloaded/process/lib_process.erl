@@ -18,7 +18,8 @@
     is_pushed/2,
     get_key/3,
     set_keys/3,
-    normalize_changed/3
+    normalize_changed/3,
+    schedule_hook/4
 ]).
 
 %% @doc Returns the process ID of the current process.
@@ -474,3 +475,42 @@ is_pushed(Msg, Opts) when is_map(Msg) ->
         ]
     );
 is_pushed(_, _) -> false.
+
+%% @doc Run the node's `on/schedule' hook on a message that is about to be
+%% assigned by this node's scheduler, or about to leave this node for another
+%% node's scheduler as an outbox delivery. `Source' says where it came from:
+%% `source' (`http', `delivery' or `local'), `from-process' for a delivery,
+%% `remote => true' for a delivery that leaves, and `priv/ip' for a message
+%% that came over HTTP. Returns `true' to go on, or `{error, Refusal}'. With
+%% no handler this is one lookup and builds nothing.
+%%
+%% A refusal always has an error status (403 when the handler gives none),
+%% and a delivery's is 402, which a deliverer retries: a handler can never make
+%% a deliverer drop (400, 413), redirect (307) or finish (200, 409) a message.
+schedule_hook(ProcID, Msg, Source, Opts) ->
+    case hb_hook:find(<<"schedule">>, Opts) of
+        [] -> true;
+        _ ->
+            Priv = maps:get(<<"priv">>, Source, #{}),
+            HookReq =
+                Source#{
+                    <<"body">> => Msg,
+                    <<"process">> => hb_util:human_id(ProcID),
+                    <<"priv">> => Priv#{ <<"hook-caller">> => <<"kernel">> }
+                },
+            case hb_hook:on(<<"schedule">>, HookReq, maps:without(?NODE_KEY_OPTS, Opts)) of
+                {error, Refusal} ->
+                    ?event(scheduling,
+                        {refused_by_schedule_hook, {proc_id, ProcID}, {refusal, Refusal}}),
+                    {error, hook_refusal(maps:get(<<"source">>, Source, <<"local">>), Refusal)};
+                _ -> true
+            end
+    end.
+
+hook_refusal(Source, Body) when not is_map(Body) ->
+    hook_refusal(Source, #{ <<"body">> => Body });
+hook_refusal(<<"delivery">>, Refusal) -> Refusal#{ <<"status">> => 402 };
+hook_refusal(_, Refusal = #{ <<"status">> := Status })
+        when is_integer(Status), Status >= 400, Status =< 599 ->
+    Refusal;
+hook_refusal(_, Refusal) -> Refusal#{ <<"status">> => 403 }.
