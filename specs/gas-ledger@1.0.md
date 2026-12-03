@@ -55,7 +55,7 @@ The desk publishes `prices` (JSON):
   "processes": { "<pid>": 15000 },
   "welcome": { "writes": 100, "per-ip-day": 3, "per-v6-48-day": 10,
                "per-node-hour": 300,
-               "needs-key": { "process": "<pid>", "key": "player-{address}",
+               "needs-key": { "processes": ["<pid>"], "key": "player-{address}",
                               "actions": ["Join"] } },
   "match": { "percent": 100, "cap": 1000000 },
   "surcharge": null,
@@ -161,9 +161,9 @@ The first that covers the whole price:
 3. the welcome grant (class `write` from `http` only): a wallet with no
    deposits and no spending gets `welcome.writes` writes, once, each paid by
    the pool, if
-   - `needs-key` is unset, or that process publishes the key for the wallet,
-     or the write is to that process and its signed `Action` is in
-     `needs-key.actions`;
+   - `needs-key` is unset, or any of its `processes` (1-16: a sharded
+     game's shards) publishes the key for the wallet, or the write is to one
+     of them and its signed `Action` is in `needs-key.actions`;
    - the client IP (given to the hook as `priv/ip`, set from
      `http_trusted_proxies`) has room in `per-ip-day`, its IPv6 /48 in
      `per-v6-48-day`, and the node in `per-node-hour`; no IP, no welcome;

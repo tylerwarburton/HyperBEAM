@@ -1179,32 +1179,37 @@ v6_prefix(IP) ->
     end.
 
 %% @doc Whether the `needs-key' of the welcome grant is published for the
-%% wallet, if there is one.
+%% wallet, if there is one, by any of its processes: a sharded game keeps each
+%% account on exactly one shard, so the key is on one of them.
 has_needed_key(_Ctx, #{ needs_key := undefined }) -> true;
-has_needed_key(Ctx = #{ quote := Quote }, #{ needs_key := {Process, ProcessID, Template, Actions} }) ->
+has_needed_key(Ctx = #{ quote := Quote }, #{ needs_key := {Processes, IDs, Template, Actions} }) ->
     % The write that creates the key (a `Join') may not need it.
     case Quote of
-        #{ class := <<"write">>, target := Process, msg := Msg } when Actions =/= [] ->
-            lists:member(tag(<<"action">>, Msg, #{}), Actions)
-                orelse key_published(Ctx, ProcessID, Template);
-        _ -> key_published(Ctx, ProcessID, Template)
+        #{ class := <<"write">>, target := Target, msg := Msg } when Actions =/= [] ->
+            (lists:member(Target, Processes)
+                andalso lists:member(tag(<<"action">>, Msg, #{}), Actions))
+                orelse key_published(Ctx, IDs, Template);
+        _ -> key_published(Ctx, IDs, Template)
     end.
 
-key_published(#{ i := I, account := Acc, display := Display, opts := Opts }, Process, Template) ->
+key_published(#{ i := I, account := Acc, display := Display, opts := Opts }, IDs, Template) ->
     case lib_gas_ledger:cache_get(I, {needs_key, Acc}) of
         {ok, Found} -> Found;
         not_found ->
             Key = binary:replace(Template, <<"{address}">>, Display, [global]),
+            Keys = lists:usort([Key, string:lowercase(Key)]),
             Found =
-                try lib_process_cache:latest(Process, [], Opts#{ <<"hashpath">> => ignore }) of
-                    {ok, _, State} when is_map(State) ->
-                        lists:any(
-                            fun(K) -> maps:is_key(K, State) end,
-                            lists:usort([Key, string:lowercase(Key)])
-                        );
-                    _ -> false
-                catch _:_ -> false
-                end,
+                lists:any(
+                    fun(Process) ->
+                        try lib_process_cache:latest(Process, [], Opts#{ <<"hashpath">> => ignore }) of
+                            {ok, _, State} when is_map(State) ->
+                                lists:any(fun(K) -> maps:is_key(K, State) end, Keys);
+                            _ -> false
+                        catch _:_ -> false
+                        end
+                    end,
+                    IDs
+                ),
             lib_gas_ledger:cache_put(I, {needs_key, Acc}, Found,
                 case Found of
                     true -> ?NEEDS_KEY_FOUND_MS;
@@ -1439,9 +1444,10 @@ parse_prices(Raw) when is_map(Raw) ->
                 needs_key =>
                     case field(<<"needs-key">>, W, null) of
                         NK when is_map(NK) ->
+                            IDs = [hb_util:bin(P) || P <- as_list(field(<<"processes">>, NK, []))],
                             {
-                                key(field(<<"process">>, NK, <<>>)),
-                                hb_util:bin(field(<<"process">>, NK, <<>>)),
+                                [key(P) || P <- IDs],
+                                IDs,
                                 hb_util:bin(field(<<"key">>, NK, <<>>)),
                                 [hb_util:bin(A) || A <- as_list(field(<<"actions">>, NK, []))]
                             };
@@ -2143,16 +2149,18 @@ welcome_grant_test() ->
         write(write_req(ar_wallet:new(), Target), Opts3)).
 
 %% @doc With `needs-key', a wallet without the published key gets no welcome,
-%% except for a write to the key's process whose action is in `actions'.
+%% except for a write to one of its processes whose action is in `actions'.
+%% The key may be on any of the processes (a sharded game's shards).
 welcome_needs_key_test() ->
     Opts = test_opts(#{}),
     Game = new_id(),
+    Shard2 = new_id(),
     NeedsKey =
         #{ <<"welcome">> =>
             #{ <<"writes">> => 3, <<"per-ip-day">> => 10, <<"per-v6-48-day">> => 10,
                 <<"per-node-hour">> => 300,
                 <<"needs-key">> =>
-                    #{ <<"process">> => Game, <<"key">> => <<"player-{address}">>,
+                    #{ <<"processes">> => [Game, Shard2], <<"key">> => <<"player-{address}">>,
                         <<"actions">> => [<<"Join">>] } } },
     set_desk(Opts, #{}, #{ token(Opts) => 100000 }, NeedsKey),
     Player = ar_wallet:new(),
@@ -2163,10 +2171,13 @@ welcome_needs_key_test() ->
     ?assertEqual({ok, true},
         write(write_req(Player, Game, #{ <<"action">> => <<"Join">> }), Opts)),
     ?assertEqual({ok, true}, write(write_req(Player, Game), Opts)),
-    % A wallet whose key the game publishes qualifies for any write.
+    % A `Join' to the second process is welcomed too.
+    ?assertEqual({ok, true},
+        write(write_req(ar_wallet:new(), Shard2, #{ <<"action">> => <<"Join">> }), Opts)),
+    % A wallet whose key either process publishes qualifies for any write.
     Known = ar_wallet:new(),
     {ok, _} =
-        lib_process_cache:write(Game, 1,
+        lib_process_cache:write(Shard2, 1,
             #{ <<"player-", (address(Known))/binary>> => <<"{}">> }, Opts),
     ?assertEqual({ok, true}, write(write_req(Known, new_id()), Opts)).
 
@@ -2775,7 +2786,7 @@ ambiguous_tags_match_no_rule_test() ->
             #{ <<"writes">> => 3, <<"per-ip-day">> => 10, <<"per-v6-48-day">> => 10,
                 <<"per-node-hour">> => 300,
                 <<"needs-key">> =>
-                    #{ <<"process">> => Game, <<"key">> => <<"player-{address}">>,
+                    #{ <<"processes">> => [Game], <<"key">> => <<"player-{address}">>,
                         <<"actions">> => [<<"Join">>] } } }),
     publish_balance(Opts, Token, Rich, 1000000),
     TopUp =
