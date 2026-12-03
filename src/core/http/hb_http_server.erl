@@ -1141,6 +1141,10 @@ resolve_request(Path, Singleton, NodeMsg) ->
                 _ ->
                     case direct_schedule(RequestPath, Singleton, Request, ResolveOpts) of
                         {ok, _} = Scheduled -> Scheduled;
+                        % Refused by the scheduler's own door or the
+                        % `on/schedule' hook: the generic path would run both
+                        % again and refuse the same message a second time.
+                        {error, _} = Refused -> Refused;
                         _ -> hb_ao:resolve_many(PreProcessedMsgs, ResolveOpts)
                     end
             end,
