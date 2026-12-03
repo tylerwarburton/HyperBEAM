@@ -22,6 +22,9 @@
 -export([tx/3, raw/3, chunk/3, block/3, current/3, status/3, price/3, tx_anchor/3]).
 -export([pending/3, block_heights/3, blocks/3, block_index/3]).
 -export([post_tx_header/2, post_tx/3, post_tx/4, post_chunk/2]).
+%% The fields of an Arweave chunk upload (`POST /chunk').
+-define(CHUNK_UPLOAD_FIELDS,
+    [<<"chunk">>, <<"data_path">>, <<"offset">>, <<"data_size">>, <<"data_root">>]).
 %%% Helper functions for `dev_arweave_data'
 -export([request/3, request/4]).
 -include("include/hb.hrl").
@@ -511,16 +514,21 @@ chunk(Base, Request, Opts) ->
         <<"GET">> -> dev_arweave_data:get_chunk(Base, Request, Opts)
     end.
 
-%% @doc Post a single chunk to the Arweave node, via its JSON encoding
+%% @doc Post a single chunk through the `/arweave/chunk' route: to every node
+%% that syncs the tip, as the JSON an Arweave node parses (the route's
+%% `json@1.0' codec), as `post_tx_header' sends `/tx'. Not to the `gateway':
+%% `arweave.net' answers HyperBEAM's request with 400 (2026-12-03), and one
+%% gateway is not the several peers a new chunk has to reach. Only the chunk's
+%% own fields are sent, never the request's `path' or `method'.
 post_chunk(_Base, Request, Opts) ->
     post_chunk(Request, Opts).
 post_chunk(Request, Opts) ->
-    hb_http:post(
-        hb_opts:get(gateway, not_found, Opts),
-        #{
-            <<"path">> => <<"/chunk">>,
-            <<"body">> => hb_json:encode(Request)
-        },
+    Chunk = maps:with(?CHUNK_UPLOAD_FIELDS, Request),
+    request(
+        <<"POST">>,
+        <<"/chunk">>,
+        Chunk,
+        [{offset, maps:get(<<"offset">>, Chunk, unknown)}],
         Opts
     ).
 
@@ -940,7 +948,8 @@ to_message(Path, Method, {failure, Response}, LogExtra, _Req, _Opts) when is_map
 to_message(Path, Method, {failure, _Response}, LogExtra, _Req, _Opts) ->
     event_request(Path, Method, server_error, LogExtra),
     {error, server_error};
-to_message(Path = <<"/tx">>, <<"POST">>, {ok, Response}, LogExtra, _Req, _Opts) ->
+to_message(Path, <<"POST">>, {ok, Response}, LogExtra, _Req, _Opts)
+        when Path =:= <<"/tx">>; Path =:= <<"/chunk">> ->
     Status = maps:get(<<"status">>, Response, 200),
     event_request(Path, <<"POST">>, Status, LogExtra),
     {ok, Response};
@@ -1412,7 +1421,10 @@ post_ans104_message_test_parallel() ->
         <<"port">> => Port,
         <<"bundler-ans104">> => iolist_to_binary(
             io_lib:format("http://localhost:~p/", [Port])
-        )
+        ),
+        % Its own bundler takes the item over HTTP: a node names who it
+        % bundles for (`dev_bundler).
+        <<"bundler-accept">> => <<"anyone">>
     },
     Server = hb_http_server:start_node(ServerOpts),
     %% For some reason if we wait 1500ms before the request this test doesn't fail
@@ -1606,6 +1618,71 @@ post_tx_json_payload(ClientOpts) ->
     TX = hb_message:convert(Msg, <<"tx@1.0">>, <<"structured@1.0">>, ClientOpts),
     JSON = ar_tx:tx_to_json_struct(TX#tx{ data = <<>> }),
     hb_json:encode(JSON).
+
+%% @doc A chunk goes to every node the `/arweave/chunk' route names, as the
+%% chunk's own fields in JSON, and never to the `gateway'.
+post_chunk_uses_route_test() ->
+    {ok, Gateway, GatewayHandle} =
+        hb_mock_server:start([{"/chunk", gateway_chunk, {400, <<"no">>}}]),
+    {ok, Node1, Handle1} = hb_mock_server:start([{"/chunk", chunk, {200, <<"OK">>}}]),
+    {ok, Node2, Handle2} = hb_mock_server:start([{"/chunk", chunk, {200, <<"OK">>}}]),
+    Peer =
+        fun(Node) ->
+            #{
+                <<"match">> => <<"^/arweave">>,
+                <<"with">> => Node,
+                <<"opts">> =>
+                    #{ <<"http-client">> => httpc, <<"http-codec">> => <<"json@1.0">> }
+            }
+        end,
+    Opts = #{
+        <<"store">> => [hb_test_utils:test_store()],
+        <<"gateway">> => Gateway,
+        <<"routes">> =>
+            [
+                #{
+                    <<"template">> =>
+                        #{ <<"path">> => <<"^/arweave/chunk">>, <<"method">> => <<"POST">> },
+                    <<"nodes">> => [Peer(Node1), Peer(Node2)],
+                    <<"parallel">> => true,
+                    <<"responses">> => 2,
+                    <<"stop-after">> => false,
+                    <<"admissible-status">> => 200
+                }
+            ]
+    },
+    Chunk = #{
+        <<"chunk">> => hb_util:encode(<<"data">>),
+        <<"data_path">> => hb_util:encode(<<"path">>),
+        <<"offset">> => <<"3">>,
+        <<"data_size">> => <<"4">>,
+        <<"data_root">> => hb_util:encode(<<0:256>>)
+    },
+    try
+        ?assertMatch(
+            {ok, #{ <<"status">> := 200 }},
+            post_chunk(
+                Chunk#{ <<"path">> => <<"chunk">>, <<"method">> => <<"POST">> },
+                Opts
+            )
+        ),
+        lists:foreach(
+            fun(Handle) ->
+                [Posted] = hb_mock_server:get_requests(chunk, 1, Handle),
+                % The route's `json@1.0' codec also writes `method', which an
+                % Arweave node ignores; `path' never reaches the body.
+                Body = hb_json:decode(maps:get(<<"body">>, Posted)),
+                ?assertEqual(Chunk, maps:with(maps:keys(Chunk), Body)),
+                ?assertNot(maps:is_key(<<"path">>, Body))
+            end,
+            [Handle1, Handle2]
+        ),
+        ?assertEqual([], hb_mock_server:get_requests(GatewayHandle, gateway_chunk))
+    after
+        hb_mock_server:stop(GatewayHandle),
+        hb_mock_server:stop(Handle1),
+        hb_mock_server:stop(Handle2)
+    end.
 
 post_tx_json_request(Server, ClientOpts) ->
     Serialized = post_tx_json_payload(ClientOpts),
