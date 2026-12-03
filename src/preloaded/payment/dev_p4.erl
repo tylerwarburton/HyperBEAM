@@ -87,7 +87,6 @@ admit_request(State, Raw, NodeMsg) ->
         {true, true} ->
             PricingMsg = State#{ <<"device">> => PricingDevice },
             LedgerMsg = State#{ <<"device">> => LedgerDevice },
-            Signers = payers(Request, NodeMsg),
             PricingReq = #{
                 <<"path">> => <<"estimate">>,
                 <<"request">> => Request,
@@ -107,84 +106,19 @@ admit_request(State, Raw, NodeMsg) ->
                     % The device has estimated the cost of the request to be
                     % zero, so we proceed.
                     {ok, Raw#{ <<"body">> => Messages }};
-                {ok, _} when length(Signers) > 1 ->
-                    % The request has multiple signers, so there is no single
-                    % account to charge. We don't proceed.
-                    {error, #{
-                        <<"status">> => 422,
-                        <<"body">> =>
-                            <<"Cannot charge a request with multiple signers.">>
-                    }};
                 {ok, Price} ->
-                    % The device has estimated the cost of the request. We check
-                    % the user's balance to see if they have enough funds to
-                    % service the request.
-                    BalanceReq = #{
-                        <<"path">> => <<"balance">>,
-                        <<"target">> =>
-                            case Signers of
-                                [Signer] -> Signer;
-                                [] -> <<"unknown">>
-                            end,
-                        <<"request">> => Request
-                    },
-                    LedgerReq = ledger_request(LedgerDevice, BalanceReq),
-                    ?event(payment, {p4_pre_pricing_estimate, Price}),
-                    case hb_ao:resolve(LedgerMsg, LedgerReq, NodeMsg) of
-                        {ok, Sufficient} when
-                                Sufficient =:= true orelse
-                                Sufficient =:= <<"infinity">> ->
-                            % The ledger device has confirmed that the user has
-                            % enough funds for the request, so we proceed.
-                            ?event(payment,
-                                {p4_pre_ledger_response,
-                                    {balance_check, guaranteed}
-                                }
-                            ),
-                            {ok, Raw#{ <<"body">> => Messages }};
-                        {ok, Balance} when Balance >= Price ->
-                            % The user has enough funds to service the request,
-                            % so we proceed.
-                            ?event(payment,
-                                {p4_pre_ledger_response,
-                                    {balance_check, sufficient}
-                                }
-                            ),
-                            {ok, Raw#{ <<"body">> => Messages }};
-                        {ok, Balance} ->
-                            % The user does not have enough funds to service
-                            % the request, so we don't proceed.
-                            ?event(payment,
-                                {insufficient_funds,
-                                    {balance, Balance},
-                                    {price, Price}
-                                }
-                            ),
-                            {error, #{
-                                <<"status">> => 402,
-                                <<"body">> => <<"Insufficient funds">>,
-                                <<"price">> => Price,
-                                <<"balance">> => Balance
-                            }};
-                        {error, Error} ->
-                            % The ledger device is unable to process the request,
-                            % so we don't proceed.
-                            ?event(payment,
-                                {pre_ledger_validation,
-                                    {error, Error},
-                                    {base, LedgerMsg},
-                                    {req, LedgerReq}
-                                }
-                            ),
-                            {error, #{
-                                <<"status">> => 500,
-                                <<"body">> => <<"Error checking ledger balance.">>
-                            }}
-                    end;
+                    % Only a priced request needs its payers. They are
+                    % verified once, here, and handed on with the request in
+                    % `priv/p4-payers' to the ledger and to the response
+                    % hook, which no HTTP request can set.
+                    Signers = payers(Request, NodeMsg),
+                    Paying = hb_private:set(Request, <<"p4-payers">>, Signers, NodeMsg),
+                    admit_priced(Price, Signers, Paying, Raw, Messages, LedgerMsg,
+                        LedgerDevice, NodeMsg);
                 {ErrType, Err} ->
                     % The device is unable to estimate the cost of the request,
                     % so we don't proceed.
-                    ?event({p4_pricing_error, {type, ErrType}}),
+                    ?event({p4_pricing_error, {type, ErrType}, {error, Err}}),
                     {error,
                         #{
                             <<"type">> => ErrType,
@@ -193,6 +127,59 @@ admit_request(State, Raw, NodeMsg) ->
                         }
                     }
             end
+    end.
+
+%% A request with several signers has no single account to charge, and is
+%% refused. Otherwise the ledger is asked whether its signer can pay.
+admit_priced(_Price, [_, _ | _], _Request, _Raw, _Messages, _LedgerMsg, _LedgerDevice, _NodeMsg) ->
+    {error, #{
+        <<"status">> => 422,
+        <<"body">> => <<"Cannot charge a request with multiple signers.">>
+    }};
+admit_priced(Price, Signers, Request, Raw, Messages, LedgerMsg, LedgerDevice, NodeMsg) ->
+    % We check the user's balance to see if they have enough funds to service
+    % the request.
+    BalanceReq = #{
+        <<"path">> => <<"balance">>,
+        <<"target">> =>
+            case Signers of
+                [Signer] -> Signer;
+                [] -> <<"unknown">>
+            end,
+        <<"request">> => Request
+    },
+    LedgerReq = ledger_request(LedgerDevice, BalanceReq),
+    ?event(payment, {p4_pre_pricing_estimate, Price}),
+    Admitted = {ok, Raw#{ <<"body">> => Messages, <<"request">> => Request }},
+    case hb_ao:resolve(LedgerMsg, LedgerReq, NodeMsg) of
+        {ok, Sufficient} when Sufficient =:= true orelse Sufficient =:= <<"infinity">> ->
+            % The ledger device has confirmed that the user has enough funds
+            % for the request, so we proceed.
+            ?event(payment, {p4_pre_ledger_response, {balance_check, guaranteed}}),
+            Admitted;
+        {ok, Balance} when Balance >= Price ->
+            % The user has enough funds to service the request, so we proceed.
+            ?event(payment, {p4_pre_ledger_response, {balance_check, sufficient}}),
+            Admitted;
+        {ok, Balance} ->
+            % The user does not have enough funds to service the request, so
+            % we don't proceed.
+            ?event(payment, {insufficient_funds, {balance, Balance}, {price, Price}}),
+            {error, #{
+                <<"status">> => 402,
+                <<"body">> => <<"Insufficient funds">>,
+                <<"price">> => Price,
+                <<"balance">> => Balance
+            }};
+        {error, Error} ->
+            % The ledger device is unable to process the request, so we don't
+            % proceed.
+            ?event(payment,
+                {pre_ledger_validation, {error, Error}, {base, LedgerMsg}, {req, LedgerReq}}),
+            {error, #{
+                <<"status">> => 500,
+                <<"body">> => <<"Error checking ledger balance.">>
+            }}
     end.
 
 %% @doc Postprocess the request after it has been fulfilled. Only the node's
@@ -267,7 +254,7 @@ charge_response(State, RawResponse, NodeMsg) ->
                                 <<"path">> => <<"charge">>,
                                 <<"quantity">> => Price,
                                 <<"account">> =>
-                                    case payers(Request, NodeMsg) of
+                                    case request_payers(Request, NodeMsg) of
                                         [Signer] -> Signer;
                                         Multiple -> Multiple
                                     end,
@@ -397,6 +384,14 @@ payers(Request, NodeMsg) when is_map(Request) ->
     ];
 payers(_Request, _NodeMsg) ->
     [].
+
+%% @doc The payers of a request this p4 admitted: verified once, by the
+%% request hook, and carried in `priv/p4-payers'.
+request_payers(Request, NodeMsg) ->
+    case hb_private:get(<<"p4-payers">>, Request, not_found, NodeMsg) of
+        Payers when is_list(Payers) -> Payers;
+        _ -> payers(Request, NodeMsg)
+    end.
 
 verifies(Msg, Signer, NodeMsg) ->
     try hb_message:verify(Msg, [Signer], NodeMsg) =:= true
@@ -1061,3 +1056,39 @@ charge_signed_only_for_remote_ledgers_test() ->
         end,
     ?assertEqual({<<"kernel">>, []}, Charge(#{})),
     ?assertMatch({none, [_]}, Charge(#{ <<"charge-commit">> => true })).
+
+%% @doc p4 finds a priced request's payers once, and hands them on in
+%% `priv/p4-payers' to the ledger's balance check and to its charge.
+payers_handed_on_test() ->
+    Parent = self(),
+    Wallet = ar_wallet:new(),
+    Payers = fun(Req, Opts) -> hb_private:get(<<"p4-payers">>, hb_maps:get(<<"request">>, Req, #{}, Opts), none, Opts) end,
+    Device =
+        #{
+            <<"estimate">> => fun(_, _, _) -> {ok, 1} end,
+            <<"balance">> =>
+                fun(_, Req, Opts) -> Parent ! {balance, Payers(Req, Opts)}, {ok, true} end,
+            <<"charge">> =>
+                fun(_, Req, Opts) -> Parent ! {charge, Payers(Req, Opts)}, {ok, true} end
+        },
+    Processor =
+        #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => Device,
+            <<"pricing-device">> => Device
+        },
+    Node = hb_http_server:start_node(
+        #{ <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor } }
+    ),
+    {ok, _} =
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{ <<"path">> => <<"//greeting">>, <<"greeting">> => <<"hi">> },
+                #{ <<"priv-wallet">> => Wallet }
+            ),
+            #{}
+        ),
+    Expected = [hb_test_utils:committer(Wallet)],
+    receive {balance, B} -> ?assertEqual(Expected, B) after 2000 -> ?assert(false) end,
+    receive {charge, C} -> ?assertEqual(Expected, C) after 2000 -> ?assert(false) end.
