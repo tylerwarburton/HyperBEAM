@@ -893,9 +893,14 @@ bundle(Serialized, Opts) ->
     end.
 
 %% The options the node's bundler runs under: the node's own wallet signs and
-%% pays for each L1 bundle, not the scheduler key that signs the items.
+%% pays for each L1 bundle (unless `bundler-key-location' names another),
+%% not the scheduler key that signs the items. The wallet leaves
+%% `bundler-wallet': under a key of its own it reached the bundler's requests,
+%% whose views of the options crashed on its key bytes (2026-12-03).
 bundler_opts(Opts) ->
-    Opts#{ <<"priv-wallet">> => maps:get(<<"bundler-wallet">>, Opts) }.
+    (maps:remove(<<"bundler-wallet">>, Opts))#{
+        <<"priv-wallet">> => maps:get(<<"bundler-wallet">>, Opts)
+    }.
 
 %% The module of this node's `bundler@1.0': a device of its own, reached by
 %% its reference, never by its source module's name.
@@ -1739,6 +1744,13 @@ flush_headers() ->
 
 %% @doc `~bundler@1.0' names this node's own bundler; any URL is posted to
 %% whole; with neither, the `bundler-ans104' node's `/tx'.
+%% @doc The bundler is handed the wallet as `priv-wallet' only.
+bundler_opts_test() ->
+    W = ar_wallet:new(),
+    BOpts = bundler_opts(#{ <<"bundler-wallet">> => W, <<"priv-wallet">> => other }),
+    ?assertEqual(W, maps:get(<<"priv-wallet">>, BOpts)),
+    ?assertNot(maps:is_key(<<"bundler-wallet">>, BOpts)).
+
 upload_target_test() ->
     ?assertEqual(self, upload_target(#{ <<"scheduler-upload-url">> => <<"~bundler@1.0">> })),
     ?assertEqual("https://upload.ardrive.io/v1/tx", upload_target(
