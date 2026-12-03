@@ -472,7 +472,11 @@ direct(ProcID, Req, Opts) ->
                 true ->
                     case hb_message:with_only_committed(ToSched, Opts) of
                         {ok, OnlyCommitted} ->
-                            post_local_schedule(ProcID, PID, OnlyCommitted, Req, Opts);
+                            % Only HTTP ingress calls this: the hook sees an
+                            % `http' source and the caller's IP
+                            % (`schedule_source/2').
+                            SchedReq = hb_private:set(Req, <<"http-request">>, Req, Opts),
+                            post_local_schedule(ProcID, PID, OnlyCommitted, SchedReq, Opts);
                         {error, _} -> {ok, miss}
                     end
             end;
