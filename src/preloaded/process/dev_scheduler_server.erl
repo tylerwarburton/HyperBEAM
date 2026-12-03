@@ -241,8 +241,10 @@ commitment_wallets(ProcMsg, Opts) ->
         dev_scheduler:parse_schedulers(SchedulerVal)
     ).
 
+%% The node's identities, its own wallet among them (`hb_opts:identities/1'),
+%% beside the caller's.
 with_node_identities(Opts) ->
-    Node = hb_opts:get(identities, #{}, hb_http_server:get_opts(Opts)),
+    Node = hb_opts:identities(hb_http_server:get_opts(Opts)),
     Opts#{ <<"identities">> => maps:merge(Node, hb_opts:get(identities, #{}, Opts)) }.
 
 %% @doc Returns the commitment specification which should be used to commit
@@ -1351,6 +1353,18 @@ named_key_only_test_() ->
                 hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => 1 }, Opts)),
             {ok, Stored} = dev_scheduler_cache:read(ProcID, slot_of(A), Opts),
             assert_signed_by_scheduler(Stored, Opts),
+            % A process that names the node's own key, woken with another.
+            NodeAddr = hb_util:human_id(hb_opts:address(Opts)),
+            Own = hb_message:commit(#{
+                <<"device">> => <<"process@1.0">>, <<"type">> => <<"Process">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"scheduler-location">> => NodeAddr,
+                <<"test-random-seed">> => rand:uniform(1 bsl 40) }, Opts),
+            OwnID = hb_util:human_id(hb_message:id(Own, all, Opts)),
+            B = schedule(start(OwnID, Own, Woken),
+                hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => 2 }, Opts)),
+            {ok, OwnStored} = dev_scheduler_cache:read(OwnID, slot_of(B), Opts),
+            ?assert(hb_message:verify(OwnStored, [NodeAddr], Opts)),
             Unheld = dedupe_proc(Opts),
             UnheldID = hb_util:human_id(hb_message:id(Unheld, all, Opts)),
             ?assertThrow(scheduler_holds_no_named_key,
