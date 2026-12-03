@@ -26,6 +26,7 @@
 -export([desk_get/3, desk_replace/2, usage_add/5]).
 -export([cache_get/2, cache_put/3, cache_insert_new/3, cache_delete/2]).
 -include("include/hb.hrl").
+-include_lib("eunit/include/eunit.hrl").
 
 %% How often dirty rows are written to the store, and the desk is read.
 -define(FLUSH_MS, 1000).
@@ -193,6 +194,9 @@ load(#{ rows := Rows, store := Store, prefix := Prefix, durable := Durable }, Op
         _ -> 0
     end.
 
+%% A row's dirty mark is cleared before the row is read, so that a change
+%% after the read marks it again, and is put back if the write does not
+%% succeed: a row is never unmarked until the store has it.
 do_flush(I = #{ dirty := Dirty, rows := Rows, store := Store, prefix := Prefix }, Opts) ->
     case ets:select(Dirty, [{{'$1'}, [], ['$1']}], ?FLUSH_BATCH) of
         '$end_of_table' -> ok;
@@ -200,8 +204,6 @@ do_flush(I = #{ dirty := Dirty, rows := Rows, store := Store, prefix := Prefix }
             Writes =
                 lists:foldl(
                     fun(Key, Acc) ->
-                        % Unmark before reading: a change after the read marks
-                        % the row again, for the next flush.
                         ets:delete(Dirty, Key),
                         case ets:lookup(Rows, Key) of
                             [Row] -> Acc#{ path(Prefix, Key) => term_to_binary(Row) };
@@ -211,13 +213,16 @@ do_flush(I = #{ dirty := Dirty, rows := Rows, store := Store, prefix := Prefix }
                     #{},
                     Keys
                 ),
-            case map_size(Writes) of
-                0 -> ok;
-                _ -> hb_store:write(Store, Writes, Opts)
-            end,
-            case length(Keys) >= ?FLUSH_BATCH of
-                true -> do_flush(I, Opts);
-                false -> ok
+            Written =
+                map_size(Writes) == 0 orelse
+                    (catch hb_store:write(Store, Writes, Opts)) == ok,
+            case {Written, length(Keys) >= ?FLUSH_BATCH} of
+                {false, _} ->
+                    ets:insert(Dirty, [{K} || K <- Keys]),
+                    ?event(warning, {gas_ledger_flush_failed, {rows, length(Keys)}}),
+                    {error, write_failed};
+                {true, true} -> do_flush(I, Opts);
+                {true, false} -> ok
             end
     end.
 
@@ -356,3 +361,28 @@ cache_insert_new(#{ cache := Cache }, Key, Value) ->
 cache_delete(#{ cache := Cache }, Key) ->
     ets:delete(Cache, Key),
     ok.
+
+%%% Tests
+
+%% @doc A flush whose write fails keeps its rows dirty, and the next flush
+%% writes them: a row is never lost because one write failed.
+failed_flush_is_retried_test() ->
+    Table = fun(Type) -> ets:new(gas_ledger_test, [Type, public]) end,
+    Good = hb_test_utils:test_store(hb_store_lmdb),
+    I = #{
+        rows => Table(set),
+        dirty => Table(set),
+        durable => fun(_) -> true end,
+        store => #{ <<"store-module">> => no_such_store },
+        prefix => <<"gas-ledger/test/r">>
+    },
+    true = add_upto(I, {real, spent, <<"a">>, <<"t">>}, 50, 100),
+    ok = put(I, {real, matched_once, <<"a">>}, 7),
+    ?assertMatch({error, _}, do_flush(I, #{})),
+    ?assertEqual(2, ets:info(maps:get(dirty, I), size)),
+    ?assertEqual(ok, do_flush(I#{ store => Good }, #{})),
+    ?assertEqual(0, ets:info(maps:get(dirty, I), size)),
+    Loaded = I#{ rows => Table(set), store => Good },
+    ?assertEqual(2, load(Loaded, #{})),
+    ?assertEqual(50, get(Loaded, {real, spent, <<"a">>, <<"t">>}, 0)),
+    ?assertEqual(7, get(Loaded, {real, matched_once, <<"a">>}, 0)).
