@@ -36,8 +36,8 @@
 %%% `item' key, each signer named on `bundler-accept'. An item is taken once:
 %%% one the bundler already holds (queued, or in a bundle still seeding) is
 %%% answered as taken and not queued again, so a sender that re-posts, or
-%%% falls back here, never pays twice. `bundler-accept-daily-bytes' (address
-%%% to bytes) caps a signer's bundled bytes per UTC day; past it the bundler
+%%% falls back here, never pays twice. `bundler-accept-daily-bytes' (a list of
+%%% `{"address", "bytes"}') caps a signer's bundled bytes per UTC day; past it the bundler
 %%% answers 402, as an unfunded bundler does, and the sender's uploader goes
 %%% to its next target. The `spend' key reports each signer's bytes for the
 %%% day, local items included, with its allowance.
@@ -202,15 +202,48 @@ signer(Item, Opts) ->
         [] -> <<"unknown">>
     end.
 
-%% @doc A signer's daily allowance in bundled bytes, from
-%% `bundler-accept-daily-bytes' (address to bytes), or `none'. It only
-%% limits: a signer is taken over HTTP only when on `bundler-accept'.
+%% @doc A signer's daily allowance in bundled bytes, `none' when it has none,
+%% or `{error, invalid_daily_caps}'. `bundler-accept-daily-bytes' is a list
+%% of `{"address": A, "bytes": N}'. It only limits: a signer is taken over
+%% HTTP only when on `bundler-accept'. A node lowercases the keys of a config
+%% map, so an allowance keyed by address would never match and its signer
+%% would go uncapped: any other shape refuses every item until it is fixed.
 daily_cap(Signer, Opts) ->
-    Caps = hb_opts:get(bundler_accept_daily_bytes, #{}, Opts),
-    case [ hb_util:int(V) || {K, V} <- maps:to_list(Caps),
-            {ok, A} <- [hb_committer:address(hb_util:bin(K))], A =:= Signer ] of
-        [Cap | _] -> Cap;
-        [] -> none
+    case daily_caps(Opts) of
+        {ok, Caps} -> maps:get(Signer, Caps, none);
+        Error -> Error
+    end.
+
+daily_caps(Opts) ->
+    Entries =
+        case hb_opts:get(bundler_accept_daily_bytes, [], Opts) of
+            L when is_list(L) -> L;
+            M when is_map(M) ->
+                % A list loaded as a message: keys 1..N, and nothing else.
+                Keys = maps:keys(maps:without([<<"ao-types">>, <<"commitments">>], M)),
+                case lists:all(fun(K) -> is_integer(catch hb_util:int(K)) end, Keys) of
+                    true -> hb_util:message_to_ordered_list(M);
+                    false -> invalid
+                end;
+            _ -> invalid
+        end,
+    Caps =
+        case Entries of
+            invalid -> invalid;
+            _ ->
+                [ case E of
+                      #{ <<"address">> := A, <<"bytes">> := N } when ?IS_ID(A) ->
+                          case catch hb_util:int(N) of
+                              Int when is_integer(Int), Int >= 0 -> {hb_util:bin(A), Int};
+                              _ -> invalid
+                          end;
+                      _ -> invalid
+                  end
+                || E <- Entries ]
+        end,
+    case Caps =:= invalid orelse lists:member(invalid, Caps) of
+        true -> {error, invalid_daily_caps};
+        false -> {ok, maps:from_list(Caps)}
     end.
 
 %% Count `Size' bytes against `Signer' for today, or say it would pass the
@@ -220,18 +253,22 @@ daily_cap(Signer, Opts) ->
 %% cannot be read or written refuses a capped signer (its allowance cannot
 %% be checked) and only logs for one without a cap.
 reserve(Signer, Size, Opts) ->
-    Cap = daily_cap(Signer, Opts),
-    Ref = make_ref(),
-    spend_counter(Opts) ! {reserve, Signer, Size, Cap, self(), Ref},
-    Result =
-        receive {reserved, Ref, R} -> R
-        after 10000 -> {error, reserve_timeout}
-        end,
-    case {Result, Cap} of
-        {{error, Reason}, none} ->
-            ?event(warning, {bundler_spend_not_counted, {signer, Signer}, {reason, Reason}}),
-            ok;
-        _ -> Result
+    case daily_cap(Signer, Opts) of
+        {error, Reason} -> {error, Reason};
+        Cap ->
+            Ref = make_ref(),
+            spend_counter(Opts) ! {reserve, Signer, Size, Cap, self(), Ref},
+            Result =
+                receive {reserved, Ref, R} -> R
+                after 10000 -> {error, reserve_timeout}
+                end,
+            case {Result, Cap} of
+                {{error, Reason}, none} ->
+                    ?event(warning,
+                        {bundler_spend_not_counted, {signer, Signer}, {reason, Reason}}),
+                    ok;
+                _ -> Result
+            end
     end.
 
 spend_counter(Opts) ->
@@ -274,6 +311,7 @@ spend(_Base, Req, Opts) ->
         [ maps:merge(#{ <<"signer">> => Signer, <<"bytes">> => Bytes },
             case daily_cap(Signer, Opts) of
                 none -> #{};
+                {error, _} -> #{ <<"daily-cap">> => <<"invalid">> };
                 Cap -> #{ <<"daily-cap">> => Cap }
             end)
         || {Signer, Bytes} <- dev_bundler_cache:spent(Day, Opts) ],
@@ -1016,6 +1054,24 @@ bundler_key_location_test() ->
         Signer(Caller#{ <<"bundler-key-location">> => list_to_binary(File) })),
     ?assertError(_, server_opts(Caller#{ <<"bundler-key-location">> => <<"/nonexistent/bundler.json">> })),
     file:delete(File).
+
+%% @doc Allowances are a list of address and bytes. A map keyed by address
+%% (whose keys a node lowercases), or any malformed entry, is an error, never
+%% an uncapped signer; a list loaded as a numbered message reads as the list.
+daily_caps_test() ->
+    A = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Cap = fun(V) -> daily_cap(A, #{ <<"bundler-accept-daily-bytes">> => V }) end,
+    ?assertEqual(none, daily_cap(A, #{})),
+    ?assertEqual(none, Cap([])),
+    ?assertEqual(3000, Cap([#{ <<"address">> => A, <<"bytes">> => 3000 }])),
+    ?assertEqual(3000, Cap(#{ <<"1">> => #{ <<"address">> => A, <<"bytes">> => <<"3000">> } })),
+    ?assertEqual(none, Cap([#{ <<"address">> => hb_util:human_id(crypto:strong_rand_bytes(32)), <<"bytes">> => 1 }])),
+    ?assertEqual({error, invalid_daily_caps}, Cap(#{ string:lowercase(A) => 3000 })),
+    ?assertEqual({error, invalid_daily_caps}, Cap([#{ <<"address">> => A, <<"bytes">> => -1 }])),
+    ?assertEqual({error, invalid_daily_caps}, Cap([#{ <<"address">> => <<"short">>, <<"bytes">> => 1 }])),
+    % Refused before anything is counted.
+    ?assertEqual({error, invalid_daily_caps},
+        reserve(A, 10, #{ <<"bundler-accept-daily-bytes">> => #{ A => 3000 } })).
 
 %% @doc `queue_local' skips `bundler-accept': it must never be a key a
 %% request can reach. Only `tx' and `item' are.
