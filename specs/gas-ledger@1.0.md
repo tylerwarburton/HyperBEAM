@@ -108,7 +108,25 @@ chose the process pays, or nobody can and it is refused. ANS-104 items sign
 Nothing non-exempt is free because nobody can be named: in `enforce`, an
 assignment with no single payer (as above) is refused, which also refuses a spawn whose
 definition does not have exactly one private-key signer. Deliveries from
-processes in `gas_exempt_processes` are exempt.
+processes in `gas_exempt_processes` are exempt, and so are deliveries from
+every process a launchpad in `gas_exempt_spawners` has registered.
+
+**Launchpad spawns.** Yap and Rugless launches are spawned by the browser
+with a throwaway key that never holds funds, then registered with the
+launchpad, which reads the spawn message itself and lists it only when its
+code is the reference code. The device trusts that list and nothing else: on
+its two-second tick it reads each listed launchpad's newest published state
+from the node's in-memory view (`hb_process_view:held/1`; never computed,
+loaded or waited for) and indexes the `id` (and a launch's `pair`) of every
+row of its `daos-<n>` and `launches-<n>` buckets as a durable row. The hook
+then decides a delivery with one ETS lookup per listed launchpad, keyed by
+the `from-process` the node's own deliverer stamped. A tag naming a
+launchpad, on a spawn or on a message, counts for nothing; a launchpad the
+view has not seen since the node started adds nothing new. Only the
+registered process's own deliveries are free: a message anyone sends it is
+charged to its signer as before, so a launched process sends only when a
+paid input makes it (the reference code has no cron). A launch the launchpad
+does not publish yet (Rugless `opening`) is not exempt until it does.
 
 **Reads are charged by p4.** p4 prices a request through `estimate`/`price`:
 
@@ -231,6 +249,7 @@ are separate rows, so switching to `enforce` starts from the real ledger.
 | `gas_desk` | the desk's process ID on this node |
 | `gas_exempt_signers` | signers whose messages are free: the operator, the node itself, peer node wallets |
 | `gas_exempt_processes` | processes whose deliveries are free |
+| `gas_exempt_spawners` | launchpad processes: deliveries from every process one has registered are free |
 | `gas_node_name` | the instance name: state and store prefix. One instance per name per VM. |
 | `gas_store` | the store for the write-behind (default: the node's `store`) |
 
@@ -268,6 +287,7 @@ node logs a `warning` once.
   "gas_desk": "<gas desk pid on this node>",
   "gas_exempt_signers": ["<operator address>", "<this node's address>", "<each peer node's address>"],
   "gas_exempt_processes": ["<every process we run on this node, incl. the PUSD lane>"],
+  "gas_exempt_spawners": ["<the Yap launchpad>", "<the Rugless launchpad>"],
   "http_trusted_proxies": ["127.0.0.1"]
 }
 ```

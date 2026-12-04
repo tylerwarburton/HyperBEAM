@@ -361,15 +361,14 @@ assignment_id(_, Msg, Opts) -> hb_message:id(Msg, signed, Opts).
 
 %% @doc Who pays for an assignment: `exempt', `undefined' (nobody can be
 %% named), or `{Display, Key}'. A delivery is paid by the owner of the
-%% process that sent it (deliveries from `gas_exempt_processes' are exempt);
-%% anything else by the private-key signer of the message itself. A message
-%% signed by the node or an exempt signer is exempt.
+%% process that sent it (deliveries from an exempt sender are exempt,
+%% `exempt_sender/3'); anything else by the private-key signer of the message
+%% itself. A message signed by the node or an exempt signer is exempt.
 assignment_payer(I, <<"delivery">>, Req, _Msg, Opts) ->
     case hb_maps:get(<<"from-process">>, Req, undefined, Opts) of
         undefined -> undefined;
         From ->
-            Exempt = [key(P) || P <- hb_opts:get(gas_exempt_processes, [], Opts)],
-            case lists:member(key(From), Exempt) of
+            case exempt_sender(I, From, Opts) of
                 true -> exempt;
                 false -> one_payer(owner_signers(I, hb_util:bin(From), Opts), Opts)
             end
@@ -460,6 +459,90 @@ one_payer(Signers, Opts) ->
                 _ -> undefined
             end
     end.
+
+%% @doc Whether a process's deliveries are free: it is in
+%% `gas_exempt_processes', or a launchpad in `gas_exempt_spawners' has
+%% registered it (`refresh_spawners/2'). `From' is the sending process the
+%% node's own deliverer stamped (`dev_scheduler:schedule_source/2'), never a
+%% tag. One ETS lookup per listed launchpad: nothing is loaded or computed on
+%% the scheduling path.
+exempt_sender(I, From, Opts) ->
+    K = key(From),
+    lists:member(K, [key(P) || P <- hb_opts:get(gas_exempt_processes, [], Opts)])
+        orelse lists:any(
+            fun(LP) -> lib_gas_ledger:get(I, {spawned, key(LP), K}, false) =:= true end,
+            spawners(Opts)
+        ).
+
+spawners(Opts) -> [hb_util:bin(P) || P <- hb_opts:get(gas_exempt_spawners, [], Opts)].
+
+%% @doc Index what each launchpad in `gas_exempt_spawners' has registered, as
+%% this node computed the launchpad: its newest published state in the node's
+%% in-memory view (`hb_process_view:held/1'). A launchpad lists a process only
+%% after it has read that process's spawn message itself and found the
+%% reference code, so the launchpad's own computed state is the evidence of
+%% parentage, never a key of the spawn or of a delivery, which anyone can
+%% write. Run on the owner's tick, never on `on/schedule'. A row, once
+%% indexed, is durable (`durable/1'), so a restart keeps it while the view
+%% has not seen the launchpad again; a launchpad the view has not seen adds
+%% nothing.
+refresh_spawners(I, Opts) ->
+    lists:foreach(fun(LP) -> catch refresh_spawner(I, LP, Opts) end, spawners(Opts)).
+
+refresh_spawner(I, LP, Opts) ->
+    case hb_process_view:held(LP) of
+        {ok, Slot, State} ->
+            case lib_gas_ledger:cache_get(I, {spawner_slot, key(LP)}) of
+                {ok, Slot} -> ok;
+                _ ->
+                    lists:foreach(
+                        fun(Child) ->
+                            Row = {spawned, key(LP), key(Child)},
+                            lib_gas_ledger:get(I, Row, false) =:= true
+                                orelse lib_gas_ledger:put(I, Row, true)
+                        end,
+                        registered(State, Opts)
+                    ),
+                    lib_gas_ledger:cache_put(I, {spawner_slot, key(LP)}, Slot, ?OWNER_MS)
+            end;
+        not_found -> ok
+    end.
+
+%% @doc The processes a launchpad's published registry lists: the `id' (and
+%% a Rugless launch's `pair') of every row of its `daos-<n>' (Yap: a list of
+%% rows) and `launches-<n>' (Rugless: rows by token) buckets.
+registered(State, Opts) ->
+    lists:usort(
+        [
+            ID
+        ||
+            K <- maps:keys(State),
+            registry_key(K),
+            Row <- registry_rows(published(K, State, Opts)),
+            F <- [<<"id">>, <<"pair">>],
+            ID <- [maps:get(F, Row, undefined)],
+            is_process_id(ID)
+        ]
+    ).
+
+registry_key(<<"daos-", N/binary>>) -> is_digits(N);
+registry_key(<<"launches-", N/binary>>) -> is_digits(N);
+registry_key(_) -> false.
+
+is_digits(<<>>) -> false;
+is_digits(N) -> lists:all(fun(C) -> C >= $0 andalso C =< $9 end, binary_to_list(N)).
+
+registry_rows(L) when is_list(L) -> [R || R <- L, is_map(R)];
+registry_rows(M) when is_map(M) -> [R || R <- maps:values(M), is_map(R)];
+registry_rows(_) -> [].
+
+is_process_id(<<ID:43/binary>>) ->
+    lists:all(
+        fun(C) -> (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z) orelse
+            (C >= $0 andalso C =< $9) orelse C == $- orelse C == $_ end,
+        binary_to_list(ID)
+    );
+is_process_id(_) -> false.
 
 %% @doc The request the welcome grant reads the client IP from: the hook's
 %% `priv/ip', which the scheduler sets for a message that came over HTTP.
@@ -1559,6 +1642,7 @@ on_tick(I, Opts0) ->
         Desk -> catch refresh_desk(I, hb_util:bin(Desk), Opts)
     end,
     Mode = mode(Opts),
+    catch refresh_spawners(I, Opts),
     Mode =/= off andalso (catch apply_matches(I, ledger(Mode))),
     Mode =/= off andalso warn_unread_desk(I, Opts),
     set_gauges(I, Mode),
@@ -3001,6 +3085,86 @@ departing_delivery_is_charged_once_test() ->
     ?assertMatch({ok, _}, Leave(Out(3))),
     ?assertMatch({error, #{ <<"status">> := 402 }}, Leave(Out(4))),
     ?assertEqual(3 * ?PRICE, spent(Opts, Owner)).
+
+%% @doc A launchpad in `gas_exempt_spawners' exempts the deliveries of every
+%% process its computed registry lists (Yap's `daos-<n>', Rugless's
+%% `launches-<n>' with each launch's pair), as the node's view of the
+%% launchpad holds it, with no config change per launch. A process that only
+%% claims a launchpad, in its definition or in a message, is not listed and
+%% pays as before; so is one an unlisted launchpad lists. Users who message an
+%% exempt process still pay. The index survives a restart.
+launchpad_spawns_are_exempt_test() ->
+    Yap = new_id(),
+    Rugless = new_id(),
+    Unlisted = new_id(),
+    Opts = test_opts(#{ <<"gas-exempt-spawners">> => [Yap, Rugless] }),
+    Throwaway = ar_wallet:new(),
+    User = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(User), 10 * ?PRICE), #{}),
+    Dao = owned_process([Throwaway], Opts),
+    Token = owned_process([Throwaway], Opts),
+    Pair = owned_process([Throwaway], Opts),
+    Other = owned_process([Throwaway], Opts),
+    Later = owned_process([Throwaway], Opts),
+    ClaimDef =
+        hb_message:commit(
+            #{ <<"type">> => <<"Process">>, <<"x">> => new_id(),
+                <<"from-process">> => Yap, <<"pair-vault">> => Rugless },
+            #{ <<"priv-wallet">> => Throwaway }),
+    {ok, _} = hb_cache:write(ClaimDef, Opts),
+    Claimer = hb_util:human_id(hb_message:id(ClaimDef, all, Opts)),
+    Publish =
+        fun(LP, Slot, State) ->
+            ok = hb_process_view:update(LP, Slot,
+                maps:map(fun(_, V) -> hb_json:encode(V) end, State), full, Opts)
+        end,
+    Publish(Yap, 1, #{ <<"daos-3">> => [#{ <<"id">> => Dao, <<"registrant">> => address(User) }] }),
+    Publish(Rugless, 1,
+        #{ <<"launches-0">> => #{ Token => #{ <<"id">> => Token, <<"pair">> => Pair } },
+            <<"balances-0">> => #{ <<"id">> => Claimer } }),
+    Publish(Unlisted, 1, #{ <<"daos-0">> => [#{ <<"id">> => Other }] }),
+    I = instance(Opts),
+    ok = lib_gas_ledger:tick(I),
+    Msg = fun(Tags) -> hb_message:commit(Tags#{ <<"n">> => new_id() }, Opts) end,
+    Deliver =
+        fun(From, Tags, O) ->
+            hook(<<"delivery">>, Msg(Tags), new_id(), #{ <<"from-process">> => From }, O)
+        end,
+    % Registered: free, the throwaway owner pays nothing.
+    [?assertMatch({ok, _}, Deliver(P, #{}, Opts)) || P <- [Dao, Token, Pair]],
+    ?assertEqual(0, spent(Opts, Throwaway)),
+    % Claiming a launchpad (in the definition, or a message's own
+    % `from-process') is no registration; nor is another launchpad's, or a
+    % key that is not a registry bucket.
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Deliver(Claimer, #{}, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        Deliver(Claimer, #{ <<"from-process">> => Dao }, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Deliver(Other, #{}, Opts)),
+    % A spawn that names a launchpad in a tag is charged to its signer.
+    Spawn =
+        hb_message:commit(
+            #{ <<"type">> => <<"Process">>, <<"x">> => new_id(), <<"from-process">> => Yap },
+            #{ <<"priv-wallet">> => Throwaway }),
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        hook(<<"http">>, Spawn, hb_util:human_id(hb_message:id(Spawn, all, Opts)), #{}, Opts)),
+    % A user's message to a registered process is the user's to pay.
+    ?assertEqual({ok, true}, write(write_req(User, Dao), Opts)),
+    ?assertEqual(?PRICE, spent(Opts, User)),
+    % A launchpad taken off the list exempts nothing.
+    ?assertMatch({error, #{ <<"status">> := 402 }},
+        Deliver(Dao, #{}, Opts#{ <<"gas-exempt-spawners">> => [Rugless] })),
+    % A later registration needs no config change.
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Deliver(Later, #{}, Opts)),
+    Publish(Yap, 2, #{ <<"daos-3">> => [#{ <<"id">> => Dao }, #{ <<"id">> => Later }] }),
+    ok = lib_gas_ledger:tick(I),
+    ?assertMatch({ok, _}, Deliver(Later, #{}, Opts)),
+    % A restart keeps the index while the view has not seen the launchpads.
+    ok = lib_gas_ledger:flush(I),
+    ok = lib_gas_ledger:stop(Opts),
+    [hb_process_view:forget(P) || P <- [Yap, Rugless, Unlisted]],
+    ?assertMatch({ok, _}, Deliver(Later, #{}, Opts)),
+    ?assertMatch({ok, _}, Deliver(Pair, #{}, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Deliver(Other, #{}, Opts)).
 
 %% @doc A signed message with no `target' can be put on any process by
 %% anyone, so holding one of a victim's messages used to mean charging the
