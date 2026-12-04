@@ -20,7 +20,7 @@
 %%% the gauges `hb_history_jobs' and `hb_history_cached' and the counter
 %%% `hb_history_replayed_slots_total' follow them.
 -module(hb_history).
--export([request/4, note_slot/4, started/3, status/0]).
+-export([request/4, request/5, note_slot/4, started/3, status/0]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -36,14 +36,24 @@
 %% `{busy, Info}' (the node runs as many jobs as it may) or the job's
 %% `{error, _}' when it failed. `Run(JobKey)' rebuilds the slot; it must
 %% pass `JobKey' as the `history-job' option of the compute.
-request(P, Slot, Run, Opts) ->
+%%
+%% `Admit()' is asked only when a new job would start, and nothing starts
+%% unless it answers `ok'; its `{refused, Reason}' is returned as it is. A
+%% held state or a running job is never charged for again (`request/4'
+%% admits every job).
+request(P, Slot, Run, Opts) -> request(P, Slot, Run, fun() -> ok end, Opts).
+request(P, Slot, Run, Admit, Opts) ->
     ensure_tables(),
     case cached(P, Slot) of
         {ok, Result} -> Result;
         miss ->
             case joinable(P, Slot) of
                 {ok, Job} -> {pending, info(Job)};
-                none -> start(P, Slot, Run, Opts)
+                none ->
+                    case Admit() of
+                        ok -> start(P, Slot, Run, Opts);
+                        {refused, _} = Refused -> Refused
+                    end
             end
     end.
 
