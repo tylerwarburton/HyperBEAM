@@ -36,17 +36,28 @@
 %%% `item' key, each signer named on `bundler-accept'. An item is taken once:
 %%% one the bundler already holds (queued, or in a bundle still seeding) is
 %%% answered as taken and not queued again, so a sender that re-posts, or
-%%% falls back here, never pays twice. `bundler-accept-daily-bytes' (a list of
-%%% `{"address", "bytes"}') caps a signer's bundled bytes per UTC day; past it the bundler
-%%% answers 402, as an unfunded bundler does, and the sender's uploader goes
-%%% to its next target. The `spend' key reports each signer's bytes for the
-%%% day, local items included, with its allowance.
+%%% falls back here, never pays twice.
+%%%
+%%% Every signer pays for its own bytes from a balance its node funds, the
+%%% node's own items included, so a compromised sender can spend only what
+%%% it paid in. A balance is credited by an Arweave transfer to the bundler
+%%% wallet tagged `Bundler-Credit: <signer address>', once it is mined
+%%% `bundler-credit-confirmations' deep (default 3), and charged at admission
+%%% with the item's share of a 256 KiB chunk at the current price
+%%% (bundled bytes x chunk price / 262144, rounded up). An item its signer
+%%% cannot pay for is refused 402, as an unfunded bundler is, and the
+%%% sender's uploader goes to its next target (Turbo). A share by bytes is
+%%% the item's real cost: the dispatch timer posts a bundle whether or not
+%%% the item comes, so the floor of an under-filled bundle is the operator's
+%%% and no sender can raise it. The `spend' key reports each signer's
+%%% balance and its bytes for the day.
 %%%
 %%% A bundle's records (each item's row, the bundle's status and times) are
 %%% dropped `bundler-retention-seconds' (default 7 days) after it seeded, so
 %%% a restart does not list every item ever taken. The cached copies stay.
 -module(dev_bundler).
 -export([device_info/1, tx/3, item/3, spend/3, queue_local/2, item_state/2, ensure_server/1]).
+-export([price/2, credit/4, credits/3]).
 -export([get_state/0, get_state/1]).
 
 -include("include/hb.hrl").
@@ -142,14 +153,12 @@ accepts(Item, Opts) ->
 addresses(Committers) ->
     [ A || C <- Committers, {ok, A} <- [hb_committer:address(hb_util:bin(C))] ].
 
-%% @doc Take a verified item for a bundle, once, and within its signer's
-%% daily allowance. An item the bundler already holds (queued, or in a
-%% bundle still seeding) is answered as taken and queued no second time, so
-%% a sender that posts again, or falls back here after another bundler took
-%% it, never makes the wallet pay twice. Otherwise its bundled bytes are
-%% counted against its signer for the day (`spend/3') before anything is
-%% written: a signer on `bundler-accept-daily-bytes' past its allowance is
-%% refused 402, as an unfunded bundler is, and the sender goes elsewhere.
+%% @doc Take a verified item for a bundle, once, and paid for by its signer.
+%% An item the bundler already holds (queued, or in a bundle still seeding)
+%% is answered as taken and queued no second time, so a sender that posts
+%% again, or falls back here after another bundler took it, never pays twice.
+%% Otherwise its price is charged to its signer's balance before anything is
+%% written; a signer that cannot pay is refused 402.
 admit(Item, Req, Opts) ->
     ItemID = hb_message:id(Item, signed, Opts),
     case held(ItemID, Opts) of
@@ -161,24 +170,28 @@ admit(Item, Req, Opts) ->
         false ->
             % Size the item for its bundle before it is written anywhere, so
             % an item that cannot be bundled is refused with nothing cached,
-            % indexed or counted.
+            % indexed or charged.
             BundledSize = bundled_item_size(Item, Opts),
             Signer = signer(Item, Opts),
-            case reserve(Signer, BundledSize, Opts) of
+            case charge(Signer, BundledSize, Opts) of
                 ok -> queue_verified(Item, ItemID, BundledSize, Req, Opts);
-                {over, Used, Cap} ->
+                {unpaid, Balance, Price} ->
                     {error, #{
                         <<"status">> => 402,
-                        <<"error">> => <<"bundler-allowance-spent">>,
+                        <<"error">> => <<"bundler-balance-too-low">>,
                         <<"details">> =>
-                            <<"Daily allowance spent for ", Signer/binary, ": ",
-                                (integer_to_binary(Used))/binary, " of ",
-                                (integer_to_binary(Cap))/binary, " bytes.">>
+                            <<"The bundler balance of ", Signer/binary, " is ",
+                                (integer_to_binary(Balance))/binary,
+                                " winston; this item costs ",
+                                (integer_to_binary(Price))/binary,
+                                ". Fund it with an Arweave transfer to ",
+                                (wallet_address(Opts))/binary,
+                                " tagged Bundler-Credit: ", Signer/binary, ".">>
                     }};
                 {error, Reason} ->
                     {error, #{
                         <<"status">> => 503,
-                        <<"error">> => <<"bundler-allowance-unreadable">>,
+                        <<"error">> => <<"bundler-balance-unreadable">>,
                         <<"details">> => error_to_bin(Reason)
                     }}
             end
@@ -195,127 +208,105 @@ held(ItemID, Opts) ->
     catch _:_ -> false
     end.
 
-%% The address an item's bytes are counted against: its first signer's.
+%% The address an item is charged to: its first signer's.
 signer(Item, Opts) ->
     case addresses(hb_message:signers(Item, Opts)) of
         [Signer | _] -> Signer;
         [] -> <<"unknown">>
     end.
 
-%% @doc A signer's daily allowance in bundled bytes, `none' when it has none,
-%% or `{error, invalid_daily_caps}'. `bundler-accept-daily-bytes' is a list
-%% of `{"address": A, "bytes": N}'. It only limits: a signer is taken over
-%% HTTP only when on `bundler-accept'. A node lowercases the keys of a config
-%% map, so an allowance keyed by address would never match and its signer
-%% would go uncapped: any other shape refuses every item until it is fixed.
-daily_cap(Signer, Opts) ->
-    case daily_caps(Opts) of
-        {ok, Caps} -> maps:get(Signer, Caps, none);
-        Error -> Error
-    end.
+%% @doc An item's price in winston: its share by bytes of a 256 KiB chunk at
+%% the current price, rounded up.
+price(Size, ChunkPrice) -> (Size * ChunkPrice + ?DATA_CHUNK_SIZE - 1) div ?DATA_CHUNK_SIZE.
 
-daily_caps(Opts) ->
-    Entries =
-        case hb_opts:get(bundler_accept_daily_bytes, [], Opts) of
-            L when is_list(L) -> L;
-            M when is_map(M) ->
-                % A list loaded as a message: keys 1..N, and nothing else.
-                Keys = maps:keys(maps:without([<<"ao-types">>, <<"commitments">>], M)),
-                case lists:all(fun(K) -> is_integer(catch hb_util:int(K)) end, Keys) of
-                    true -> hb_util:message_to_ordered_list(M);
-                    false -> invalid
-                end;
-            _ -> invalid
-        end,
-    Caps =
-        case Entries of
-            invalid -> invalid;
-            _ ->
-                [ case E of
-                      #{ <<"address">> := A, <<"bytes">> := N } when ?IS_ID(A) ->
-                          case catch hb_util:int(N) of
-                              Int when is_integer(Int), Int >= 0 -> {hb_util:bin(A), Int};
-                              _ -> invalid
-                          end;
-                      _ -> invalid
-                  end
-                || E <- Entries ]
-        end,
-    case Caps =:= invalid orelse lists:member(invalid, Caps) of
-        true -> {error, invalid_daily_caps};
-        false -> {ok, maps:from_list(Caps)}
-    end.
-
-%% Count `Size' bytes against `Signer' for today, or say it would pass the
-%% signer's allowance. One process per bundler counts, an item at a time, so
-%% concurrent posts cannot each fit under the same allowance; it is not the
-%% bundler server, so a post never waits behind a dispatch. A count that
-%% cannot be read or written refuses a capped signer (its allowance cannot
-%% be checked) and only logs for one without a cap.
-reserve(Signer, Size, Opts) ->
-    case daily_cap(Signer, Opts) of
-        {error, Reason} -> {error, Reason};
-        Cap ->
-            Ref = make_ref(),
-            spend_counter(Opts) ! {reserve, Signer, Size, Cap, self(), Ref},
-            Result =
-                receive {reserved, Ref, R} -> R
-                after 10000 -> {error, reserve_timeout}
-                end,
-            case {Result, Cap} of
-                {{error, Reason}, none} ->
-                    ?event(warning,
-                        {bundler_spend_not_counted, {signer, Signer}, {reason, Reason}}),
-                    ok;
-                _ -> Result
+%% The current price of one chunk, from the gateway the bundles are priced
+%% by, cached for `bundler-price-ttl-ms' (default 10 minutes).
+chunk_price(Opts) ->
+    TTL = hb_util:int(hb_opts:get(bundler_price_ttl_ms, 600000, Opts)),
+    Now = erlang:monotonic_time(millisecond),
+    case persistent_term:get({?MODULE, chunk_price}, undefined) of
+        {At, Price} when Now - At < TTL -> {ok, Price};
+        _ ->
+            case hb_ao:resolve(#{ <<"device">> => <<"arweave@2.9">> },
+                    #{ <<"path">> => <<"/price">>, <<"size">> => ?DATA_CHUNK_SIZE }, Opts) of
+                {ok, P} ->
+                    Price = hb_util:int(P),
+                    persistent_term:put({?MODULE, chunk_price}, {Now, Price}),
+                    {ok, Price};
+                Error -> {error, {price_unavailable, Error}}
             end
     end.
 
-spend_counter(Opts) ->
-    Name = {bundler_spend, server_address(Opts)},
+%% Charge an item of `Size' bytes to `Signer': `ok', `{unpaid, Balance,
+%% Price}', or `{error, Reason}' when the price or the balance cannot be
+%% read, which refuses the item. A node that takes `anyone' charges through
+%% its payment device instead, and keeps no ledger. One process per bundler keeps the ledger,
+%% an item at a time, so concurrent posts cannot spend one balance twice; it
+%% is not the bundler server, so a post never waits behind a dispatch.
+charge(Signer, Size, Opts) ->
+    case hb_opts:get(bundler_accept, [], Opts) =:= <<"anyone">> orelse chunk_price(Opts) of
+        true -> ok;
+        {error, Reason} -> {error, Reason};
+        {ok, ChunkPrice} -> ledger(Opts, {charge, Signer, Size, price(Size, ChunkPrice)})
+    end.
+
+ledger(Opts, Op) ->
+    Ref = make_ref(),
+    ledger_process(Opts) ! {ledger, Op, self(), Ref},
+    receive {ledger, Ref, Result} -> Result
+    after 10000 -> {error, ledger_timeout}
+    end.
+
+ledger_process(Opts) ->
+    % One per store, whoever asks: request and in-process options name
+    % different wallets but the same store.
+    Name = {bundler_ledger, erlang:phash2(hb_opts:get(store, no_store, Opts))},
     case hb_name:lookup(Name) of
         PID when is_pid(PID) -> PID;
-        undefined -> hb_name:singleton(Name, fun() -> spend_loop(Opts) end)
+        undefined -> hb_name:singleton(Name, fun() -> ledger_loop(Opts) end)
     end.
 
-spend_loop(Opts) ->
+ledger_loop(Opts) ->
     receive
-        {reserve, Signer, Size, Cap, From, Ref} ->
-            From ! {reserved, Ref,
-                try count(Signer, Size, Cap, Opts) catch _:Reason -> {error, Reason} end},
-            spend_loop(Opts)
+        {ledger, Op, From, Ref} ->
+            From ! {ledger, Ref, try apply_op(Op, Opts) catch _:Reason -> {error, Reason} end},
+            ledger_loop(Opts)
     end.
 
-%% Today's count for the signer, plus `Size', unless that passes `Cap'. A day
-%% is a UTC date.
-count(Signer, Size, Cap, Opts) ->
-    Day = today(),
-    Used = dev_bundler_cache:spent(Day, Signer, Opts),
-    case Cap =/= none andalso Used + Size > Cap of
-        true -> {over, Used, Cap};
-        false -> dev_bundler_cache:spend(Day, Signer, Used + Size, Opts)
-    end.
+%% @doc Credit a signer for a transfer, through the ledger: the poller's
+%% path, and a test's. Not a key.
+credit(TXID, Signer, Winston, Opts) -> ledger(Opts, {credit, TXID, Signer, Winston}).
+
+apply_op({charge, Signer, Size, Price}, Opts) ->
+    dev_bundler_cache:charge(Signer, Price, today(), Size, Opts);
+apply_op({credit, TXID, Signer, Winston}, Opts) ->
+    dev_bundler_cache:credit(TXID, Signer, Winston, Opts).
 
 today() ->
     {{Y, M, D}, _} = calendar:universal_time(),
     iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
 
-%% @doc The bytes this node's bundler took today (or on `day',
-%% `YYYY-MM-DD'), one row per signer (`signer', `bytes', and `daily-cap'
-%% where it has one). Read-only; local items count under their signer too.
-%% `signers' is JSON text: a nested list would be answered as a link to
-%% it, and a map by address would lose the address's case in header names.
+%% The address of the wallet that pays for bundles, which credits are sent to.
+wallet_address(Opts) ->
+    hb_util:human_id(ar_wallet:to_address(
+        hb_opts:get(priv_wallet, hb:wallet(), server_opts(Opts)))).
+
+%% @doc The bundler's ledger: the wallet credits go to, and per signer its
+%% balance in winston and the bytes it was charged for today (or on `day',
+%% `YYYY-MM-DD'). Read-only. `signers' is JSON text: a nested list would be
+%% answered as a link to it, and a map by address would lose the address's
+%% case in header names.
 spend(_Base, Req, Opts) ->
     Day = hb_util:bin(hb_maps:get(<<"day">>, Req, today(), Opts)),
+    Bytes = maps:from_list(dev_bundler_cache:spent(Day, Opts)),
+    Balances = maps:from_list(dev_bundler_cache:balances(Opts)),
     Rows =
-        [ maps:merge(#{ <<"signer">> => Signer, <<"bytes">> => Bytes },
-            case daily_cap(Signer, Opts) of
-                none -> #{};
-                {error, _} -> #{ <<"daily-cap">> => <<"invalid">> };
-                Cap -> #{ <<"daily-cap">> => Cap }
-            end)
-        || {Signer, Bytes} <- dev_bundler_cache:spent(Day, Opts) ],
-    {ok, #{ <<"day">> => Day, <<"signers">> => hb_json:encode(Rows) }}.
+        [ #{ <<"signer">> => S, <<"balance">> => maps:get(S, Balances, 0),
+             <<"bytes">> => maps:get(S, Bytes, 0) }
+        || S <- lists:usort(maps:keys(Bytes) ++ maps:keys(Balances)) ],
+    {ok, #{ <<"day">> => Day, <<"wallet">> => wallet_address(Opts),
+            <<"signers">> => hb_json:encode(Rows) }}.
+
 
 %% @doc Cache a verified item and queue it for its bundle.
 queue_verified(Item, ItemID, BundledSize, Req, Opts) ->
@@ -519,7 +510,67 @@ init(ItemIDs, Opts) ->
     dev_bundler_recovery:recover_unbundled_items(self(), ItemIDs, Opts),
     dev_bundler_recovery:recover_bundles(self(), Opts),
     start_retention(Opts),
+    start_credits(Opts),
     server(assign_tasks(InitialState), Opts).
+
+%% @doc Credit balances from Arweave transfers to the bundler wallet tagged
+%% `Bundler-Credit', every `bundler-credit-poll-ms' (default 5 minutes),
+%% beside the server and linked to it. Each transfer credits once.
+start_credits(Opts) ->
+    Every = hb_util:int(hb_opts:get(bundler_credit_poll_ms, 300000, Opts)),
+    spawn_link(fun() -> credit_loop(Every, Opts) end),
+    ok.
+
+credit_loop(Every, Opts) ->
+    try credit_transfers(Opts)
+    catch Class:Reason -> ?event(warning, {bundler_credits_unread, Class, Reason})
+    end,
+    timer:sleep(Every),
+    credit_loop(Every, Opts).
+
+credit_transfers(Opts) ->
+    Gateway = hb_util:list(hb_opts:get(bundler_credit_gateway, <<"https://arweave.net">>, Opts)),
+    Depth = hb_util:int(hb_opts:get(bundler_credit_confirmations, 3, Opts)),
+    {ok, {{_, 200, _}, _, H}} = hb_http_gate:httpc_request(get,
+        {Gateway ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}], Opts),
+    Height = binary_to_integer(string:trim(H)),
+    Credits = credits(transfers(Gateway, wallet_address(Opts), null, Opts), Height, Depth),
+    Done = [ R || {ID, Signer, W} <- Credits, R <- [credit(ID, Signer, W, Opts)], R =:= ok ],
+    Done =/= [] andalso ?event(bundler_short, {bundler_credited, length(Done)}),
+    ok.
+
+-define(CREDITS_QUERY, <<"query($r:[String!],$a:String){transactions(recipients:$r,"
+    "tags:[{name:\"Bundler-Credit\"}],first:100,after:$a){pageInfo{hasNextPage} "
+    "edges{cursor node{id quantity{winston} tags{name value} block{height} bundledIn{id}}}}}">>).
+
+transfers(Gateway, Wallet, After, Opts) ->
+    Body = hb_json:encode(#{ <<"query">> => ?CREDITS_QUERY,
+        <<"variables">> => #{ <<"r">> => [Wallet], <<"a">> => After } }),
+    {ok, {{_, 200, _}, _, Response}} = hb_http_gate:httpc_request(post,
+        {Gateway ++ "/graphql", [], "application/json", Body},
+        [{timeout, 15000}], [{body_format, binary}], Opts),
+    #{ <<"data">> := #{ <<"transactions">> := #{ <<"edges">> := Edges,
+        <<"pageInfo">> := #{ <<"hasNextPage">> := More } } } } = hb_json:decode(Response),
+    case {More, Edges} of
+        {true, [_ | _]} ->
+            Edges ++ transfers(Gateway, Wallet, maps:get(<<"cursor">>, lists:last(Edges)), Opts);
+        _ -> Edges
+    end.
+
+%% @doc The credits in a list of GraphQL edges, as `{TXID, Signer, Winston}':
+%% L1 transfers only (a bundled item moves no AR), of a positive quantity,
+%% mined at least `Depth' deep, tagged with one signer address.
+credits(Edges, Height, Depth) ->
+    [ {ID, Signer, binary_to_integer(W)}
+    || #{ <<"node">> := Node } <- Edges,
+       #{ <<"id">> := ID, <<"quantity">> := #{ <<"winston">> := W },
+          <<"block">> := #{ <<"height">> := BH }, <<"tags">> := Tags } <- [Node],
+       maps:get(<<"bundledIn">>, Node, null) =:= null,
+       is_integer(BH), Height - BH + 1 >= Depth,
+       is_binary(W), (catch binary_to_integer(W)) > 0,
+       [Signer] <- [[ V || #{ <<"name">> := <<"Bundler-Credit">>, <<"value">> := V } <- Tags ]],
+       ?IS_ID(Signer) ].
+
 
 %% @doc Drop the records of bundles seeded more than
 %% `bundler-retention-seconds' ago (default 7 days; 0 keeps everything),
@@ -1055,23 +1106,33 @@ bundler_key_location_test() ->
     ?assertError(_, server_opts(Caller#{ <<"bundler-key-location">> => <<"/nonexistent/bundler.json">> })),
     file:delete(File).
 
-%% @doc Allowances are a list of address and bytes. A map keyed by address
-%% (whose keys a node lowercases), or any malformed entry, is an error, never
-%% an uncapped signer; a list loaded as a numbered message reads as the list.
-daily_caps_test() ->
-    A = hb_util:human_id(crypto:strong_rand_bytes(32)),
-    Cap = fun(V) -> daily_cap(A, #{ <<"bundler-accept-daily-bytes">> => V }) end,
-    ?assertEqual(none, daily_cap(A, #{})),
-    ?assertEqual(none, Cap([])),
-    ?assertEqual(3000, Cap([#{ <<"address">> => A, <<"bytes">> => 3000 }])),
-    ?assertEqual(3000, Cap(#{ <<"1">> => #{ <<"address">> => A, <<"bytes">> => <<"3000">> } })),
-    ?assertEqual(none, Cap([#{ <<"address">> => hb_util:human_id(crypto:strong_rand_bytes(32)), <<"bytes">> => 1 }])),
-    ?assertEqual({error, invalid_daily_caps}, Cap(#{ string:lowercase(A) => 3000 })),
-    ?assertEqual({error, invalid_daily_caps}, Cap([#{ <<"address">> => A, <<"bytes">> => -1 }])),
-    ?assertEqual({error, invalid_daily_caps}, Cap([#{ <<"address">> => <<"short">>, <<"bytes">> => 1 }])),
-    % Refused before anything is counted.
-    ?assertEqual({error, invalid_daily_caps},
-        reserve(A, 10, #{ <<"bundler-accept-daily-bytes">> => #{ A => 3000 } })).
+%% @doc An item pays its share by bytes of a chunk, rounded up.
+price_test() ->
+    ?assertEqual(3000, price(?DATA_CHUNK_SIZE, 3000)),
+    ?assertEqual(1, price(1, 3000)),
+    ?assertEqual(1500, price(?DATA_CHUNK_SIZE div 2, 3000)),
+    ?assertEqual(6000, price(2 * ?DATA_CHUNK_SIZE, 3000)).
+
+%% @doc Only mined L1 transfers of a positive amount, deep enough, tagged
+%% with one signer address, are credits.
+credits_test() ->
+    S = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Edge = fun(ID, W, H, Bundled, Tags) ->
+        #{ <<"node">> => #{ <<"id">> => ID, <<"quantity">> => #{ <<"winston">> => W },
+            <<"block">> => case H of none -> null; _ -> #{ <<"height">> => H } end,
+            <<"bundledIn">> => Bundled, <<"tags">> => Tags } }
+    end,
+    Tag = [#{ <<"name">> => <<"Bundler-Credit">>, <<"value">> => S }],
+    Edges = [
+        Edge(<<"ok">>, <<"1000">>, 98, null, Tag),
+        Edge(<<"shallow">>, <<"1000">>, 99, null, Tag),
+        Edge(<<"unmined">>, <<"1000">>, none, null, Tag),
+        Edge(<<"item">>, <<"1000">>, 90, #{ <<"id">> => <<"b">> }, Tag),
+        Edge(<<"zero">>, <<"0">>, 90, null, Tag),
+        Edge(<<"badtag">>, <<"1000">>, 90, null, [#{ <<"name">> => <<"Bundler-Credit">>, <<"value">> => <<"x">> }]),
+        Edge(<<"twotags">>, <<"1000">>, 90, null, Tag ++ Tag)
+    ],
+    ?assertEqual([{<<"ok">>, S, 1000}], credits(Edges, 100, 3)).
 
 %% @doc `queue_local' skips `bundler-accept': it must never be a key a
 %% request can reach. Only `tx' and `item' are.
@@ -1105,6 +1166,11 @@ closed_by_default_test_parallel() ->
             <<"bundler-accept">> => [hb_util:human_id(ar_wallet:to_address(Wallet))]
         },
         ListedNode = hb_http_server:start_node(Listed),
+        % Named but unfunded: refused 402, nothing cached.
+        ?assertMatch({error, #{ <<"status">> := 402 }},
+            post_data_item(ListedNode, new_data_item(2, 100, Wallet), #{})),
+        ok = credit(<<"transfer">>, hb_util:human_id(ar_wallet:to_address(Wallet)),
+            1_000_000_000, Listed),
         ?assertMatch({ok, _},
             post_data_item(ListedNode, new_data_item(2, 100, Wallet), #{})),
         ?assertMatch({error, #{ <<"status">> := 403 }},
@@ -1115,7 +1181,8 @@ closed_by_default_test_parallel() ->
     end.
 
 %% @doc The node's own subsystems queue in process, whoever `bundler-accept'
-%% names, and the item is bundled and posted.
+%% names, paid from the item signer's balance, and the item is bundled and
+%% posted.
 queue_local_test_parallel() ->
     {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
         price => {200, <<"12345">>},
@@ -1128,6 +1195,9 @@ queue_local_test_parallel() ->
             <<"bundler-max-items">> => 1
         },
         Item = new_structured_data_item(1, 100, Opts),
+        % Local items pay from their signer's balance too.
+        ?assertMatch({error, #{ <<"status">> := 402 }}, queue_local(Item, Opts)),
+        ok = credit(<<"transfer">>, signer(Item, Opts), 1_000_000_000, Opts),
         {ok, #{ <<"id">> := ID }} = queue_local(Item, Opts),
         ?assertEqual(hb_message:id(Item, signed, Opts), ID),
         ?assertEqual(1, length(hb_mock_server:get_requests(tx, 1, ServerHandle))),
