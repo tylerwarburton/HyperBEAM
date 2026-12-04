@@ -189,6 +189,7 @@
 -module(hb_store_cold).
 -export([maybe_start/1, status/0, tick/1, config/1]).
 -export([read_assignment/3, restore_checkpoint/3, checkpoint_below/3, ship_replica/3, restore_replica/4]).
+-export([register_results/2, read_results/3]).
 -export([seen/4, register_source/1, restore/2, repair_range/5]).
 %% A read-only store (`store-module' `hb_store_cold'): reads by ID from the share.
 -export([scope/1, read/3]).
@@ -213,6 +214,9 @@
 %% The newest range files whose dedupe IDs `seen/4' fetched, at most.
 -define(SEEN_FILES, 256).
 -define(DAY_MS, 86400000).
+-define(RESULTS, {?MODULE, results}).
+%% Slots per folder of a process's results files.
+-define(RESULTS_FOLDER, 1000000).
 
 %%% Configuration
 
@@ -251,6 +255,8 @@ config(Opts) ->
                     end,
                 verify_prefix => hb_util:list(maps:get(<<"verify-prefix">>, C, <<>>)),
                 checkpoint_every_ms => max(0, Int(<<"checkpoint-every-seconds">>, 3600)) * 1000,
+                results_range => max(1, Int(<<"results-range-slots">>, 1000)),
+                results_wait_ms => max(0, Int(<<"results-wait-seconds">>, 3600)) * 1000,
                 thinning => thinning(maps:get(<<"checkpoint-thinning">>, C, [[30, 5], [365, 25]])),
                 concurrency => max(1, Int(<<"concurrency">>, 4)),
                 ranges_per_round => max(1, Int(<<"ranges-per-round">>, 4)),
@@ -363,8 +369,11 @@ round(Cfg, Opts) ->
             true -> #{ skipped => Level };
             false -> run_phase(checkpoints, fun() -> ship_checkpoints(Cfg, Opts) end)
         end,
-    Reached = maps:get(done, Slots, 0) + maps:get(done, Checkpoints, 0),
-    Failures = lists:append([ maps:get(failures, R, []) || R <- [Slots, Prune, Retire, Checkpoints] ]),
+    % Results are small and their local rows go with retention, not with
+    % the share: they ship whatever the disk level.
+    Results = run_phase(results, fun() -> ship_results(Cfg, Opts) end),
+    Reached = maps:get(done, Slots, 0) + maps:get(done, Checkpoints, 0) + maps:get(done, Results, 0),
+    Failures = lists:append([ maps:get(failures, R, []) || R <- [Slots, Prune, Retire, Checkpoints, Results] ]),
     Result =
         case {Failures, Reached} of
             {[{_, Why} | _], 0} -> {error, Why};
@@ -380,6 +389,8 @@ round(Cfg, Opts) ->
                 + maps:get(bytes, Slots, 0) + maps:get(bytes, Checkpoints, 0),
             slot_bytes => maps:get(slot_bytes, S, 0) + maps:get(bytes, Slots, 0),
             checkpoint_bytes => maps:get(checkpoint_bytes, S, 0) + maps:get(bytes, Checkpoints, 0),
+            results_bytes => maps:get(results_bytes, S, 0) + maps:get(bytes, Results, 0),
+            results_files => maps:get(results_files, S, 0) + maps:get(done, Results, 0),
             verified_ranges => maps:get(verified_ranges, S, 0) + maps:get(verified, Slots, 0),
             verified_checkpoints => maps:get(verified_checkpoints, S, 0) + maps:get(done, Checkpoints, 0),
             pruned_slots => maps:get(pruned_slots, S, 0) + maps:get(pruned, Prune, 0),
@@ -1928,6 +1939,132 @@ read_checkpoint(Cfg, P, S, File) ->
             checkpoint_rows(P, S, Rows);
         _ -> error
     catch error:badarg -> error
+    end.
+
+%%% Results
+
+%% Each slot's results (`output', `outbox') are shipped to
+%% `results/<pid>/<million>/<from>-<to>.hbc', so a read of an old slot's
+%% results is one file read and nothing is rebuilt (`read_results/3'); a
+%% replay from a checkpoint is the fallback. Results are derived, like a
+%% checkpoint: nothing local waits for them to ship. A slot whose results
+%% retention dropped before they shipped (the share was away longer than the
+%% process keeps them) is skipped, and its read replays as before.
+%%
+%% Which slots a process holds results for, and the results themselves, are
+%% the process device's (`register_results/2'): core never calls a device by
+%% name, as its module is renamed when it is loaded.
+
+%% @doc `Span(P, From, Opts)' names the first slot at or after `From' whose
+%% results this node holds and its newest stored slot, `{First, Head}', or
+%% `none'; `Read(P, Slot, Opts)' is `{ok, Results}' or not.
+register_results(Span, Read) ->
+    New = #{ span => Span, read => Read },
+    case persistent_term:get(?RESULTS, undefined) of
+        New -> ok;
+        _ -> persistent_term:put(?RESULTS, New)
+    end.
+
+%% Every computed process: its next ranges of results, `ranges-per-round' at
+%% most. `#{ done, bytes, failures }'.
+ship_results(Cfg, Opts) ->
+    case {persistent_term:get(?RESULTS, undefined), catch hb_store_retention:store(Opts)} of
+        {#{ span := Span, read := Read }, Main = #{}} ->
+            Procs = [ P || P <- pstate_names(Main, <<"pstate">>), ?IS_ID(P) ],
+            Stats =
+                pmap(fun(P) ->
+                        ship_results_of(Cfg, Main, P, Span, Read, maps:get(ranges_per_round, Cfg), Opts)
+                     end,
+                    Procs, maps:get(concurrency, Cfg)),
+            #{ done => sum(done, Stats), bytes => sum(bytes, Stats),
+               failures => lists:append([ maps:get(failures, S, []) || S <- Stats ]) };
+        _ -> #{}
+    end.
+
+%% A range is shipped once it is full (`results-range-slots', within one
+%% million-slot folder), or once the newest results have waited
+%% `results-wait-seconds' since the last file (a quiet process ships too, in
+%% fewer files). Each range starts at the first slot held at or after the
+%% `results' mark, so slots dropped before they shipped cost no reads.
+ship_results_of(Cfg, Main, P, Span, Read, N, Opts) ->
+    ship_results_of(Cfg, Main, P, Span, Read, N, Opts, #{ done => 0, bytes => 0 }).
+ship_results_of(_Cfg, _Main, _P, _Span, _Read, 0, _Opts, Acc) -> Acc;
+ship_results_of(Cfg, Main, P, Span, Read, N, Opts, Acc = #{ done := D, bytes := B }) ->
+    Mark = read_int(Main, mark_key(<<"results">>, P), -1),
+    Now = erlang:system_time(millisecond),
+    try Span(P, Mark + 1, Opts) of
+        {First, Head} when is_integer(First), is_integer(Head), First =< Head ->
+            Size = maps:get(results_range, Cfg),
+            To = lists:min([Head, First + Size - 1, (First div ?RESULTS_FOLDER + 1) * ?RESULTS_FOLDER - 1]),
+            Full = To - First + 1 =:= Size orelse To < Head,
+            Last = read_int(Main, mark_key(<<"results-ms">>, P), -1),
+            case Full orelse (Last >= 0 andalso Now - Last >= maps:get(results_wait_ms, Cfg)) of
+                true ->
+                    Rows = [ {S, R} || S <- lists:seq(First, To), {ok, R} <- [catch Read(P, S, Opts)] ],
+                    {Bytes, _} =
+                        put_file(Cfg, results_file(Cfg, P, First, To),
+                            #{ process => P, from => First, to => To, results => Rows }),
+                    ok = hb_store:write([Main], #{ mark_key(<<"results">>, P) => integer_to_binary(To),
+                                                  mark_key(<<"results-ms">>, P) => integer_to_binary(Now) }, #{}),
+                    ok = hb_store:flush([Main], #{}),
+                    ship_results_of(Cfg, Main, P, Span, Read, N - 1, Opts,
+                        Acc#{ done => D + 1, bytes => B + Bytes });
+                false when Last < 0 ->
+                    % First seen: the quiet-process clock starts now.
+                    ok = hb_store:write([Main], #{ mark_key(<<"results-ms">>, P) => integer_to_binary(Now) }, #{}),
+                    Acc;
+                false -> Acc
+            end;
+        _ -> Acc
+    catch
+        throw:{cold_io, Why} -> Acc#{ failures => [{P, Why}] };
+        C:E -> Acc#{ failures => [{P, {C, E}}] }
+    end.
+
+results_dir(Cfg, P, Slot) ->
+    filename:join([maps:get(path, Cfg), "results", hb_util:list(P),
+        integer_to_list(Slot div ?RESULTS_FOLDER)]).
+
+results_file(Cfg, P, From, To) ->
+    filename:join(results_dir(Cfg, P, From), pad(From) ++ "-" ++ pad(To) ++ ".hbc").
+
+%% `{From, To}' of a results file's name, or `none'.
+results_name(F) ->
+    case string:split(filename:rootname(F), "-") of
+        [A, B] ->
+            try {list_to_integer(A), list_to_integer(B)} catch error:badarg -> none end;
+        _ -> none
+    end.
+
+%% @doc The archived results of slot `Slot' of `P', from this node's folder:
+%% `{ok, Results}', `not_found', or `{error, {cold_io, Why}}' when the share
+%% could not be read. A request waits on it, so it is `foreground'; the file
+%% is small (a few hundred KB) and its digest is checked.
+read_results(P0, Slot, Opts) when is_integer(Slot), Slot >= 0 ->
+    P = hb_util:human_id(P0),
+    case fg(config(Opts)) of
+        undefined -> not_found;
+        Cfg ->
+            try
+                Dir = results_dir(Cfg, P, Slot),
+                Covering =
+                    [ F || F <- list_dir(Cfg, Dir), {From, To} <- [results_name(F)],
+                           From =< Slot, Slot =< To ],
+                read_results_in(Cfg, P, Slot, [ filename:join(Dir, F) || F <- Covering ])
+            catch throw:{cold_io, Why} -> {error, {cold_io, Why}}
+            end
+    end;
+read_results(_P, _Slot, _Opts) -> not_found.
+
+read_results_in(_Cfg, _P, _Slot, []) -> not_found;
+read_results_in(Cfg, P, Slot, [File | Rest]) ->
+    case get_file(Cfg, File) of
+        {ok, #{ process := P, results := Rows }} ->
+            case lists:keyfind(Slot, 1, Rows) of
+                {Slot, Results} -> {ok, Results};
+                false -> read_results_in(Cfg, P, Slot, Rest)
+            end;
+        _ -> read_results_in(Cfg, P, Slot, Rest)
     end.
 
 %%% Replica snapshots

@@ -643,14 +643,39 @@ invalid_slot_error() ->
 %% THAT slot's results: the value used to be dropped and the newest slot's
 %% results served at 200 whatever it named. Without one, the state's own
 %% results, as the message device reads them.
+%%
+%% A slot this node no longer holds (at or below its newest stored slot, its
+%% row gone) is answered from the cold tier's results archive when it is
+%% there (`hb_store_cold:read_results/3'): one file read, nothing rebuilt,
+%% nothing charged. Only a slot the archive lacks goes on to a rebuild
+%% (`history/6': from a checkpoint, and paid).
 results(Base, Req, Opts) ->
     case hb_maps:get(<<"results">>, Req, not_found, Opts) of
         Named when is_integer(Named); is_binary(Named) ->
-            case compute(Base, #{ <<"path">> => <<"compute">>, <<"slot">> => Named }, Opts) of
-                {ok, State} -> own_results(State, Opts);
-                Error -> Error
+            case archived_results(Base, Named, Opts) of
+                {ok, Results} -> {ok, Results};
+                _ ->
+                    case compute(Base, #{ <<"path">> => <<"compute">>, <<"slot">> => Named }, Opts) of
+                        {ok, State} -> own_results(State, Opts);
+                        Error -> Error
+                    end
             end;
         _ -> own_results(Base, Opts)
+    end.
+
+archived_results(Base, Named, Opts) ->
+    case parse_slot(Named) of
+        Slot when is_integer(Slot), Slot >= 0 ->
+            ProcID = lib_process:process_id(lib_process:ensure_process_key(Base, Opts), #{}, Opts),
+            case lib_process_cache:latest_slot(ProcID, lib_process:scoped_opts(Opts)) of
+                {ok, Head} when is_integer(Head), Slot =< Head ->
+                    case lib_process_cache:read_results(ProcID, Slot, Opts) of
+                        {ok, _} -> held;
+                        _ -> hb_store_cold:read_results(ProcID, Slot, Opts)
+                    end;
+                _ -> not_held
+            end;
+        _ -> not_a_slot
     end.
 
 own_results(State, Opts) ->
@@ -2131,7 +2156,10 @@ cold_history_setup() ->
                 <<"hot-slots">> => 1000000,
                 <<"hot-slots-floor">> => 1000000,
                 <<"io-timeout-ms">> => 2000,
-                <<"arweave-gateway">> => false
+                <<"arweave-gateway">> => false,
+                % Results in files of 10 slots, the last one not waited for.
+                <<"results-range-slots">> => 10,
+                <<"results-wait-seconds">> => 0
             }
         },
     Process = hb_process_test_vectors:lua_patch_process(pruned_counter_script(), Opts),
@@ -2195,6 +2223,41 @@ history_starts_from_cold_checkpoint_test_() ->
         ?assertEqual(10, slot_executions() - Before),
         ?assertEqual([], history_jobs(ProcID))
     end}.
+
+%% @doc Tyler, 2026-12-04: "shouldn't we have historical stuff we can pull
+%% that doesn't do that?" Each slot's results are archived on the cold tier
+%% as they are computed, so `compute/results=<slot>' of a slot the node no
+%% longer holds is one file read: below every checkpoint (where a rebuild is
+%% refused, 410) and above one (where it is paid, 402) alike, nothing is
+%% replayed, no job starts, nothing is charged, and the answer is what the
+%% slot computed. A slot the archive lacks still goes to a rebuild.
+results_archive_serves_old_results_test_() ->
+    {timeout, 180, fun() ->
+        {Process, ProcID, Opts} = cold_history_setup(),
+        Results = fun(Slot) ->
+            hb_ao:resolve(Process, #{ <<"path">> => <<"results">>, <<"results">> => Slot }, Opts)
+        end,
+        Before = slot_executions(),
+        [ begin
+              {ok, R} = Results(Slot),
+              ?assertEqual(integer_to_binary(Slot + 1), hb_ao:get(<<"output/data">>, R, Opts))
+          end
+        || Slot <- [7, 9, 20, 23] ],
+        ?assertEqual([], history_jobs(ProcID)),
+        ?assertEqual(Before, slot_executions()),
+        % A slot still held is read as it always was.
+        {ok, Held} = Results(30),
+        ?assertEqual(<<"31">>, hb_ao:get(<<"output/data">>, Held, Opts)),
+        % Without its file, an old slot is a rebuild again: refused below
+        % every checkpoint.
+        Dir = filename:join([share_path(Opts), "results", hb_util:list(hb_util:human_id(ProcID)), "0"]),
+        [ ok = file:delete(F) || F <- filelib:wildcard(Dir ++ "/000000000000-*.hbc") ],
+        ?assertMatch({error, #{ <<"status">> := 410 }}, Results(7)),
+        ?assertEqual(Before, slot_executions())
+    end}.
+
+share_path(Opts) ->
+    binary_to_list(maps:get(<<"path">>, hb_opts:get(<<"cold-tier">>, #{}, Opts))).
 
 %% @doc Tyler, 2026-12-04: "historical things we don't serve for free". By
 %% default a read that needs a replay is paid: unpaid, it is answered 402 with
