@@ -31,8 +31,22 @@
 %%% A bundle is priced by the 256 KiB chunks its data spans. A queue that the
 %%% next item would take past `bundler-max-size' is dispatched first, header
 %%% included, so a max size of N chunks never pays for N+1.
+%%%
+%%% One bundler can serve several nodes: they post their signed items to its
+%%% `item' key, each signer named on `bundler-accept'. An item is taken once:
+%%% one the bundler already holds (queued, or in a bundle still seeding) is
+%%% answered as taken and not queued again, so a sender that re-posts, or
+%%% falls back here, never pays twice. `bundler-accept-daily-bytes' (address
+%%% to bytes) caps a signer's bundled bytes per UTC day; past it the bundler
+%%% answers 402, as an unfunded bundler does, and the sender's uploader goes
+%%% to its next target. The `spend' key reports each signer's bytes for the
+%%% day, local items included, with its allowance.
+%%%
+%%% A bundle's records (each item's row, the bundle's status and times) are
+%%% dropped `bundler-retention-seconds' (default 7 days) after it seeded, so
+%%% a restart does not list every item ever taken. The cached copies stay.
 -module(dev_bundler).
--export([device_info/1, tx/3, item/3, queue_local/2, item_state/2, ensure_server/1]).
+-export([device_info/1, tx/3, item/3, spend/3, queue_local/2, item_state/2, ensure_server/1]).
 -export([get_state/0, get_state/1]).
 
 -include("include/hb.hrl").
@@ -47,8 +61,8 @@
 
 %%% Public interface.
 
-%% @doc Export `tx' and `item' as keys; the server functions are not keys.
-device_info(_) -> #{ exports => [<<"tx">>, <<"item">>] }.
+%% @doc Export `tx', `item' and `spend' as keys; the server functions are not keys.
+device_info(_) -> #{ exports => [<<"tx">>, <<"item">>, <<"spend">>] }.
 
 %% @doc An alias for `item/3'.
 -spec tx(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
@@ -75,7 +89,7 @@ item(_Base, Req, Opts) ->
     case verify_message(ItemToProcess, Opts) of
         {ok, Item} ->
             case accepts(Item, Opts) of
-                true -> queue_verified(Item, Req, Opts);
+                true -> admit(Item, Req, Opts);
                 false ->
                     {error, #{
                         <<"status">> => 403,
@@ -97,7 +111,7 @@ item(_Base, Req, Opts) ->
 %% device key, so no request reaches it, and `bundler-accept' does not apply.
 queue_local(Msg, Opts) ->
     case verify_message(Msg, Opts) of
-        {ok, Item} -> queue_verified(Item, #{}, Opts);
+        {ok, Item} -> admit(Item, #{}, Opts);
         {error, Reason} ->
             {error, #{
                 <<"status">> => 400,
@@ -107,7 +121,7 @@ queue_local(Msg, Opts) ->
     end.
 
 %% @doc Where this node's bundler is with an item (`dev_bundler_cache'):
-%% `queued', `posted', `{complete, SeededAt}' or `not_found'. Not a key.
+%% `queued', `{posted, PostedAt}', `{complete, SeededAt}' or `not_found'. Not a key.
 item_state(ItemID, Opts) -> dev_bundler_cache:item_state(ItemID, Opts).
 
 %% @doc Whether an item posted over HTTP is one this node pays to bundle: its
@@ -128,13 +142,145 @@ accepts(Item, Opts) ->
 addresses(Committers) ->
     [ A || C <- Committers, {ok, A} <- [hb_committer:address(hb_util:bin(C))] ].
 
-%% @doc Cache a verified item and queue it for its bundle.
-queue_verified(Item, Req, Opts) ->
-    ServerPID = ensure_server(Opts),
+%% @doc Take a verified item for a bundle, once, and within its signer's
+%% daily allowance. An item the bundler already holds (queued, or in a
+%% bundle still seeding) is answered as taken and queued no second time, so
+%% a sender that posts again, or falls back here after another bundler took
+%% it, never makes the wallet pay twice. Otherwise its bundled bytes are
+%% counted against its signer for the day (`spend/3') before anything is
+%% written: a signer on `bundler-accept-daily-bytes' past its allowance is
+%% refused 402, as an unfunded bundler is, and the sender goes elsewhere.
+admit(Item, Req, Opts) ->
     ItemID = hb_message:id(Item, signed, Opts),
-    % Size the item for its bundle before it is written anywhere, so an item
-    % that cannot be bundled is refused with nothing cached or indexed.
-    BundledSize = bundled_item_size(Item, Opts),
+    case held(ItemID, Opts) of
+        true ->
+            {ok, #{
+                <<"id">> => ItemID,
+                <<"timestamp">> => erlang:system_time(millisecond)
+            }};
+        false ->
+            % Size the item for its bundle before it is written anywhere, so
+            % an item that cannot be bundled is refused with nothing cached,
+            % indexed or counted.
+            BundledSize = bundled_item_size(Item, Opts),
+            Signer = signer(Item, Opts),
+            case reserve(Signer, BundledSize, Opts) of
+                ok -> queue_verified(Item, ItemID, BundledSize, Req, Opts);
+                {over, Used, Cap} ->
+                    {error, #{
+                        <<"status">> => 402,
+                        <<"error">> => <<"bundler-allowance-spent">>,
+                        <<"details">> =>
+                            <<"Daily allowance spent for ", Signer/binary, ": ",
+                                (integer_to_binary(Used))/binary, " of ",
+                                (integer_to_binary(Cap))/binary, " bytes.">>
+                    }};
+                {error, Reason} ->
+                    {error, #{
+                        <<"status">> => 503,
+                        <<"error">> => <<"bundler-allowance-unreadable">>,
+                        <<"details">> => error_to_bin(Reason)
+                    }}
+            end
+    end.
+
+%% Whether the bundler holds an item already: queued, or in a bundle still
+%% seeding. A state that cannot be read is not held: the item goes on, and
+%% its own cache write says what is wrong.
+held(ItemID, Opts) ->
+    try item_state(ItemID, Opts) of
+        queued -> true;
+        {posted, _} -> true;
+        _ -> false
+    catch _:_ -> false
+    end.
+
+%% The address an item's bytes are counted against: its first signer's.
+signer(Item, Opts) ->
+    case addresses(hb_message:signers(Item, Opts)) of
+        [Signer | _] -> Signer;
+        [] -> <<"unknown">>
+    end.
+
+%% @doc A signer's daily allowance in bundled bytes, from
+%% `bundler-accept-daily-bytes' (address to bytes), or `none'. It only
+%% limits: a signer is taken over HTTP only when on `bundler-accept'.
+daily_cap(Signer, Opts) ->
+    Caps = hb_opts:get(bundler_accept_daily_bytes, #{}, Opts),
+    case [ hb_util:int(V) || {K, V} <- maps:to_list(Caps),
+            {ok, A} <- [hb_committer:address(hb_util:bin(K))], A =:= Signer ] of
+        [Cap | _] -> Cap;
+        [] -> none
+    end.
+
+%% Count `Size' bytes against `Signer' for today, or say it would pass the
+%% signer's allowance. One process per bundler counts, an item at a time, so
+%% concurrent posts cannot each fit under the same allowance; it is not the
+%% bundler server, so a post never waits behind a dispatch. A count that
+%% cannot be read or written refuses a capped signer (its allowance cannot
+%% be checked) and only logs for one without a cap.
+reserve(Signer, Size, Opts) ->
+    Cap = daily_cap(Signer, Opts),
+    Ref = make_ref(),
+    spend_counter(Opts) ! {reserve, Signer, Size, Cap, self(), Ref},
+    Result =
+        receive {reserved, Ref, R} -> R
+        after 10000 -> {error, reserve_timeout}
+        end,
+    case {Result, Cap} of
+        {{error, Reason}, none} ->
+            ?event(warning, {bundler_spend_not_counted, {signer, Signer}, {reason, Reason}}),
+            ok;
+        _ -> Result
+    end.
+
+spend_counter(Opts) ->
+    Name = {bundler_spend, server_address(Opts)},
+    case hb_name:lookup(Name) of
+        PID when is_pid(PID) -> PID;
+        undefined -> hb_name:singleton(Name, fun() -> spend_loop(Opts) end)
+    end.
+
+spend_loop(Opts) ->
+    receive
+        {reserve, Signer, Size, Cap, From, Ref} ->
+            From ! {reserved, Ref,
+                try count(Signer, Size, Cap, Opts) catch _:Reason -> {error, Reason} end},
+            spend_loop(Opts)
+    end.
+
+%% Today's count for the signer, plus `Size', unless that passes `Cap'. A day
+%% is a UTC date.
+count(Signer, Size, Cap, Opts) ->
+    Day = today(),
+    Used = dev_bundler_cache:spent(Day, Signer, Opts),
+    case Cap =/= none andalso Used + Size > Cap of
+        true -> {over, Used, Cap};
+        false -> dev_bundler_cache:spend(Day, Signer, Used + Size, Opts)
+    end.
+
+today() ->
+    {{Y, M, D}, _} = calendar:universal_time(),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
+
+%% @doc The bytes this node's bundler took today (or on `day',
+%% `YYYY-MM-DD'), one row per signer (`signer', `bytes', and `daily-cap'
+%% where it has one). Read-only; local items count under their signer too.
+%% A list, not a map by address: header names lose an address's case.
+spend(_Base, Req, Opts) ->
+    Day = hb_util:bin(hb_maps:get(<<"day">>, Req, today(), Opts)),
+    Rows =
+        [ maps:merge(#{ <<"signer">> => Signer, <<"bytes">> => Bytes },
+            case daily_cap(Signer, Opts) of
+                none -> #{};
+                Cap -> #{ <<"daily-cap">> => Cap }
+            end)
+        || {Signer, Bytes} <- dev_bundler_cache:spent(Day, Opts) ],
+    {ok, #{ <<"day">> => Day, <<"signers">> => Rows }}.
+
+%% @doc Cache a verified item and queue it for its bundle.
+queue_verified(Item, ItemID, BundledSize, Req, Opts) ->
+    ServerPID = ensure_server(Opts),
     case cache_item(Item, Opts) of
         ok ->
             {ok, Metering} = hb_device_load:reference(<<"metering@1.0">>, Opts),
@@ -333,7 +479,33 @@ init(ItemIDs, Opts) ->
     },
     dev_bundler_recovery:recover_unbundled_items(self(), ItemIDs, Opts),
     dev_bundler_recovery:recover_bundles(self(), Opts),
+    start_retention(Opts),
     server(assign_tasks(InitialState), Opts).
+
+%% @doc Drop the records of bundles seeded more than
+%% `bundler-retention-seconds' ago (default 7 days; 0 keeps everything),
+%% every `bundler-retention-interval-ms' (default an hour), beside the server
+%% and linked to it. Every bundled item leaves rows that a restart lists in
+%% full; an item's window is confirmed or re-posted elsewhere long before.
+start_retention(Opts) ->
+    Keep = hb_util:int(hb_opts:get(bundler_retention_seconds, 7 * 86400, Opts)),
+    Every = hb_util:int(hb_opts:get(bundler_retention_interval_ms, 3600000, Opts)),
+    case Keep > 0 of
+        false -> ok;
+        true ->
+            spawn_link(fun() -> retention_loop(Keep, Every, Opts) end),
+            ok
+    end.
+
+retention_loop(Keep, Every, Opts) ->
+    try dev_bundler_cache:prune(erlang:system_time(second) - Keep, Opts) of
+        {ok, Pruned} -> ?event(bundler_short, {bundler_records_pruned, Pruned});
+        {error, Reason} -> ?event(warning, {bundler_records_not_pruned, Reason})
+    catch Class:Reason:Stack ->
+        ?event(warning, {bundler_retention_failed, Class, Reason, Stack})
+    end,
+    timer:sleep(Every),
+    retention_loop(Keep, Every, Opts).
 
 %% @doc The main loop of the bundler server.
 server(State = #state{max_idle_time = MaxIdleTime}, Opts) ->
