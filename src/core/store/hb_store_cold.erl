@@ -2078,11 +2078,13 @@ results_name(F) ->
 
 %% @doc The archived results of slot `Slot' of `P', from this node's folder:
 %% `{ok, Results}', `not_found', or `{error, {cold_io, Why}}' when the share
-%% could not be read. A request waits on it, so it is `foreground'; the file
-%% is small (a few hundred KB) and its digest is checked.
+%% could not be read. A request waits on it, so it is `foreground', with the
+%% time an old slot's read is given (`reader/2'): an uncached listing of a
+%% results folder over the home link took 1.3 s, and with the file the bare
+%% 2 s ran out (Paralith 2026-12-04). The file's digest is checked.
 read_results(P0, Slot, Opts) when is_integer(Slot), Slot >= 0 ->
     P = hb_util:human_id(P0),
-    case fg(config(Opts)) of
+    case reader(config(Opts), Opts) of
         undefined -> not_found;
         Cfg ->
             try

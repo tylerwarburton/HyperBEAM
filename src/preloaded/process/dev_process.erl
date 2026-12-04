@@ -2245,6 +2245,14 @@ results_archive_serves_old_results_test_() ->
         || Slot <- [7, 9, 20, 23] ],
         ?assertEqual([], history_jobs(ProcID)),
         ?assertEqual(Before, slot_executions()),
+        % A request's archive read is given the time a file takes, not the
+        % bare `read-timeout-ms': prod (2026-12-04, 18:10 UTC) listed the
+        % venue's results folder uncached in 1.3 s over a 119 ms link, so
+        % with the file the 2 s budget ran out and the read fell back to 402.
+        Cold = hb_opts:get(<<"cold-tier">>, #{}, Opts),
+        Slow = Opts#{ <<"cold-tier">> => Cold#{ <<"read-timeout-ms">> => 0 } },
+        {ok, R9} = hb_ao:resolve(Process, #{ <<"path">> => <<"results">>, <<"results">> => 9 }, Slow),
+        ?assertEqual(<<"10">>, hb_ao:get(<<"output/data">>, R9, Opts)),
         % A slot still held is read as it always was.
         {ok, Held} = Results(30),
         ?assertEqual(<<"31">>, hb_ao:get(<<"output/data">>, Held, Opts)),
