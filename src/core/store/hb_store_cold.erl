@@ -188,7 +188,7 @@
 %%%                            `false' to never ask
 -module(hb_store_cold).
 -export([maybe_start/1, status/0, tick/1, config/1]).
--export([read_assignment/3, restore_checkpoint/3, ship_replica/3, restore_replica/4]).
+-export([read_assignment/3, restore_checkpoint/3, checkpoint_below/3, ship_replica/3, restore_replica/4]).
 -export([seen/4, register_source/1, restore/2, repair_range/5]).
 %% A read-only store (`store-module' `hb_store_cold'): reads by ID from the share.
 -export([scope/1, read/3]).
@@ -1837,36 +1837,80 @@ pstate_names(Store, Path) ->
         _ -> []
     end.
 
+%% @doc The newest checkpoint of `P' at or below `Target' that a state can be
+%% rebuilt from: one held here, or else one shipped to this node's folder or a
+%% trusted peer's. `{ok, Slot}', `none', or `{error, {cold_io, Why}}' when the
+%% share could not be listed -- which says nothing about what it holds, so it
+%% is never read as `none'. Only names are listed; nothing is read.
+checkpoint_below(P0, Target, Opts) ->
+    P = hb_util:human_id(P0),
+    case [ S || S <- pstate_slots(hb_store_retention:store(Opts), P, <<"s">>), S =< Target ] of
+        [_ | _] = Local -> {ok, lists:max(Local)};
+        [] ->
+            case fg(config(Opts)) of
+                undefined -> none;
+                Cfg ->
+                    try shipped(Cfg, P, -1, Target) of
+                        [] -> none;
+                        [{S, _} | _] -> {ok, S}
+                    catch throw:{cold_io, Why} -> {error, {cold_io, Why}}
+                    end
+            end
+    end.
+
 %% @doc Put back the newest shipped checkpoint of `P' at or below `Target'
 %% that is newer than any held locally, from this node's folder or a trusted
-%% peer's: `{ok, Slot}' or `not_found'. A process's state is a function of
-%% its messages, so a checkpoint is only as good as whoever computed it.
+%% peer's: `{ok, Slot}', `not_found', or `{error, {cold_io, Why}}' when the
+%% share could not be read (a miss there is not "none": a caller that took it
+%% for one would rebuild from further back). A process's state is a function
+%% of its messages, so a checkpoint is only as good as whoever computed it.
+%%
+%% A caller off the request path (`cold-read' => `background': a rebuild of an
+%% old slot) is given each file's size at `min-rate-bytes'; a request waits at
+%% most `read-timeout-ms' (2 s). A rebuild of the venue (prod, 2026-12-04)
+%% wanted a 20 MB checkpoint, which an uncached read over the share's link
+%% can take longer than that to bring.
 restore_checkpoint(P0, Target, Opts) ->
     P = hb_util:human_id(P0),
-    case fg(config(Opts)) of
+    case config(Opts) of
         undefined -> not_found;
-        Cfg ->
+        Cfg0 ->
+            Cfg = fg(Cfg0),
+            Reader =
+                case is_map(Opts) andalso maps:get(<<"cold-read">>, Opts, <<"foreground">>) of
+                    <<"background">> -> Cfg0;
+                    _ -> Cfg
+                end,
             try
                 Main = hb_store_retention:store(Opts),
                 Local = [ S || S <- pstate_slots(Main, P, <<"s">>), S =< Target ],
                 Floor = lists:max([-1 | Local]),
-                Dirs = [ maps:get(path, Cfg) | [ maps:get(path, Peer) || Peer <- maps:get(peers, Cfg),
-                                                                         maps:get(trusted, Peer) ] ],
-                Candidates =
-                    lists:reverse(lists:sort(
-                        [ {S, filename:join([Dir, "checkpoints", hb_util:list(P), F])}
-                        || Dir <- Dirs,
-                           F <- list_dir(Cfg, filename:join([Dir, "checkpoints", hb_util:list(P)])),
-                           {S, _, _} <- [checkpoint_name(F)],
-                           S > Floor, S =< Target ])),
-                restore_first(Cfg, Main, P, Candidates)
-            catch _:_ -> not_found
+                restore_first(Reader, Main, P, shipped(Cfg, P, Floor, Target))
+            catch
+                throw:{cold_io, Why} -> {error, {cold_io, Why}};
+                _:_ -> not_found
             end
     end.
 
+%% The checkpoints of `P' shipped above `Floor' and at or below `Target',
+%% newest first, as `{Slot, File}'.
+shipped(Cfg, P, Floor, Target) ->
+    Dirs = [ maps:get(path, Cfg) | [ maps:get(path, Peer) || Peer <- maps:get(peers, Cfg),
+                                                             maps:get(trusted, Peer) ] ],
+    lists:reverse(lists:sort(
+        [ {S, filename:join([Dir, "checkpoints", hb_util:list(P), F])}
+        || Dir <- Dirs,
+           F <- list_dir(Cfg, filename:join([Dir, "checkpoints", hb_util:list(P)])),
+           {S, _, _} <- [checkpoint_name(F)],
+           S > Floor, S =< Target ])).
+
+%% A file read off the request path is allowed its size at `min-rate-bytes'.
+for_file(#{ kind := foreground } = Cfg, _File) -> Cfg;
+for_file(Cfg, File) -> sized(Cfg, io(Cfg, fun() -> hb_file:file_size(File) end)).
+
 restore_first(_Cfg, _Main, _P, []) -> not_found;
 restore_first(Cfg, Main, P, [{S, File} | Rest]) ->
-    case read_checkpoint(Cfg, P, S, File) of
+    case read_checkpoint(for_file(Cfg, File), P, S, File) of
         {ok, Rows} ->
             % A restored checkpoint is a checkpoint like one written off the
             % slot: into the checkpoint environment (`hb_store_pstate').

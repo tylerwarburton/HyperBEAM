@@ -353,27 +353,90 @@ compute_uncached(ProcID, ProcBase, Req, Slot, Opts) ->
 %% definition and the messages before it. The rebuild is a job off the
 %% request (`hb_history'): the request is answered 202 with its progress and
 %% ETA, repeats join it, and the rebuilt state is kept for later reads.
+%%
+%% A replay is the most expensive read a node does, so it is never started
+%% for free (`process-history-replay', default `paid'): a request that would
+%% start one is answered 402 with the slots it would replay, and starts
+%% nothing. This node takes no payment for replays yet, so `paid' starts none;
+%% `true' replays for anyone (an operator's choice), `false' refuses with 410.
+%% A rebuilt state already held, or a job already running, is joined free.
 history(ProcID, ProcBase, Req, Slot, Head, Opts) ->
-    case hb_opts:get(<<"process-history-replay">>, true, Opts) of
-        false ->
+    case history_mode(Opts) of
+        refuse ->
             ?event(compute, {refused_pruned_slot, ProcID, Slot, Head}, Opts),
             {error, pruned_slot_error(ProcID, Slot, Head)};
-        _ ->
-            Run = fun(Job) ->
-                history_replay(ProcID, ProcBase, Req, Slot, Opts#{ <<"history-job">> => Job })
-            end,
-            case hb_history:request(hb_util:human_id(ProcID), Slot, Run, Opts) of
-                {pending, Info} ->
-                    {error, #{ <<"status">> => 202,
-                               <<"retry-after">> => retry_after(Info),
-                               <<"body">> => rebuilding(ProcID, Slot, Info) }};
-                {busy, #{ running := N }} ->
-                    ?event(compute, {history_replay_busy, ProcID, Slot}, Opts),
-                    {error, #{ <<"status">> => 503, <<"retry-after">> => 30,
-                               <<"body">> => <<"Busy rebuilding ", (integer_to_binary(N))/binary,
-                                               " other old slots. Retry.">> }};
-                Result -> Result
+        Mode ->
+            % Decided before any job exists: a rebuild starts from the nearest
+            % checkpoint at or below the slot, held here or on the cold tier.
+            % With none, the only base left is the definition, which a pruned
+            % process is never replayed from: refused, whoever asked. A share
+            % that cannot be listed is not "none": retry.
+            case hb_store_cold:checkpoint_below(ProcID, Slot, Opts) of
+                {ok, From} -> history_job(ProcID, ProcBase, Req, Slot, From, Mode, Opts);
+                {error, Why} ->
+                    ?event(compute, {history_cold_unreadable, ProcID, Slot, Why}, Opts),
+                    {error, cold_unreadable_error(ProcID)};
+                none ->
+                    case from_start_allowed(ProcID, Opts) of
+                        ok -> history_job(ProcID, ProcBase, Req, Slot, -1, Mode, Opts);
+                        {refused, _Floor} ->
+                            ?event(compute, {refused_pruned_slot, ProcID, Slot, Head}, Opts),
+                            {error, pruned_slot_error(ProcID, Slot, Head)}
+                    end
             end
+    end.
+
+history_mode(Opts) ->
+    case hb_opts:get(<<"process-history-replay">>, <<"paid">>, Opts) of
+        V when V =:= false; V =:= <<"false">> -> refuse;
+        V when V =:= true; V =:= <<"true">> -> free;
+        _ -> paid
+    end.
+
+%% The 402 of a replay nobody has paid for: what it would cost, in slots.
+unpaid_replay_error(ProcID, Slot, From) ->
+    Slots = Slot - From,
+    #{ <<"status">> => 402,
+       <<"gas-reason">> => <<"historical">>,
+       <<"replay-slots">> => Slots,
+       <<"body">> =>
+           iolist_to_binary(io_lib:format(
+               "Slot ~b of ~s is no longer stored: reading it replays ~b slots from ~s. "
+               "Historical replays are paid, and this node does not take payment for them yet.",
+               [Slot, hb_util:human_id(ProcID), Slots,
+                case From of -1 -> "its start"; _ -> "the checkpoint at slot " ++ integer_to_list(From) end])) }.
+
+cold_unreadable_error(ProcID) ->
+    #{ <<"status">> => 503, <<"retry-after">> => 30,
+       <<"body">> => <<"The checkpoints of ", (hb_util:bin(ProcID))/binary,
+                       " on the cold tier cannot be read now. Retry.">> }.
+
+history_job(ProcID, ProcBase, Req, Slot, From, Mode, Opts) ->
+    Run = fun(Job) ->
+        history_replay(ProcID, ProcBase, Req, Slot, Opts#{ <<"history-job">> => Job })
+    end,
+    % Asked only when no held state or running job answers the request.
+    Admit =
+        fun() ->
+            case Mode of
+                free -> ok;
+                paid ->
+                    ?event(compute, {history_replay_unpaid, ProcID, Slot, {from, From}}, Opts),
+                    {refused, unpaid_replay_error(ProcID, Slot, From)}
+            end
+        end,
+    case hb_history:request(hb_util:human_id(ProcID), Slot, Run, Admit, Opts) of
+        {refused, Error} -> {error, Error};
+        {pending, Info} ->
+            {error, #{ <<"status">> => 202,
+                       <<"retry-after">> => retry_after(Info),
+                       <<"body">> => rebuilding(ProcID, Slot, Info) }};
+        {busy, #{ running := N }} ->
+            ?event(compute, {history_replay_busy, ProcID, Slot}, Opts),
+            {error, #{ <<"status">> => 503, <<"retry-after">> => 30,
+                       <<"body">> => <<"Busy rebuilding ", (integer_to_binary(N))/binary,
+                                       " other old slots. Retry.">> }};
+        Result -> Result
     end.
 
 retry_after(#{ eta_seconds := ETA }) when is_integer(ETA) -> max(1, min(60, ETA));
@@ -397,12 +460,23 @@ history_replay(ProcID, ProcBase, Req, Slot, Opts) ->
         <<"process-snapshot-slots">> => false,
         <<"process-snapshot-time">> => false,
         <<"process-snapshot-replay-ms">> => false,
-        <<"process-replay-from-start">> => true
+        % Off the request: a shipped checkpoint is given its size's time.
+        <<"cold-read">> => <<"background">>
     },
     T0 = erlang:monotonic_time(millisecond),
     % A shipped checkpoint nearer the slot than any held here is put back
-    % first (`hb_store_cold'), so the replay is the shorter one.
-    _ = hb_store_cold:restore_checkpoint(ProcID, Slot, Opts),
+    % first (`hb_store_cold'), so the replay is the shorter one. The pruned
+    % guard of `ensure_loaded/3' stays on: a job never falls back to the
+    % definition of a pruned process (prod, 2026-12-04: it did, and replayed
+    % the venue from slot 0).
+    case hb_store_cold:restore_checkpoint(ProcID, Slot, HOpts) of
+        {error, Why} ->
+            ?event(compute, {history_cold_unreadable, ProcID, Slot, Why}, Opts),
+            {error, cold_unreadable_error(ProcID)};
+        _ -> history_from_checkpoint(ProcID, ProcBase, Req, Slot, HOpts, T0, Opts)
+    end.
+
+history_from_checkpoint(ProcID, ProcBase, Req, Slot, HOpts, T0, Opts) ->
     Definition = hb_maps:get(<<"process">>, ProcBase, ProcBase, Opts),
     case ensure_loaded(Definition, Req#{ <<"slot">> => Slot }, HOpts) of
         {ok, Loaded} ->
@@ -1334,15 +1408,19 @@ ensure_loaded_state(Base, Req, Opts) ->
 %% never deleted any of its state, and nothing of it is stored or its lowest
 %% stored slot is slot 0. Retention keeps every snapshot, slot 0's among
 %% them, so a lowest slot of 0 alone does not say nothing was pruned: the
-%% marker does (`lib_process_cache:pruned/2').
-restorable_from_start(ProcID, Opts) ->
-    case hb_opts:get(<<"process-replay-from-start">>, false, Opts) == true orelse
-            {lib_process_cache:pruned(ProcID, Opts), lib_process_cache:stored_floor(ProcID, Opts)} of
-        true -> ok;
+%% marker does (`lib_process_cache:pruned/2'). A refusal is reported as a
+%% process failure; `from_start_allowed/2' is the same decision, unreported.
+from_start_allowed(ProcID, Opts) ->
+    case {lib_process_cache:pruned(ProcID, Opts), lib_process_cache:stored_floor(ProcID, Opts)} of
         {false, none} -> ok;
         {false, {ok, 0}} -> ok;
-        {_, Lowest} ->
-            Floor = case Lowest of {ok, F} -> F; none -> 0 end,
+        {_, Lowest} -> {refused, case Lowest of {ok, F} -> F; none -> 0 end}
+    end.
+
+restorable_from_start(ProcID, Opts) ->
+    case from_start_allowed(ProcID, Opts) of
+        ok -> ok;
+        {refused, Floor} ->
             ?event(compute, {refused_restore_from_start, ProcID, {lowest_stored, Floor}}, Opts),
             Failure =
                 #{
@@ -1445,7 +1523,19 @@ ensure_loaded_state_inner(Base, Req, Opts) ->
                             Opts) of
                         {ok, _} -> ensure_loaded_state_inner(Base, Req, Opts);
                         not_found ->
-                            ensure_loaded_state_inner(Base, Req#{ <<"cold-tried">> => true }, Opts)
+                            ensure_loaded_state_inner(Base, Req#{ <<"cold-tried">> => true }, Opts);
+                        {error, Why} ->
+                            % An unreadable share is not "no checkpoint": only
+                            % a process that may start from its definition goes
+                            % on without it; any other waits for the share.
+                            case from_start_allowed(ProcID, Opts) of
+                                ok ->
+                                    ensure_loaded_state_inner(Base,
+                                        Req#{ <<"cold-tried">> => true }, Opts);
+                                {refused, _} ->
+                                    ?event(compute, {cold_checkpoint_unreadable, ProcID, Why}, Opts),
+                                    {error, cold_unreadable_error(ProcID)}
+                            end
                     end;
                 {error, not_found} ->
                     % If we do not have a checkpoint, initialize the
@@ -1784,7 +1874,9 @@ pruned_setup(Slots) ->
             <<"spawn-worker">> => true,
             <<"process-workers">> => true,
             <<"process-worker-spawn">> => true,
-            <<"await-inprogress">> => named
+            <<"await-inprogress">> => named,
+            % The operator's choice: replays for anyone, unpaid.
+            <<"process-history-replay">> => true
         },
     Process = hb_process_test_vectors:lua_patch_process(pruned_counter_script(), Opts),
     {ok, _} = hb_cache:write(Process, Opts),
@@ -2008,6 +2100,164 @@ now_refreshes_only_stored_head_test_() ->
         ?assertEqual({ok, 0}, lib_process_cache:latest_slot(ProcID, Opts)),
         ?assertMatch({failure, _}, now(Base, #{ <<"max-age">> => 0 }, Opts)),
         ?assertEqual({ok, 0}, lib_process_cache:latest_slot(ProcID, Opts))
+    end}.
+
+%% A pruned process whose checkpoints below its floor survive only on the cold
+%% tier, as the order-book venue's on prod: shipped at 10 and 30, every local
+%% marker below 30 gone.
+cold_history_setup() ->
+    application:ensure_all_started(hb),
+    Dir = "/tmp/hb-history-cold-" ++ integer_to_list(erlang:unique_integer([positive])),
+    Opts =
+        #{
+            <<"store">> => hb_test_utils:test_store(hb_store_lmdb),
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"process-state-blobs">> => true,
+            <<"process-delta-cache">> => true,
+            <<"process-hot-cache-slots">> => 0,
+            <<"process-snapshot-slots">> => 5,
+            <<"process-checkpoint-bucket-seconds">> => false,
+            <<"process-snapshot-time">> => false,
+            <<"process-snapshot-target">> => false,
+            <<"process-compute-on-schedule">> => false,
+            <<"spawn-worker">> => true,
+            <<"process-workers">> => true,
+            <<"process-worker-spawn">> => true,
+            <<"await-inprogress">> => named,
+            <<"cold-tier">> => #{
+                <<"path">> => list_to_binary(Dir ++ "/share/me"),
+                <<"checkpoint-every-seconds">> => 0,
+                <<"prune-local-slots">> => false,
+                <<"hot-slots">> => 1000000,
+                <<"hot-slots-floor">> => 1000000,
+                <<"io-timeout-ms">> => 2000,
+                <<"arweave-gateway">> => false
+            }
+        },
+    Process = hb_process_test_vectors:lua_patch_process(pruned_counter_script(), Opts),
+    {ok, _} = hb_cache:write(Process, Opts),
+    ProcID = hb_message:id(Process, all, Opts),
+    [ hb_process_test_vectors:schedule_test_message(
+          Process, <<"inc">>, #{ <<"n">> => N }, Opts)
+    || N <- lists:seq(1, 31) ],
+    ComputeTo = fun(Slot) ->
+        {ok, _} = hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>, <<"slot">> => Slot }, Opts),
+        ok = lib_process_cache:await_checkpoint(ProcID),
+        _ = hb_store_cold:tick(Opts)
+    end,
+    ComputeTo(12),
+    ComputeTo(30),
+    Shipped =
+        lists:sort([ binary_to_integer(hd(binary:split(list_to_binary(filename:basename(F)), <<"-">>)))
+        || F <- filelib:wildcard(Dir ++ "/share/me/checkpoints/" ++ hb_util:list(hb_util:human_id(ProcID)) ++ "/*.hbc") ]),
+    ?assertEqual([10, 30], Shipped),
+    #{ deleted := Deleted } =
+        hb_store_retention:retain(Opts#{ <<"store-retention-keep-seconds">> => 0,
+            <<"store-retention-keep-slots">> => 0,
+            <<"store-retention-checkpoint-tiers">> => [[3600, 24]] }),
+    ?assert(Deleted > 0),
+    Store = hb_opts:get(<<"store">>, undefined, Opts),
+    Below = [ S || S <- hb_process_test_vectors:pstate_slots(ProcID, <<"s">>, Opts), S < 30 ],
+    Markers =
+        [ <<"pstate/", ProcID/binary, "/s/",
+            (iolist_to_binary(io_lib:format("~12..0B", [S])))/binary>>
+        || S <- Below ],
+    [ {ok, _} = elmdb:delete_batch(maps:get(<<"db">>, hb_store:find(Env)), Markers)
+    || Markers =/= [], Env <- hb_store_pstate:stores_for(Store, hd(Markers)) ],
+    ?assertEqual([], [ S || S <- hb_process_test_vectors:pstate_slots(ProcID, <<"s">>, Opts), S < 30 ]),
+    ?assert(lib_process_cache:pruned(ProcID, Opts)),
+    {Process, ProcID, Opts}.
+
+history_jobs(ProcID) ->
+    P = hb_util:human_id(ProcID),
+    [ J || J = #{ process := JP } <- maps:get(jobs, hb_history:status()), JP =:= P ].
+
+%% @doc Prod, 2026-12-04: a read-only GET of the venue's compute at slot
+%% 1,200,005 (head 4.6M, floor 4,617,000) replayed it from its definition,
+%% slot 0, though the cold tier held a checkpoint at 1,179,000. A historical
+%% read starts from the nearest checkpoint at or below its slot, here one put
+%% back from the cold tier: exactly the slots after it are executed.
+history_starts_from_cold_checkpoint_test_() ->
+    {timeout, 180, fun() ->
+        {Process, ProcID, Opts0} = cold_history_setup(),
+        Opts = Opts0#{ <<"process-history-replay">> => true },
+        Before = slot_executions(),
+        Compute = fun() -> hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>, <<"slot">> => 20 }, Opts) end,
+        ?assertMatch({error, #{ <<"status">> := 202 }}, Compute()),
+        Await =
+            fun Await(N) ->
+                case Compute() of
+                    {ok, State} -> State;
+                    {error, #{ <<"status">> := 202 }} when N > 0 -> timer:sleep(100), Await(N - 1)
+                end
+            end,
+        ?assertEqual(<<"21">>, hb_ao:get(<<"count">>, Await(300), Opts)),
+        ?assertEqual(10, slot_executions() - Before),
+        ?assertEqual([], history_jobs(ProcID))
+    end}.
+
+%% @doc Tyler, 2026-12-04: "historical things we don't serve for free". By
+%% default a read that needs a replay is paid: unpaid, it is answered 402 with
+%% the slots it would replay (from the checkpoint at 10 to 20: 10), and no job
+%% starts, however often it is asked. A state already rebuilt is not charged
+%% for again.
+history_replay_is_paid_test_() ->
+    {timeout, 180, fun() ->
+        {Process, ProcID, Opts} = cold_history_setup(),
+        Before = slot_executions(),
+        Compute = fun(O) -> hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>, <<"slot">> => 20 }, O) end,
+        [ ?assertMatch({error, #{ <<"status">> := 402, <<"replay-slots">> := 10,
+                                  <<"gas-reason">> := <<"historical">> }}, Compute(Opts))
+        || _ <- lists:seq(1, 3) ],
+        ?assertEqual([], history_jobs(ProcID)),
+        timer:sleep(500),
+        ?assertEqual(Before, slot_executions()),
+        % Rebuilt once (an operator's free replay), it is then read by anyone.
+        Free = Opts#{ <<"process-history-replay">> => true },
+        Await =
+            fun Await(N) ->
+                case Compute(Free) of
+                    {ok, State} -> State;
+                    {error, #{ <<"status">> := 202 }} when N > 0 -> timer:sleep(100), Await(N - 1)
+                end
+            end,
+        _ = Await(300),
+        ?assertMatch({ok, _}, Compute(Opts))
+    end}.
+
+%% @doc Below the lowest checkpoint there is nothing a pruned process's state
+%% can be rebuilt from but its definition: the read is refused with a 410 at
+%% once, and no replay is started -- by anyone, for any slot below it. (Slot
+%% 0's state, like the newest ones, is still stored: a read, not a replay.)
+history_below_lowest_checkpoint_is_refused_test_() ->
+    {timeout, 180, fun() ->
+        {Process, ProcID, Opts} = cold_history_setup(),
+        Before = slot_executions(),
+        [ ?assertMatch({error, #{ <<"status">> := 410 }},
+              hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>, <<"slot">> => Slot }, Opts))
+        || Slot <- [7, 9] ],
+        ?assertEqual([], history_jobs(ProcID)),
+        timer:sleep(500),
+        ?assertEqual(Before, slot_executions())
+    end}.
+
+%% @doc A cold tier that cannot be read is not "no checkpoint": the read is
+%% answered 503 (retry), and nothing is replayed from the definition.
+history_with_unreadable_cold_tier_is_retried_test_() ->
+    {timeout, 180, fun() ->
+        {Process, ProcID, Opts} = cold_history_setup(),
+        Key = {hb_store_cold, status},
+        Saved = persistent_term:get(Key, #{}),
+        Before = slot_executions(),
+        try
+            persistent_term:put(Key, Saved#{ available => false }),
+            ?assertMatch({error, #{ <<"status">> := 503 }},
+                hb_ao:resolve(Process, #{ <<"path">> => <<"compute">>, <<"slot">> => 20 }, Opts)),
+            ?assertEqual([], history_jobs(ProcID)),
+            timer:sleep(500),
+            ?assertEqual(Before, slot_executions())
+        after persistent_term:put(Key, Saved)
+        end
     end}.
 
 %% @doc A process with no checkpoint left to restore from, whose low slots
