@@ -1938,7 +1938,8 @@ shared_bundler() ->
             <<"store">> => hb_test_utils:test_store(hb_store_lmdb),
             <<"bundler-accept">> => [Signer],
             % Room for the first item, not for a second.
-            <<"bundler-accept-daily-bytes">> => #{ Signer => byte_size(First) + 100 },
+            <<"bundler-accept-daily-bytes">> =>
+                [#{ <<"address">> => Signer, <<"bytes">> => byte_size(First) + 100 }],
             <<"bundler-max-bundle-dispatch-delay">> => 600000,
             <<"bundler-max-idle-time">> => 600000
         }),
