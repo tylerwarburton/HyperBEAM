@@ -2033,8 +2033,7 @@ shared_bundler() ->
         ?assertEqual({ok, 1}, post(First, Sender)),
         Spend = fun() ->
             {ok, S} = hb_http:get(Node, <<"/~bundler@1.0/spend">>, #{}),
-            Rows = hb_cache:ensure_all_loaded(hb_maps:get(<<"signers">>, S, [], #{}), #{}),
-            List = case Rows of L when is_list(L) -> L; M -> hb_util:message_to_ordered_list(M) end,
+            List = hb_json:decode(hb_maps:get(<<"signers">>, S, <<"[]">>, #{})),
             case [ R || R <- List, hb_maps:get(<<"signer">>, R, none, #{}) =:= Signer ] of
                 [Row] -> Row;
                 [] -> #{}
