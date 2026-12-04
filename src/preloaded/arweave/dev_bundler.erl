@@ -266,7 +266,8 @@ today() ->
 %% @doc The bytes this node's bundler took today (or on `day',
 %% `YYYY-MM-DD'), one row per signer (`signer', `bytes', and `daily-cap'
 %% where it has one). Read-only; local items count under their signer too.
-%% A list, not a map by address: header names lose an address's case.
+%% `signers' is JSON text: a nested list would be answered as a link to
+%% it, and a map by address would lose the address's case in header names.
 spend(_Base, Req, Opts) ->
     Day = hb_util:bin(hb_maps:get(<<"day">>, Req, today(), Opts)),
     Rows =
@@ -276,7 +277,7 @@ spend(_Base, Req, Opts) ->
                 Cap -> #{ <<"daily-cap">> => Cap }
             end)
         || {Signer, Bytes} <- dev_bundler_cache:spent(Day, Opts) ],
-    {ok, #{ <<"day">> => Day, <<"signers">> => Rows }}.
+    {ok, #{ <<"day">> => Day, <<"signers">> => hb_json:encode(Rows) }}.
 
 %% @doc Cache a verified item and queue it for its bundle.
 queue_verified(Item, ItemID, BundledSize, Req, Opts) ->
