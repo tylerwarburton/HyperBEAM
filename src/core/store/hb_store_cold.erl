@@ -514,13 +514,16 @@ fg(Cfg) -> Cfg#{ kind => foreground, io_timeout => maps:get(read_timeout, Cfg) }
 
 %% The settings of a read of an old slot: `foreground', unless the caller is
 %% not a request and says so (`cold-read' => `background': the schedule's
-%% uploader, its sender scan). A background read waits for its place and is
-%% allowed the time a whole range file takes at `min-rate-bytes'.
+%% uploader, its sender scan). A background read waits for its place. Both
+%% are allowed the time a whole range file takes at `min-rate-bytes', as a
+%% read by ID is: a request's 2 s did not cover listing a process's slots
+%% folder over the home link (9,485 entries: 2.6 s, Paralith 2026-12-04), so
+%% the first read of an old page always timed out.
 reader(undefined, _Opts) -> undefined;
 reader(Cfg, Opts) ->
     case is_map(Opts) andalso maps:get(<<"cold-read">>, Opts, <<"foreground">>) of
         <<"background">> -> sized(Cfg, maps:get(range_bytes, Cfg));
-        _ -> fg(Cfg)
+        _ -> sized(fg(Cfg), maps:get(range_bytes, Cfg))
     end.
 
 %% Write a term as a cold file, durably: `.tmp', synced, renamed. `{Bytes,
