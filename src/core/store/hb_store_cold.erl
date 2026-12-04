@@ -189,6 +189,7 @@
 -module(hb_store_cold).
 -export([maybe_start/1, status/0, tick/1, config/1]).
 -export([read_assignment/3, restore_checkpoint/3, checkpoint_below/3, ship_replica/3, restore_replica/4]).
+-export([register_results/2, read_results/3]).
 -export([seen/4, register_source/1, restore/2, repair_range/5]).
 %% A read-only store (`store-module' `hb_store_cold'): reads by ID from the share.
 -export([scope/1, read/3]).
@@ -213,6 +214,9 @@
 %% The newest range files whose dedupe IDs `seen/4' fetched, at most.
 -define(SEEN_FILES, 256).
 -define(DAY_MS, 86400000).
+-define(RESULTS, {?MODULE, results}).
+%% Slots per folder of a process's results files.
+-define(RESULTS_FOLDER, 1000000).
 
 %%% Configuration
 
@@ -251,6 +255,8 @@ config(Opts) ->
                     end,
                 verify_prefix => hb_util:list(maps:get(<<"verify-prefix">>, C, <<>>)),
                 checkpoint_every_ms => max(0, Int(<<"checkpoint-every-seconds">>, 3600)) * 1000,
+                results_range => max(1, Int(<<"results-range-slots">>, 1000)),
+                results_wait_ms => max(0, Int(<<"results-wait-seconds">>, 3600)) * 1000,
                 thinning => thinning(maps:get(<<"checkpoint-thinning">>, C, [[30, 5], [365, 25]])),
                 concurrency => max(1, Int(<<"concurrency">>, 4)),
                 ranges_per_round => max(1, Int(<<"ranges-per-round">>, 4)),
@@ -363,8 +369,11 @@ round(Cfg, Opts) ->
             true -> #{ skipped => Level };
             false -> run_phase(checkpoints, fun() -> ship_checkpoints(Cfg, Opts) end)
         end,
-    Reached = maps:get(done, Slots, 0) + maps:get(done, Checkpoints, 0),
-    Failures = lists:append([ maps:get(failures, R, []) || R <- [Slots, Prune, Retire, Checkpoints] ]),
+    % Results are small and their local rows go with retention, not with
+    % the share: they ship whatever the disk level.
+    Results = run_phase(results, fun() -> ship_results(Cfg, Opts) end),
+    Reached = maps:get(done, Slots, 0) + maps:get(done, Checkpoints, 0) + maps:get(done, Results, 0),
+    Failures = lists:append([ maps:get(failures, R, []) || R <- [Slots, Prune, Retire, Checkpoints, Results] ]),
     Result =
         case {Failures, Reached} of
             {[{_, Why} | _], 0} -> {error, Why};
@@ -380,6 +389,8 @@ round(Cfg, Opts) ->
                 + maps:get(bytes, Slots, 0) + maps:get(bytes, Checkpoints, 0),
             slot_bytes => maps:get(slot_bytes, S, 0) + maps:get(bytes, Slots, 0),
             checkpoint_bytes => maps:get(checkpoint_bytes, S, 0) + maps:get(bytes, Checkpoints, 0),
+            results_bytes => maps:get(results_bytes, S, 0) + maps:get(bytes, Results, 0),
+            results_files => maps:get(results_files, S, 0) + maps:get(done, Results, 0),
             verified_ranges => maps:get(verified_ranges, S, 0) + maps:get(verified, Slots, 0),
             verified_checkpoints => maps:get(verified_checkpoints, S, 0) + maps:get(done, Checkpoints, 0),
             pruned_slots => maps:get(pruned_slots, S, 0) + maps:get(pruned, Prune, 0),
@@ -503,13 +514,16 @@ fg(Cfg) -> Cfg#{ kind => foreground, io_timeout => maps:get(read_timeout, Cfg) }
 
 %% The settings of a read of an old slot: `foreground', unless the caller is
 %% not a request and says so (`cold-read' => `background': the schedule's
-%% uploader, its sender scan). A background read waits for its place and is
-%% allowed the time a whole range file takes at `min-rate-bytes'.
+%% uploader, its sender scan). A background read waits for its place. Both
+%% are allowed the time a whole range file takes at `min-rate-bytes', as a
+%% read by ID is: a request's 2 s did not cover listing a process's slots
+%% folder over the home link (9,485 entries: 2.6 s, Paralith 2026-12-04), so
+%% the first read of an old page always timed out.
 reader(undefined, _Opts) -> undefined;
 reader(Cfg, Opts) ->
     case is_map(Opts) andalso maps:get(<<"cold-read">>, Opts, <<"foreground">>) of
         <<"background">> -> sized(Cfg, maps:get(range_bytes, Cfg));
-        _ -> fg(Cfg)
+        _ -> sized(fg(Cfg), maps:get(range_bytes, Cfg))
     end.
 
 %% Write a term as a cold file, durably: `.tmp', synced, renamed. `{Bytes,
@@ -1271,11 +1285,14 @@ from_sources([], Cfg, P, Slot, Opts) ->
 from_sources([{Kind, Dir} | Rest], Cfg, P, Slot, Opts) ->
     Res =
         try from_folder(Cfg, Dir, P, Slot, Opts) of
+            % Its own folder is not verified like a peer's (yet): its stored
+            % slots name no signer `verified/4' can see (2026-12-04, live:
+            % TRMcNz 1,300,000, `signers: []'), so every old page was refused.
             {ok, A} when Kind =:= own -> {ok, A};
             {ok, A} ->
                 case verified(A, P, Slot, Opts) of
                     true -> {ok, A};
-                    false -> ?event(warning, {cold_peer_slot_refused, Dir, P, Slot}), not_found
+                    false -> ?event(warning, {cold_slot_refused, Kind, Dir, P, Slot}), not_found
                 end;
             not_found -> not_found
         catch _:_ -> not_found
@@ -1480,6 +1497,9 @@ gateway(Method, Gateway, Path, Body) ->
 
 %%% Reads by ID (a store)
 
+%% The IDs of the range files held in the read cache, each to its file.
+-define(READ_IDS, hb_store_cold_read_ids).
+
 %% @doc The cold tier is slow and may be away: never a local read.
 scope(_StoreOpts) -> remote.
 
@@ -1489,7 +1509,7 @@ scope(_StoreOpts) -> remote.
 read(_StoreOpts, #{ <<"read">> := Key }, NodeOpts) when is_binary(Key), byte_size(Key) =:= 43 ->
     case fg(config(NodeOpts)) of
         #{ verify := coldcheck, verify_url := Url } = Cfg when Url =/= undefined ->
-            try by_id(Cfg, Key)
+            try by_id(Cfg, Key, NodeOpts)
             catch _:Why ->
                 ?event(cold_tier, {cold_read_by_id_failed, Key, Why}),
                 {error, not_found}
@@ -1498,21 +1518,50 @@ read(_StoreOpts, #{ <<"read">> := Key }, NodeOpts) when is_binary(Key), byte_siz
     end;
 read(_StoreOpts, _Req, _NodeOpts) -> {error, not_found}.
 
-by_id(Cfg, ID) ->
-    case locate(Cfg, ID) of
-        {ok, Rel} ->
-            Rows = range_rows(Cfg, Rel),
-            case lists:keyfind(ID, 1, Rows) of
-                {ID, <<"ao:", Target/binary>>} ->
-                    case lists:keyfind(Target, 1, Rows) of
-                        {Target, V} -> {ok, V};
-                        false -> {error, not_found}
+%% An ID's row is served only once the message it reads as IS that ID
+%% (`is_its_id/3'). The file's digest proves only that the file is the one
+%% written: an index entry pointing at the wrong file, or a file rewritten
+%% with a fresh digest, is refused here and never served. An ID in a file
+%% read recently is found without asking the share's host (`?READ_IDS').
+by_id(Cfg0, ID, Opts) ->
+    Cfg = sized(Cfg0, maps:get(range_bytes, Cfg0)),
+    Where =
+        case ets:lookup(owned_table(?READ_IDS), ID) of
+            [{ID, Held}] -> {ok, Held};
+            [] ->
+                case locate(Cfg, ID) of
+                    {ok, Rel} -> {ok, filename:join(maps:get(path, Cfg), Rel)};
+                    not_found -> not_found
+                end
+        end,
+    case Where of
+        {ok, Path} ->
+            {ok, Rows, _, _} = file_entry(Cfg, Path),
+            Row =
+                case lists:keyfind(ID, 1, Rows) of
+                    {ID, <<"ao:", Target/binary>>} -> lists:keyfind(Target, 1, Rows);
+                    Found -> Found
+                end,
+            case {Row, read_in_file(Cfg, Path, ID, Opts, 2)} of
+                {{_, V}, {ok, Msg}} ->
+                    case is_its_id(ID, Msg, Opts) of
+                        true -> {ok, V};
+                        false ->
+                            ?event(error, {cold_read_refused, ID, Path}),
+                            {error, not_found}
                     end;
-                {ID, V} -> {ok, V};
-                false -> {error, not_found}
+                _ -> {error, not_found}
             end;
         not_found -> {error, not_found}
     end.
+
+%% Whether `Msg' is the message `ID' names (its unsigned or signed ID, or a
+%% commitment's) and every signature on it verifies.
+is_its_id(ID, Msg, Opts) when is_map(Msg) ->
+    Ids = [ catch hb_message:id(Msg, Spec, Opts) || Spec <- [none, all] ] ++
+        hb_maps:keys(hb_maps:get(<<"commitments">>, Msg, #{}, Opts), Opts),
+    lists:member(ID, Ids) andalso (catch hb_message:verify(Msg, all, Opts)) =:= true;
+is_its_id(_ID, _Msg, _Opts) -> false.
 
 %% Where the share's host has `ID': the range file's path below this node's
 %% folder, or `not_found'.
@@ -1597,7 +1646,11 @@ loader(Table) ->
                                     [Free | _] -> Free;
                                     [] ->
                                         {_, OldPath, Oldest} = lists:min(Held),
+                                        [{_, _, OldRows, _}] = ets:lookup(Table, OldPath),
                                         ets:delete(Table, OldPath),
+                                        Ids = owned_table(?READ_IDS),
+                                        [ ets:delete_object(Ids, {K, OldPath})
+                                        || {K, _} <- OldRows, byte_size(K) =:= 43 ],
                                         Oldest
                                 end,
                             % Never `hb_store:start/1': it spawns a new instance
@@ -1608,6 +1661,8 @@ loader(Table) ->
                             ok = hb_store:write([Store], maps:from_list(Rows), #{}),
                             Seq = erlang:unique_integer([monotonic]),
                             ets:insert(Table, {Path, Seq, Rows, I}),
+                            ets:insert(owned_table(?READ_IDS),
+                                [ {K, Path} || {K, _} <- Rows, byte_size(K) =:= 43 ]),
                             {ok, Rows, Store, Seq}
                     end
                 catch _:_ -> error
@@ -1616,10 +1671,6 @@ loader(Table) ->
             loader(Table)
     end.
 
-range_rows(Cfg, Rel) ->
-    {ok, Rows, _, _} = file_entry(sized(Cfg, maps:get(range_bytes, Cfg)),
-        filename:join(maps:get(path, Cfg), Rel)),
-    Rows.
 
 %% A named public table, its owner a process of its own.
 owned_table(Name) ->
@@ -1928,6 +1979,134 @@ read_checkpoint(Cfg, P, S, File) ->
             checkpoint_rows(P, S, Rows);
         _ -> error
     catch error:badarg -> error
+    end.
+
+%%% Results
+
+%% Each slot's results (`output', `outbox') are shipped to
+%% `results/<pid>/<million>/<from>-<to>.hbc', so a read of an old slot's
+%% results is one file read and nothing is rebuilt (`read_results/3'); a
+%% replay from a checkpoint is the fallback. Results are derived, like a
+%% checkpoint: nothing local waits for them to ship. A slot whose results
+%% retention dropped before they shipped (the share was away longer than the
+%% process keeps them) is skipped, and its read replays as before.
+%%
+%% Which slots a process holds results for, and the results themselves, are
+%% the process device's (`register_results/2'): core never calls a device by
+%% name, as its module is renamed when it is loaded.
+
+%% @doc `Span(P, From, Opts)' names the first slot at or after `From' whose
+%% results this node holds and its newest stored slot, `{First, Head}', or
+%% `none'; `Read(P, Slot, Opts)' is `{ok, Results}' or not.
+register_results(Span, Read) ->
+    New = #{ span => Span, read => Read },
+    case persistent_term:get(?RESULTS, undefined) of
+        New -> ok;
+        _ -> persistent_term:put(?RESULTS, New)
+    end.
+
+%% Every computed process: its next ranges of results, `ranges-per-round' at
+%% most. `#{ done, bytes, failures }'.
+ship_results(Cfg, Opts) ->
+    case {persistent_term:get(?RESULTS, undefined), catch hb_store_retention:store(Opts)} of
+        {#{ span := Span, read := Read }, Main = #{}} ->
+            Procs = [ P || P <- pstate_names(Main, <<"pstate">>), ?IS_ID(P) ],
+            Stats =
+                pmap(fun(P) ->
+                        ship_results_of(Cfg, Main, P, Span, Read, maps:get(ranges_per_round, Cfg), Opts)
+                     end,
+                    Procs, maps:get(concurrency, Cfg)),
+            #{ done => sum(done, Stats), bytes => sum(bytes, Stats),
+               failures => lists:append([ maps:get(failures, S, []) || S <- Stats ]) };
+        _ -> #{}
+    end.
+
+%% A range is shipped once it is full (`results-range-slots', within one
+%% million-slot folder), or once the newest results have waited
+%% `results-wait-seconds' since the last file (a quiet process ships too, in
+%% fewer files). Each range starts at the first slot held at or after the
+%% `results' mark, so slots dropped before they shipped cost no reads.
+ship_results_of(Cfg, Main, P, Span, Read, N, Opts) ->
+    ship_results_of(Cfg, Main, P, Span, Read, N, Opts, #{ done => 0, bytes => 0 }).
+ship_results_of(_Cfg, _Main, _P, _Span, _Read, 0, _Opts, Acc) -> Acc;
+ship_results_of(Cfg, Main, P, Span, Read, N, Opts, Acc = #{ done := D, bytes := B }) ->
+    Mark = read_int(Main, mark_key(<<"results">>, P), -1),
+    Now = erlang:system_time(millisecond),
+    try Span(P, Mark + 1, Opts) of
+        {First, Head} when is_integer(First), is_integer(Head), First =< Head ->
+            Size = maps:get(results_range, Cfg),
+            To = lists:min([Head, First + Size - 1, (First div ?RESULTS_FOLDER + 1) * ?RESULTS_FOLDER - 1]),
+            Full = To - First + 1 =:= Size orelse To < Head,
+            Last = read_int(Main, mark_key(<<"results-ms">>, P), -1),
+            case Full orelse (Last >= 0 andalso Now - Last >= maps:get(results_wait_ms, Cfg)) of
+                true ->
+                    Rows = [ {S, R} || S <- lists:seq(First, To), {ok, R} <- [catch Read(P, S, Opts)] ],
+                    {Bytes, _} =
+                        put_file(Cfg, results_file(Cfg, P, First, To),
+                            #{ process => P, from => First, to => To, results => Rows }),
+                    ok = hb_store:write([Main], #{ mark_key(<<"results">>, P) => integer_to_binary(To),
+                                                  mark_key(<<"results-ms">>, P) => integer_to_binary(Now) }, #{}),
+                    ok = hb_store:flush([Main], #{}),
+                    ship_results_of(Cfg, Main, P, Span, Read, N - 1, Opts,
+                        Acc#{ done => D + 1, bytes => B + Bytes });
+                false when Last < 0 ->
+                    % First seen: the quiet-process clock starts now.
+                    ok = hb_store:write([Main], #{ mark_key(<<"results-ms">>, P) => integer_to_binary(Now) }, #{}),
+                    Acc;
+                false -> Acc
+            end;
+        _ -> Acc
+    catch
+        throw:{cold_io, Why} -> Acc#{ failures => [{P, Why}] };
+        C:E -> Acc#{ failures => [{P, {C, E}}] }
+    end.
+
+results_dir(Cfg, P, Slot) ->
+    filename:join([maps:get(path, Cfg), "results", hb_util:list(P),
+        integer_to_list(Slot div ?RESULTS_FOLDER)]).
+
+results_file(Cfg, P, From, To) ->
+    filename:join(results_dir(Cfg, P, From), pad(From) ++ "-" ++ pad(To) ++ ".hbc").
+
+%% `{From, To}' of a results file's name, or `none'.
+results_name(F) ->
+    case string:split(filename:rootname(F), "-") of
+        [A, B] ->
+            try {list_to_integer(A), list_to_integer(B)} catch error:badarg -> none end;
+        _ -> none
+    end.
+
+%% @doc The archived results of slot `Slot' of `P', from this node's folder:
+%% `{ok, Results}', `not_found', or `{error, {cold_io, Why}}' when the share
+%% could not be read. A request waits on it, so it is `foreground', with the
+%% time an old slot's read is given (`reader/2'): an uncached listing of a
+%% results folder over the home link took 1.3 s, and with the file the bare
+%% 2 s ran out (Paralith 2026-12-04). The file's digest is checked.
+read_results(P0, Slot, Opts) when is_integer(Slot), Slot >= 0 ->
+    P = hb_util:human_id(P0),
+    case reader(config(Opts), Opts) of
+        undefined -> not_found;
+        Cfg ->
+            try
+                Dir = results_dir(Cfg, P, Slot),
+                Covering =
+                    [ F || F <- list_dir(Cfg, Dir), {From, To} <- [results_name(F)],
+                           From =< Slot, Slot =< To ],
+                read_results_in(Cfg, P, Slot, [ filename:join(Dir, F) || F <- Covering ])
+            catch throw:{cold_io, Why} -> {error, {cold_io, Why}}
+            end
+    end;
+read_results(_P, _Slot, _Opts) -> not_found.
+
+read_results_in(_Cfg, _P, _Slot, []) -> not_found;
+read_results_in(Cfg, P, Slot, [File | Rest]) ->
+    case get_file(Cfg, File) of
+        {ok, #{ process := P, results := Rows }} ->
+            case lists:keyfind(Slot, 1, Rows) of
+                {Slot, Results} -> {ok, Results};
+                false -> read_results_in(Cfg, P, Slot, Rest)
+            end;
+        _ -> read_results_in(Cfg, P, Slot, Rest)
     end.
 
 %%% Replica snapshots
@@ -2837,6 +3016,8 @@ read_by_id_after_prune_test_() ->
         Body = hb_ao:get(<<"body">>, A5, Opts),
         BodyID = hb_message:id(Body, signed, Opts),
         AID = hb_message:id(A5, signed, Opts),
+        {ok, A6} = hb_cache:read(slot_path(P, 6), Opts#{ <<"store">> => [Irr] }),
+        A6ID = hb_message:id(A6, signed, Opts),
         ok = tick(Opts),
         ?assertNot(local(Env, 5)),
         ?assertMatch({error, not_found}, hb_store:read([Irr], #{ <<"read">> => BodyID, <<"exact">> => true }, #{})),
@@ -2850,8 +3031,39 @@ read_by_id_after_prune_test_() ->
         {ok, ReadA} = hb_cache:read(AID, Reader),
         ?assertEqual(5, hb_util:int(hb_ao:get(<<"slot">>, ReadA, Reader))),
         ?assertEqual({error, not_found},
-            read(#{}, #{ <<"read">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Reader))
+            read(#{}, #{ <<"read">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Reader)),
+        % A range file rewritten with a valid digest, the message's row
+        % holding another message: refused, not served.
+        Dir = filename:join([Share, "slots", hb_util:list(P)]),
+        [ tamper(filename:join(Dir, F), BodyID) || F <- element(2, file:list_dir(Dir)),
+                                                   lists:suffix(".hbc", F) ],
+        [ ets:delete_all_objects(T) || T <- [?READ_CACHE, ?READ_IDS] ],
+        ?assertEqual({error, not_found}, read(#{}, #{ <<"read">> => BodyID }, Reader)),
+        % Its assignment carries it, so is refused too; another slot's is not.
+        ?assertMatch({error, _}, hb_cache:read(AID, Reader)),
+        {ok, ReadA6} = hb_cache:read(A6ID, Reader),
+        ?assertEqual(6, hb_util:int(hb_ao:get(<<"slot">>, ReadA6, Reader)))
     end}.
+
+%% Rewrite a range file holding `ID' with a fresh digest, `ID''s message row
+%% (the one its link names) replaced by another message's.
+tamper(Path, ID) ->
+    {ok, <<"HBC1", _:32/binary, Body/binary>>} = file:read_file(Path),
+    #{ rows := Rows } = Term = binary_to_term(Body),
+    case lists:keyfind(ID, 1, Rows) of
+        false -> ok;
+        {ID, V} ->
+            Target = case V of <<"ao:", T/binary>> -> T; _ -> ID end,
+            {Target, Own} = lists:keyfind(Target, 1, Rows),
+            [Other | _] = [ X || {K, X} <- Rows, byte_size(K) =:= 43, K =/= Target,
+                                 is_binary(X), X =/= Own, not is_link(X) ],
+            New = term_to_binary(Term#{ rows => lists:keyreplace(Target, 1, Rows, {Target, Other}) },
+                [compressed]),
+            ok = file:write_file(Path, <<"HBC1", (crypto:hash(sha256, New))/binary, New/binary>>)
+    end.
+
+is_link(<<"ao:", _/binary>>) -> true;
+is_link(_) -> false.
 
 %% @doc A process past its hot window, its ranges proven by the share's host
 %% (`coldcheck'), keeps only its window, its spawn and its definition

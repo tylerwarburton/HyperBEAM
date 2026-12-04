@@ -47,7 +47,26 @@ read(ProcID, SlotRef, RawOpts) ->
 write(ProcID, Slot, Msg, RawOpts) ->
     case hb_opts:get(<<"process-cache-write">>, true, RawOpts) of
         false -> {ok, not_stored};
-        _ -> write_stored(ProcID, Slot, Msg, RawOpts)
+        _ ->
+            ok = hb_store_cold:register_results(fun results_span/3, fun read_results/3),
+            write_stored(ProcID, Slot, Msg, RawOpts)
+    end.
+
+%% @doc For the cold tier's results archive (`hb_store_cold:register_results/2'):
+%% the first slot at or after `From' whose results this node holds, and the
+%% newest stored slot, `{First, Head}', or `none'. A bounded listing of the
+%% `d' and `f' rows from `From', never every row.
+results_span(ProcID, From, RawOpts) ->
+    Opts = lib_process:scoped_opts(RawOpts),
+    case {blob_store(Opts), latest_slot(ProcID, Opts)} of
+        {none, _} -> none;
+        {Store, {ok, Head}} when is_integer(Head) ->
+            P = hb_util:human_id(ProcID),
+            case lists:append([ blob_rows(P, K, Store, max(0, From), asc, 1) || K <- [<<"d">>, <<"f">>] ]) of
+                [] -> none;
+                Firsts -> {lists:min(Firsts), Head}
+            end;
+        _ -> none
     end.
 
 write_stored(ProcID, Slot, Msg, RawOpts) ->

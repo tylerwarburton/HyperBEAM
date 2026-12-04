@@ -1801,18 +1801,48 @@ generate_local_schedule(Format, ProcID, From, To, Opts) ->
     ?event(generating_schedule_from_local_server),
     {Assignments, More} = get_local_assignments(ProcID, From, To, Opts),
     ?event({got_assignments, length(Assignments), {more, More}}),
-    % Determine and apply the formatting function to use for generation 
-    % of the response, based on the `Accept' header.
-    FormatterFun =
-        case uri_string:percent_decode(Format) of
-            <<"application/aos-2">> ->
-                fun lib_scheduler_formats:assignments_to_aos2/4;
-            _ ->
-                fun lib_scheduler_formats:assignments_to_bundle/4
+    case unreadable_slot(ProcID, From, To, length(Assignments), Opts) of
+        {unreadable, Slot} ->
+            % A slot this node scheduled that cannot be read now (the cold
+            % tier is away, or slow): never a short page that says the
+            % schedule ends there.
+            ?event(warning, {schedule_slot_unreadable, ProcID, Slot}),
+            {error, #{ <<"status">> => 503, <<"retry-after">> => 5,
+                       <<"body">> => <<"Slot ", (integer_to_binary(Slot))/binary,
+                                       " cannot be read now. Retry.">> }};
+        ok ->
+            % Determine and apply the formatting function to use for
+            % generation of the response, based on the `Accept' header.
+            FormatterFun =
+                case uri_string:percent_decode(Format) of
+                    <<"application/aos-2">> ->
+                        fun lib_scheduler_formats:assignments_to_aos2/4;
+                    _ ->
+                        fun lib_scheduler_formats:assignments_to_bundle/4
+                end,
+            Res = FormatterFun(ProcID, Assignments, More, Opts),
+            ?event({assignments_bundle_outbound, {format, Format}, {res, Res}}),
+            Res
+    end.
+
+%% @doc The first slot a page stopped short of, if it is one this node holds
+%% durably (at or below its head): a slot that exists and could not be read.
+unreadable_slot(ProcID, From, To, Read, Opts) ->
+    Next = From + Read,
+    Head =
+        case dev_scheduler_cache:latest(ProcID, Opts) of
+            {Latest, _} -> min(Latest, dev_scheduler_cache:durable(ProcID));
+            not_found -> -1
         end,
-    Res = FormatterFun(ProcID, Assignments, More, Opts),
-    ?event({assignments_bundle_outbound, {format, Format}, {res, Res}}),
-    Res.
+    Last =
+        case To of
+            undefined -> Head;
+            _ -> min(To, From + ?MAX_ASSIGNMENT_QUERY_LEN)
+        end,
+    case Next =< min(Last, Head) of
+        true -> {unreadable, Next};
+        false -> ok
+    end.
 
 %% @doc Get the assignments for a process, and whether the request was truncated.
 get_local_assignments(ProcID, From, undefined, Opts) ->
