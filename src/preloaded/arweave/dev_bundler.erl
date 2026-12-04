@@ -539,8 +539,10 @@ credit_transfers(Opts) ->
     Done =/= [] andalso ?event(bundler_short, {bundler_credited, length(Done)}),
     ok.
 
+%% Every transfer to the wallet: a gateway filters tags only by name and value,
+%% so the tag is matched here (`credits/3').
 -define(CREDITS_QUERY, <<"query($r:[String!],$a:String){transactions(recipients:$r,"
-    "tags:[{name:\"Bundler-Credit\"}],first:100,after:$a){pageInfo{hasNextPage} "
+    "first:100,after:$a){pageInfo{hasNextPage} "
     "edges{cursor node{id quantity{winston} tags{name value} block{height} bundledIn{id}}}}}">>).
 
 transfers(Gateway, Wallet, After, Opts) ->
@@ -561,7 +563,7 @@ transfers(Gateway, Wallet, After, Opts) ->
 %% L1 transfers only (a bundled item moves no AR), of a positive quantity,
 %% mined at least `Depth' deep, tagged with one signer address.
 credits(Edges, Height, Depth) ->
-    [ {ID, Signer, binary_to_integer(W)}
+    lists:usort([ {ID, Signer, binary_to_integer(W)}
     || #{ <<"node">> := Node } <- Edges,
        #{ <<"id">> := ID, <<"quantity">> := #{ <<"winston">> := W },
           <<"block">> := #{ <<"height">> := BH }, <<"tags">> := Tags } <- [Node],
@@ -569,7 +571,7 @@ credits(Edges, Height, Depth) ->
        is_integer(BH), Height - BH + 1 >= Depth,
        is_binary(W), (catch binary_to_integer(W)) > 0,
        [Signer] <- [[ V || #{ <<"name">> := <<"Bundler-Credit">>, <<"value">> := V } <- Tags ]],
-       ?IS_ID(Signer) ].
+       ?IS_ID(Signer) ]).
 
 
 %% @doc Drop the records of bundles seeded more than
@@ -1124,6 +1126,9 @@ credits_test() ->
     end,
     Tag = [#{ <<"name">> => <<"Bundler-Credit">>, <<"value">> => S }],
     Edges = [
+        Edge(<<"ok">>, <<"1000">>, 98, null, Tag),
+        % A gateway lists a transfer twice: once pending, once mined.
+        Edge(<<"ok">>, <<"1000">>, none, null, Tag),
         Edge(<<"ok">>, <<"1000">>, 98, null, Tag),
         Edge(<<"shallow">>, <<"1000">>, 99, null, Tag),
         Edge(<<"unmined">>, <<"1000">>, none, null, Tag),
