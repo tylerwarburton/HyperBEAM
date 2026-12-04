@@ -20,7 +20,11 @@
     load_items/4,
     load_items/5,
     list_item_ids/1,
-    item_state/2
+    item_state/2,
+    spent/2,
+    spent/3,
+    spend/4,
+    prune/2
 ]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -76,6 +80,13 @@ tx_id(TX, Opts) when is_map(TX) ->
 
 write_tx(TX, Items, Opts) when is_map(TX) ->
     {ok, _} = hb_cache:write(TX, Opts),
+    % The bundle's items, so retention drops their rows without listing
+    % every item the bundler ever took.
+    ok = write_pseudopath(tx_items_path(tx_id(TX, Opts)),
+        iolist_to_binary(lists:join(<<",">>, [ item_id(I, Opts) || I <- Items ])),
+        Opts),
+    ok = write_pseudopath(posted_at_path(tx_id(TX, Opts)),
+        integer_to_binary(erlang:system_time(second)), Opts),
     set_tx_status(TX, <<"posted">>, Opts),
     lists:foreach(
         fun(Item) ->
@@ -93,26 +104,119 @@ complete_tx(TX, Opts) ->
     set_tx_status(TX, <<"complete">>, Opts).
 
 %% @doc Where the bundler is with an item: `queued' (in no posted bundle yet),
-%% `posted' (its bundle's transaction is posted, chunks still seeding),
-%% `{complete, SeededAt}' (seconds; 0 for a bundle seeded before this was
-%% recorded) or `not_found'.
+%% `{posted, PostedAt}' (its bundle's transaction is posted, chunks still
+%% seeding), `{complete, SeededAt}' or `not_found'. Times are seconds; 0 for
+%% a bundle written before they were recorded.
 item_state(ItemID, Opts) ->
     case read_pseudopath(item_path(ItemID, Opts), Opts) of
         not_found -> not_found;
         {ok, <<>>} -> queued;
         {ok, TXID} ->
             case get_tx_status(TXID, Opts) of
-                <<"complete">> ->
-                    case read_pseudopath(seeded_at_path(TXID), Opts) of
-                        {ok, At} -> {complete, binary_to_integer(At)};
-                        not_found -> {complete, 0}
-                    end;
-                _ -> posted
+                <<"complete">> -> {complete, seconds(seeded_at_path(TXID), Opts)};
+                _ -> {posted, seconds(posted_at_path(TXID), Opts)}
             end
     end.
 
 seeded_at_path(TXID) ->
     hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"seeded-at">>]).
+
+posted_at_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"posted-at">>]).
+
+seconds(Path, Opts) ->
+    case read_pseudopath(Path, Opts) of
+        {ok, At} -> binary_to_integer(At);
+        not_found -> 0
+    end.
+
+tx_items_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"items">>]).
+
+%%% Spend: bundled bytes taken per signer per UTC day.
+
+spend_path(Day) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>, Day]).
+spend_path(Day, Signer) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>, Day, Signer]).
+
+%% @doc The bytes counted against `Signer' on `Day'.
+spent(Day, Signer, Opts) ->
+    case read_pseudopath(spend_path(Day, Signer), Opts) of
+        {ok, Bytes} -> binary_to_integer(Bytes);
+        not_found -> 0
+    end.
+
+%% @doc Every signer's bytes on `Day', as `[{Signer, Bytes}]'.
+spent(Day, Opts) ->
+    [ {Signer, spent(Day, Signer, Opts)} || Signer <- hb_cache:list(spend_path(Day), Opts) ].
+
+%% @doc Set `Signer''s count for `Day'. Only the bundler server calls this.
+spend(Day, Signer, Bytes, Opts) ->
+    write_pseudopath(spend_path(Day, Signer), integer_to_binary(Bytes), Opts).
+
+%%% Retention.
+
+%% @doc Delete the records of every bundle seeded before `Before' (seconds):
+%% first its items' rows, each only while it still names that bundle, then
+%% the bundle's own rows; and the spend counts of days before it. A bundle
+%% written before its item list was kept is matched by one scan of the
+%% items. Content-addressed copies of items and bundles stay: other messages
+%% may share their rows. Needs a writable LMDB store and an `elmdb' with
+%% `delete_batch/2'; without either nothing is deleted.
+prune(Before, Opts) ->
+    case deletable_db(Opts) of
+        {error, Reason} -> {error, Reason};
+        {ok, DB} ->
+            Old = [ TXID || TXID <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>]), Opts),
+                    get_tx_status(TXID, Opts) =:= <<"complete">>,
+                    seeded_at(TXID, Opts) < Before ],
+            Listed = [ {TXID, Items} || TXID <- Old,
+                    {ok, Items} <- [read_pseudopath(tx_items_path(TXID), Opts)] ],
+            Legacy = Old -- [ TXID || {TXID, _} <- Listed ],
+            Named = [ {ItemID, TXID} || {TXID, Items} <- Listed,
+                    ItemID <- binary:split(Items, <<",">>, [global, trim_all]) ]
+                ++ case Legacy of
+                    [] -> [];
+                    _ -> [ {ItemID, TXID} || ItemID <- list_item_ids(Opts),
+                            {ok, TXID} <- [read_pseudopath(item_path(ItemID, Opts), Opts)],
+                            lists:member(TXID, Legacy) ]
+                end,
+            ItemKeys = [ item_path(ItemID, Opts) || {ItemID, TXID} <- Named,
+                    read_pseudopath(item_path(ItemID, Opts), Opts) =:= {ok, TXID} ],
+            TXKeys = lists:append([ [tx_items_path(T), posted_at_path(T), seeded_at_path(T), tx_path(T, Opts)] || T <- Old ]),
+            BeforeDay = day(Before),
+            SpendKeys = [ spend_path(Day, Signer)
+                || Day <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>]), Opts),
+                   Day < BeforeDay,
+                   Signer <- hb_cache:list(spend_path(Day), Opts) ],
+            ok = delete(DB, ItemKeys),
+            ok = delete(DB, TXKeys ++ SpendKeys),
+            {ok, #{ bundles => length(Old), items => length(ItemKeys),
+                    spend_rows => length(SpendKeys) }}
+    end.
+
+seeded_at(TXID, Opts) -> seconds(seeded_at_path(TXID), Opts).
+
+day(Seconds) ->
+    {{Y, M, D}, _} = calendar:system_time_to_universal_time(Seconds, second),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
+
+%% The database the bundler's rows are written to: the node's first writable
+%% LMDB store (`hb_store_retention:store/1').
+deletable_db(Opts) ->
+    _ = code:ensure_loaded(elmdb),
+    case erlang:function_exported(elmdb, delete_batch, 2) of
+        false -> {error, elmdb_has_no_delete_batch};
+        true ->
+            try {ok, maps:get(<<"db">>, hb_store:find(hb_store_retention:store(Opts)))}
+            catch _:Reason -> {error, {no_writable_lmdb_store, Reason}}
+            end
+    end.
+
+delete(_DB, []) -> ok;
+delete(DB, Keys) ->
+    {Now, Rest} = lists:split(min(1000, length(Keys)), Keys),
+    {ok, _} = elmdb:delete_batch(DB, Now),
+    delete(DB, Rest).
 
 %% @doc Set the status of a bundle TX.
 set_tx_status(TX, Status, Opts) ->
@@ -258,7 +362,7 @@ basic_cache_test() ->
     TXID = tx_id(TX, Opts),
     ?assertEqual(TXID, get_item_bundle(Item, Opts)),
     ?assertEqual(<<"posted">>, get_tx_status(TX, Opts)),
-    ?assertEqual(posted, item_state(ItemID, Opts)),
+    ?assertMatch({posted, _}, item_state(ItemID, Opts)),
     Before = erlang:system_time(second),
     ok = complete_tx(TX, Opts),
     ?assertEqual(<<"complete">>, get_tx_status(TX, Opts)),
@@ -269,6 +373,47 @@ basic_cache_test() ->
     ?assertEqual(TX, read_cache(TXID, <<"tx@1.0">>, Opts)),
     ?assertEqual(Item, read_cache(ItemID, <<"ans104@1.0">>, Opts)),
     ok.
+
+%% @doc Retention drops a seeded bundle's rows once it is old enough, and the
+%% rows of the items that still name it; an item that moved to a newer
+%% bundle, and a bundle still seeding, keep theirs. A bundle written before
+%% item lists were kept is matched by a scan. Old spend days go; today stays.
+prune_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    ok = hb_store:start([Store], #{}, #{}),
+    Opts = #{<<"store">> => [Store]},
+    [I1, I2, I3, I4] = [ new_data_item(N, 10, Opts) || N <- [1, 2, 3, 4] ],
+    [ ok = write_item(I, Opts) || I <- [I1, I2, I3, I4] ],
+    [TX1, TX2, TX3] = [ new_tx(N, Opts) || N <- [1, 2, 3] ],
+    ok = write_tx(TX1, [I1, I2], Opts),
+    ok = complete_tx(TX1, Opts),
+    ok = write_tx(TX2, [I3], Opts),
+    % I2 went up again in TX3, which is still seeding.
+    ok = write_tx(TX3, [I2], Opts),
+    % A complete bundle with no item list: written before lists were kept.
+    Legacy = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    ok = write_pseudopath(item_path(I4, Opts), Legacy, Opts),
+    ok = set_tx_status(Legacy, <<"complete">>, Opts),
+    ok = spend(<<"2020-01-01">>, <<"old-signer">>, 5, Opts),
+    Now = erlang:system_time(second),
+    ok = spend(day(Now), <<"signer">>, 7, Opts),
+    % Nothing is old enough yet but the legacy bundle (seeded at 0).
+    {ok, #{ bundles := 1, items := 1, spend_rows := 1 }} = prune(Now - 100, Opts),
+    ?assertEqual(not_found, item_state(item_id(I4, Opts), Opts)),
+    ?assertMatch({complete, _}, item_state(item_id(I1, Opts), Opts)),
+    {ok, #{ bundles := 1, items := 1, spend_rows := 0 }} = prune(Now + 10, Opts),
+    ?assertEqual(not_found, item_state(item_id(I1, Opts), Opts)),
+    ?assertMatch({posted, _}, item_state(item_id(I2, Opts), Opts)),
+    ?assertMatch({posted, _}, item_state(item_id(I3, Opts), Opts)),
+    ?assertEqual(not_found, get_tx_status(TX1, Opts)),
+    ?assertEqual(<<"posted">>, get_tx_status(TX3, Opts)),
+    ?assertEqual(lists:sort([item_id(I2, Opts), item_id(I3, Opts)]),
+        lists:sort(list_item_ids(Opts))),
+    ?assertEqual([{<<"signer">>, 7}], spent(day(Now), Opts)),
+    ?assertEqual([], spent(<<"2020-01-01">>, Opts)),
+    % Again: nothing left to drop.
+    {ok, #{ bundles := 0, items := 0, spend_rows := 0 }} = prune(Now + 10, Opts).
+
 
 load_unbundled_items_test() ->
     Opts = #{<<"store">> => hb_test_utils:test_store()},
