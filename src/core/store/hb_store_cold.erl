@@ -1260,7 +1260,7 @@ names_in(Cfg, Dir) ->
     end.
 
 %% @doc An assignment of `P' that this node does not hold: from its own
-%% folder, then the peers' (verified), then Arweave (verified). `{ok, Msg}'
+%% folder, then the peers', then Arweave, each verified. `{ok, Msg}'
 %% or `not_found'. Never throws: the share being gone is a miss.
 read_assignment(P0, Slot, Opts) ->
     P = hb_util:human_id(P0),
@@ -1282,11 +1282,12 @@ from_sources([], Cfg, P, Slot, Opts) ->
 from_sources([{Kind, Dir} | Rest], Cfg, P, Slot, Opts) ->
     Res =
         try from_folder(Cfg, Dir, P, Slot, Opts) of
-            {ok, A} when Kind =:= own -> {ok, A};
+            % Its own folder too: a digest proves the file is the one written,
+            % not that what is in it is this process's slot.
             {ok, A} ->
                 case verified(A, P, Slot, Opts) of
                     true -> {ok, A};
-                    false -> ?event(warning, {cold_peer_slot_refused, Dir, P, Slot}), not_found
+                    false -> ?event(warning, {cold_slot_refused, Kind, Dir, P, Slot}), not_found
                 end;
             not_found -> not_found
         catch _:_ -> not_found
@@ -1491,6 +1492,9 @@ gateway(Method, Gateway, Path, Body) ->
 
 %%% Reads by ID (a store)
 
+%% The IDs of the range files held in the read cache, each to its file.
+-define(READ_IDS, hb_store_cold_read_ids).
+
 %% @doc The cold tier is slow and may be away: never a local read.
 scope(_StoreOpts) -> remote.
 
@@ -1500,7 +1504,7 @@ scope(_StoreOpts) -> remote.
 read(_StoreOpts, #{ <<"read">> := Key }, NodeOpts) when is_binary(Key), byte_size(Key) =:= 43 ->
     case fg(config(NodeOpts)) of
         #{ verify := coldcheck, verify_url := Url } = Cfg when Url =/= undefined ->
-            try by_id(Cfg, Key)
+            try by_id(Cfg, Key, NodeOpts)
             catch _:Why ->
                 ?event(cold_tier, {cold_read_by_id_failed, Key, Why}),
                 {error, not_found}
@@ -1509,21 +1513,50 @@ read(_StoreOpts, #{ <<"read">> := Key }, NodeOpts) when is_binary(Key), byte_siz
     end;
 read(_StoreOpts, _Req, _NodeOpts) -> {error, not_found}.
 
-by_id(Cfg, ID) ->
-    case locate(Cfg, ID) of
-        {ok, Rel} ->
-            Rows = range_rows(Cfg, Rel),
-            case lists:keyfind(ID, 1, Rows) of
-                {ID, <<"ao:", Target/binary>>} ->
-                    case lists:keyfind(Target, 1, Rows) of
-                        {Target, V} -> {ok, V};
-                        false -> {error, not_found}
+%% An ID's row is served only once the message it reads as IS that ID
+%% (`is_its_id/3'). The file's digest proves only that the file is the one
+%% written: an index entry pointing at the wrong file, or a file rewritten
+%% with a fresh digest, is refused here and never served. An ID in a file
+%% read recently is found without asking the share's host (`?READ_IDS').
+by_id(Cfg0, ID, Opts) ->
+    Cfg = sized(Cfg0, maps:get(range_bytes, Cfg0)),
+    Where =
+        case ets:lookup(owned_table(?READ_IDS), ID) of
+            [{ID, Held}] -> {ok, Held};
+            [] ->
+                case locate(Cfg, ID) of
+                    {ok, Rel} -> {ok, filename:join(maps:get(path, Cfg), Rel)};
+                    not_found -> not_found
+                end
+        end,
+    case Where of
+        {ok, Path} ->
+            {ok, Rows, _, _} = file_entry(Cfg, Path),
+            Row =
+                case lists:keyfind(ID, 1, Rows) of
+                    {ID, <<"ao:", Target/binary>>} -> lists:keyfind(Target, 1, Rows);
+                    Found -> Found
+                end,
+            case {Row, read_in_file(Cfg, Path, ID, Opts, 2)} of
+                {{_, V}, {ok, Msg}} ->
+                    case is_its_id(ID, Msg, Opts) of
+                        true -> {ok, V};
+                        false ->
+                            ?event(error, {cold_read_refused, ID, Path}),
+                            {error, not_found}
                     end;
-                {ID, V} -> {ok, V};
-                false -> {error, not_found}
+                _ -> {error, not_found}
             end;
         not_found -> {error, not_found}
     end.
+
+%% Whether `Msg' is the message `ID' names (its unsigned or signed ID, or a
+%% commitment's) and every signature on it verifies.
+is_its_id(ID, Msg, Opts) when is_map(Msg) ->
+    Ids = [ catch hb_message:id(Msg, Spec, Opts) || Spec <- [none, all] ] ++
+        hb_maps:keys(hb_maps:get(<<"commitments">>, Msg, #{}, Opts), Opts),
+    lists:member(ID, Ids) andalso (catch hb_message:verify(Msg, all, Opts)) =:= true;
+is_its_id(_ID, _Msg, _Opts) -> false.
 
 %% Where the share's host has `ID': the range file's path below this node's
 %% folder, or `not_found'.
@@ -1608,7 +1641,11 @@ loader(Table) ->
                                     [Free | _] -> Free;
                                     [] ->
                                         {_, OldPath, Oldest} = lists:min(Held),
+                                        [{_, _, OldRows, _}] = ets:lookup(Table, OldPath),
                                         ets:delete(Table, OldPath),
+                                        Ids = owned_table(?READ_IDS),
+                                        [ ets:delete_object(Ids, {K, OldPath})
+                                        || {K, _} <- OldRows, byte_size(K) =:= 43 ],
                                         Oldest
                                 end,
                             % Never `hb_store:start/1': it spawns a new instance
@@ -1619,6 +1656,8 @@ loader(Table) ->
                             ok = hb_store:write([Store], maps:from_list(Rows), #{}),
                             Seq = erlang:unique_integer([monotonic]),
                             ets:insert(Table, {Path, Seq, Rows, I}),
+                            ets:insert(owned_table(?READ_IDS),
+                                [ {K, Path} || {K, _} <- Rows, byte_size(K) =:= 43 ]),
                             {ok, Rows, Store, Seq}
                     end
                 catch _:_ -> error
@@ -1627,10 +1666,6 @@ loader(Table) ->
             loader(Table)
     end.
 
-range_rows(Cfg, Rel) ->
-    {ok, Rows, _, _} = file_entry(sized(Cfg, maps:get(range_bytes, Cfg)),
-        filename:join(maps:get(path, Cfg), Rel)),
-    Rows.
 
 %% A named public table, its owner a process of its own.
 owned_table(Name) ->
@@ -2974,6 +3009,8 @@ read_by_id_after_prune_test_() ->
         Body = hb_ao:get(<<"body">>, A5, Opts),
         BodyID = hb_message:id(Body, signed, Opts),
         AID = hb_message:id(A5, signed, Opts),
+        {ok, A6} = hb_cache:read(slot_path(P, 6), Opts#{ <<"store">> => [Irr] }),
+        A6ID = hb_message:id(A6, signed, Opts),
         ok = tick(Opts),
         ?assertNot(local(Env, 5)),
         ?assertMatch({error, not_found}, hb_store:read([Irr], #{ <<"read">> => BodyID, <<"exact">> => true }, #{})),
@@ -2987,8 +3024,39 @@ read_by_id_after_prune_test_() ->
         {ok, ReadA} = hb_cache:read(AID, Reader),
         ?assertEqual(5, hb_util:int(hb_ao:get(<<"slot">>, ReadA, Reader))),
         ?assertEqual({error, not_found},
-            read(#{}, #{ <<"read">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Reader))
+            read(#{}, #{ <<"read">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Reader)),
+        % A range file rewritten with a valid digest, the message's row
+        % holding another message: refused, not served.
+        Dir = filename:join([Share, "slots", hb_util:list(P)]),
+        [ tamper(filename:join(Dir, F), BodyID) || F <- element(2, file:list_dir(Dir)),
+                                                   lists:suffix(".hbc", F) ],
+        [ ets:delete_all_objects(T) || T <- [?READ_CACHE, ?READ_IDS] ],
+        ?assertEqual({error, not_found}, read(#{}, #{ <<"read">> => BodyID }, Reader)),
+        % Its assignment carries it, so is refused too; another slot's is not.
+        ?assertMatch({error, _}, hb_cache:read(AID, Reader)),
+        {ok, ReadA6} = hb_cache:read(A6ID, Reader),
+        ?assertEqual(6, hb_util:int(hb_ao:get(<<"slot">>, ReadA6, Reader)))
     end}.
+
+%% Rewrite a range file holding `ID' with a fresh digest, `ID''s message row
+%% (the one its link names) replaced by another message's.
+tamper(Path, ID) ->
+    {ok, <<"HBC1", _:32/binary, Body/binary>>} = file:read_file(Path),
+    #{ rows := Rows } = Term = binary_to_term(Body),
+    case lists:keyfind(ID, 1, Rows) of
+        false -> ok;
+        {ID, V} ->
+            Target = case V of <<"ao:", T/binary>> -> T; _ -> ID end,
+            {Target, Own} = lists:keyfind(Target, 1, Rows),
+            [Other | _] = [ X || {K, X} <- Rows, byte_size(K) =:= 43, K =/= Target,
+                                 is_binary(X), X =/= Own, not is_link(X) ],
+            New = term_to_binary(Term#{ rows => lists:keyreplace(Target, 1, Rows, {Target, Other}) },
+                [compressed]),
+            ok = file:write_file(Path, <<"HBC1", (crypto:hash(sha256, New))/binary, New/binary>>)
+    end.
+
+is_link(<<"ao:", _/binary>>) -> true;
+is_link(_) -> false.
 
 %% @doc A process past its hot window, its ranges proven by the share's host
 %% (`coldcheck'), keeps only its window, its spawn and its definition
