@@ -1260,7 +1260,7 @@ names_in(Cfg, Dir) ->
     end.
 
 %% @doc An assignment of `P' that this node does not hold: from its own
-%% folder, then the peers', then Arweave, each verified. `{ok, Msg}'
+%% folder, then the peers' (verified), then Arweave (verified). `{ok, Msg}'
 %% or `not_found'. Never throws: the share being gone is a miss.
 read_assignment(P0, Slot, Opts) ->
     P = hb_util:human_id(P0),
@@ -1282,8 +1282,10 @@ from_sources([], Cfg, P, Slot, Opts) ->
 from_sources([{Kind, Dir} | Rest], Cfg, P, Slot, Opts) ->
     Res =
         try from_folder(Cfg, Dir, P, Slot, Opts) of
-            % Its own folder too: a digest proves the file is the one written,
-            % not that what is in it is this process's slot.
+            % Its own folder is not verified like a peer's (yet): its stored
+            % slots name no signer `verified/4' can see (2026-12-04, live:
+            % TRMcNz 1,300,000, `signers: []'), so every old page was refused.
+            {ok, A} when Kind =:= own -> {ok, A};
             {ok, A} ->
                 case verified(A, P, Slot, Opts) of
                     true -> {ok, A};
