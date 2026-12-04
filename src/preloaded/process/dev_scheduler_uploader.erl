@@ -1856,6 +1856,7 @@ own_bundler_pending() ->
         Item = fun(Data) -> ar_bundles:serialize(
             sign(Data, [{<<"Data-Protocol">>, <<"ao-schedule-archive">>}], Opts)) end,
         First = Item(<<"first">>),
+        fund(Opts),
         ?assertEqual(100, pending_since(First, 100, self, Opts)),
         {ok, 0} = post(First, Opts),
         ?assertEqual(held, pending_since(First, 100, self, Opts)),
@@ -1911,9 +1912,9 @@ fallback() ->
 %% @doc The shared bundler, from a sender's side (public's order: Turbo
 %% first): Turbo refuses, so the window goes to another node's
 %% `~bundler@1.0/item' as `application/ans104', is queued there once however
-%% often it is sent, and is counted against the sender's daily allowance.
-%% Past the allowance the bundler answers 402 and Turbo, back, takes it.
-%% `/~bundler@1.0/spend' shows the bytes and the allowance.
+%% often it is sent, and is paid for from the sender's balance. A window its
+%% balance cannot pay for is refused 402, and Turbo, back, takes it.
+%% `/~bundler@1.0/spend' shows the balance and the bytes.
 shared_bundler_test_() ->
     {timeout, 90, fun shared_bundler/0}.
 shared_bundler() ->
@@ -1933,16 +1934,19 @@ shared_bundler() ->
     Turbo = <<"http://localhost:", (integer_to_binary(TurboPort))/binary, "/v1/tx">>,
     Stub = stub_bundler(TurboPort, [402, 402, 200], self()),
     try
+        Store = hb_test_utils:test_store(hb_store_lmdb),
         Node = hb_http_server:start_node((maps:remove(<<"bundler-accept">>, GatewayOpts))#{
             <<"priv-wallet">> => ar_wallet:new(),
-            <<"store">> => hb_test_utils:test_store(hb_store_lmdb),
+            <<"store">> => Store,
             <<"bundler-accept">> => [Signer],
-            % Room for the first item, not for a second.
-            <<"bundler-accept-daily-bytes">> =>
-                [#{ <<"address">> => Signer, <<"bytes">> => byte_size(First) + 100 }],
             <<"bundler-max-bundle-dispatch-delay">> => 600000,
             <<"bundler-max-idle-time">> => 600000
         }),
+        {ok, Bundler} = hb_device_load:reference(<<"bundler@1.0">>, #{}),
+        % Enough for the first window, not for a second of the same size.
+        Price = Bundler:price(byte_size(First), 12345),
+        Funded = Price + Price div 2,
+        ok = Bundler:credit(<<"transfer-1">>, Signer, Funded, #{ <<"store">> => Store }),
         Shared = <<(string:trim(Node, trailing, "/"))/binary, "/~bundler@1.0/item">>,
         Sender = Opts#{ <<"scheduler-upload-url">> => [Turbo, Shared] },
         ?assertEqual({ok, 1}, post(First, Sender)),
@@ -1955,15 +1959,15 @@ shared_bundler() ->
                 [] -> #{}
             end
         end,
-        % Counted once: the second post found it queued.
-        Bytes = hb_util:int(hb_maps:get(<<"bytes">>, Spend(), 0, #{})),
-        ?assert(Bytes >= byte_size(First)),
-        ?assert(Bytes =< byte_size(First) + 100),
-        ?assertEqual(byte_size(First) + 100,
-            hb_util:int(hb_maps:get(<<"daily-cap">>, Spend(), 0, #{}))),
-        % Past the allowance: 402 from the bundler, and Turbo takes it.
+        % Charged once: the second post found it queued.
+        Left = hb_util:int(hb_maps:get(<<"balance">>, Spend(), -1, #{})),
+        ?assert(Left >= 0),
+        ?assert(Left < Price),
+        ?assert(Left >= Funded - Price - 64),
+        ?assert(hb_util:int(hb_maps:get(<<"bytes">>, Spend(), 0, #{})) >= byte_size(First)),
+        % Unpaid: 402 from the bundler, and Turbo takes it.
         ?assertEqual({ok, 0}, post(Item(<<"second">>), 1, Sender)),
-        ?assertEqual(Bytes, hb_util:int(hb_maps:get(<<"bytes">>, Spend(), 0, #{}))),
+        ?assertEqual(Left, hb_util:int(hb_maps:get(<<"balance">>, Spend(), -1, #{}))),
         % Nothing was bundled yet: the queue waits for its dispatch delay.
         ?assertEqual([], hb_mock_server:get_requests(tx, 1, Mock, 300))
     after
@@ -1971,6 +1975,13 @@ shared_bundler() ->
         exit(Stub, kill),
         hb_mock_server:stop(Mock)
     end.
+
+
+%% Credit the scheduler key that signs windows on this node's own bundler.
+fund(Opts) ->
+    BOpts = bundler_opts(Opts),
+    Signer = hb_util:human_id(ar_wallet:to_address(maps:get(<<"priv-wallet">>, Opts))),
+    ok = (bundler(BOpts)):credit(<<"transfer">>, Signer, 1_000_000_000, BOpts).
 
 %% @doc A process archived through the node's own bundler: its window, signed
 %% by the scheduler key, goes up in an L1 bundle signed and paid for by the
@@ -1999,6 +2010,7 @@ own_bundler_uploads() ->
             <<"scheduler-upload-processes">> => [ProcID]
         },
         _ = write_slots(ProcID, lists:seq(0, 2), Opts),
+        fund(Opts#{ <<"bundler-wallet">> => Node }),
         Uploader = start(ProcID, -1, Opts, NodeOpts),
         Uploader ! {durable, 2, none},
         [Posted] = hb_mock_server:get_requests(tx, 1, Mock, 20000),
