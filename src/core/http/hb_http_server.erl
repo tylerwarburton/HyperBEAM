@@ -1132,11 +1132,10 @@ resolve_request(Path, Singleton, NodeMsg) ->
             ))#{ <<"request-cache-store">> => false },
         ResolveOpts = (read_opts(Request, HTTPOpts))#{ <<"force-message">> => true },
         % A `now' read of a published key is answered from the process's
-        % published-key view when it can be (`hb_process_view'): the same
-        % result, without resolving the process. Only for an unsigned reply.
+        % published-key view when it can be (`view_read/3'): the same
+        % result, without resolving the process.
         {ErlStatus, Res} =
-            case hb_opts:get(hashpath, update, ResolveOpts) == ignore andalso
-                    hb_process_view:read(RequestPath, Request, ResolveOpts) of
+            case view_read(RequestPath, Request, ResolveOpts) of
                 {ok, _} = Viewed -> Viewed;
                 _ ->
                     case direct_schedule(RequestPath, Singleton, Request, ResolveOpts) of
@@ -1162,6 +1161,76 @@ resolve_request(Path, Singleton, NodeMsg) ->
                 )},
         {Request, {ErlStatus, Body}}
     end.
+
+%% @doc A `now' read of a published key from the process's published-key view
+%% (`hb_process_view'), or `miss'. It never resolves the process and never
+%% waits for a slot being computed: it answers from the newest stored slot.
+%% A GET whose reply is not signed takes the value alone. A GET whose reply
+%% the node signs (`force-signed', or the request's `accept-signature') takes
+%% the value with the slot it is from, marked so that `encode_reply/4' signs
+%% the path, the slot and the value: resolving the process for the hashpath
+%% of its whole state instead cost 420-770k reductions a read on the public
+%% node (2026-12-05), against ~90k without, and the reply that it produced
+%% carried no signature.
+view_read(Path, Request, ResolveOpts) ->
+    case hb_opts:get(hashpath, update, ResolveOpts) == ignore of
+        true -> hb_process_view:read(Path, Request, ResolveOpts);
+        false ->
+            IsGet = hb_maps:get(<<"method">>, Request, <<"GET">>, ResolveOpts) == <<"GET">>,
+            case IsGet andalso hb_process_view:read_signed(Path, Request, ResolveOpts) of
+                {ok, Msg, Slot} ->
+                    {ok,
+                        hb_private:set(
+                            Msg,
+                            <<"view-read">>,
+                            #{ <<"path">> => Path, <<"slot">> => Slot },
+                            ResolveOpts
+                        )
+                    };
+                _ -> miss
+            end
+    end.
+
+%% @doc The view read that a reply signs (`view_read/3'), or `none'.
+signed_view_read(Msg, Opts) when is_map(Msg) ->
+    case hb_opts:get(force_signed, false, Opts) == true andalso
+            hb_private:get(<<"view-read">>, Msg, not_found, Opts) of
+        #{ <<"path">> := Path, <<"slot">> := Slot } when is_binary(Path), is_integer(Slot) ->
+            #{ <<"read-path">> => Path, <<"read-slot">> => integer_to_binary(Slot) };
+        _ -> none
+    end;
+signed_view_read(_Msg, _Opts) ->
+    none.
+
+%% @doc Sign a view read sent in `httpsig@1.0': the result itself, with the
+%% path and the slot it was read at, committed by the node's key.
+sign_view_result(none, _Codec, Msg, _Opts) -> Msg;
+sign_view_result(Read, <<"httpsig@1.0">>, Msg, Opts) ->
+    hb_message:commit(maps:merge(Msg, Read), Opts, <<"httpsig@1.0">>);
+sign_view_result(_Read, _Codec, Msg, _Opts) -> Msg.
+
+%% @doc Sign a view read sent in any other codec, whose body a client parses as
+%% it is: the body stays byte for byte what it was, and the node's signed
+%% attestation of it -- the SHA-256 of the body as `body-digest', the path and
+%% the slot -- is added to the reply as `httpsig@1.0' headers.
+attest_view_read(none, _Codec, Encoded, _Opts) -> Encoded;
+attest_view_read(_Read, <<"httpsig@1.0">>, Encoded, _Opts) -> Encoded;
+attest_view_read(Read, _Codec, {Status, Headers, Body}, Opts) ->
+    Digest = base64:encode(crypto:hash(sha256, Body)),
+    Signed =
+        hb_message:commit(
+            Read#{ <<"body-digest">> => <<"sha-256=:", Digest/binary, ":">> },
+            Opts,
+            <<"httpsig@1.0">>
+        ),
+    Attestation =
+        hb_message:convert(
+            Signed,
+            <<"httpsig@1.0">>,
+            <<"structured@1.0">>,
+            maps:without(?NODE_KEY_OPTS, Opts)
+        ),
+    {Status, maps:merge(Headers, maps:without([<<"body">>], Attestation)), Body}.
 
 %% @doc `POST /<pid>~process@1.0/schedule' straight to the process's running
 %% scheduler server (`dev_scheduler:direct/3'), without resolving
@@ -1727,7 +1796,14 @@ is_cors_key(_) -> false.
 %% @doc Generate the headers and body for a HTTP response message.
 encode_reply(Status, TABMReq, RawMessage, Opts) ->
     {Codec, ContentType} = accept_to_codec(TABMReq, RawMessage, Opts),
-    Message = maybe_sign(RawMessage, Codec, accept_signature(TABMReq, Opts)),
+    SignOpts = accept_signature(TABMReq, Opts),
+    ViewRead = signed_view_read(RawMessage, SignOpts),
+    Message =
+        maybe_sign(
+            sign_view_result(ViewRead, Codec, RawMessage, SignOpts),
+            Codec,
+            SignOpts
+        ),
     % Verify the result while it is still in `structured@1.0' form, before it is
     % converted to the target wire codec, if paranoid mode enables http_result.
     hb_message:paranoid_verify(http_result, Message, Opts),
@@ -1747,7 +1823,7 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
     % Codecs generally do not need to specify headers outside of the content-type,
     % aside the default `httpsig@1.0' codec, which expresses its form in HTTP
     % documents, and subsequently must set its own headers.
-    case {Status, Codec, AcceptBundle} of
+    Encoded = case {Status, Codec, AcceptBundle} of
         {500, <<"httpsig@1.0">>, false} ->
             ?event(debug_accept,
                 {returning_500_error,
@@ -1833,7 +1909,8 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
                     Opts#{ <<"topic">> => ao_internal }
                 )
             }
-    end.
+    end,
+    attest_view_read(ViewRead, Codec, Encoded, SignOpts).
 
 %% @doc The `cache-control' of a result as a header value: its directives, as
 %% `hb_cache_control' reads them, or `<<>>' without any. A directive with a
@@ -2748,6 +2825,82 @@ hashpath_signature_test() ->
         nomatch,
         binary:match(maps:get(<<"signature-input">>, Headers), Signer)
     ).
+
+%% @doc A `now' read from the view under `force-signed' is answered with the
+%% slot it was read at, and signed by the node: in `httpsig@1.0' the result
+%% itself is committed; in any other codec the body is what an unsigned reply
+%% sends, byte for byte, and the signed attestation of it is in the headers.
+signed_view_read_reply_test() ->
+    Wallet = ar_wallet:new(),
+    Signer = hb_test_utils:committer(Wallet),
+    Opts = #{ <<"force-signed">> => true, <<"priv-wallet">> => Wallet },
+    Path = <<"/", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary,
+        "~process@1.0/now/balances-0">>,
+    Msg =
+        hb_private:set(
+            #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"{\"a\":42}">> },
+            <<"view-read">>,
+            #{ <<"path">> => Path, <<"slot">> => 7 },
+            #{}
+        ),
+    {200, Headers, Body} = encode_reply(200, #{}, Msg, Opts),
+    Reply =
+        hb_message:convert(
+            Headers#{ <<"body">> => Body },
+            <<"structured@1.0">>,
+            <<"httpsig@1.0">>,
+            Opts
+        ),
+    ?assertEqual([Signer], hb_message:signers(Reply, Opts)),
+    ?assert(hb_message:verify(Reply, all, Opts)),
+    ?assertEqual(<<"7">>, maps:get(<<"read-slot">>, Reply)),
+    ?assertEqual(Path, maps:get(<<"read-path">>, Reply)),
+    ?assertEqual(<<"{\"a\":42}">>, maps:get(<<"body">>, Reply)),
+    ?assert(hb_test_utils:has_committed_keys(Reply, [<<"body">>, <<"read-path">>, <<"read-slot">>])),
+    % JSON: the body is unchanged; the attestation in the headers verifies and
+    % binds that body.
+    JSON = #{ <<"accept">> => <<"application/json">> },
+    {200, _, Plain} = encode_reply(200, JSON, Msg, Opts#{ <<"force-signed">> => false }),
+    {200, JHeaders, JBody} = encode_reply(200, JSON, Msg, Opts),
+    ?assertEqual(Plain, JBody),
+    Attestation =
+        hb_message:convert(
+            maps:with([<<"signature">>, <<"signature-input">>, <<"body-digest">>,
+                <<"read-path">>, <<"read-slot">>], JHeaders),
+            <<"structured@1.0">>,
+            <<"httpsig@1.0">>,
+            Opts
+        ),
+    ?assertEqual([Signer], hb_message:signers(Attestation, Opts)),
+    ?assert(hb_message:verify(Attestation, all, Opts)),
+    ?assertEqual(
+        <<"sha-256=:", (base64:encode(crypto:hash(sha256, JBody)))/binary, ":">>,
+        maps:get(<<"body-digest">>, Attestation)
+    ),
+    ?assertEqual(<<"7">>, maps:get(<<"read-slot">>, Attestation)),
+    % Without `force-signed' the same result carries no node signature.
+    {200, UHeaders, _} = encode_reply(200, #{}, Msg, Opts#{ <<"force-signed">> => false }),
+    ?assertEqual(nomatch, binary:match(maps:get(<<"signature-input">>, UHeaders), Signer)).
+
+%% @doc A signed GET of a published key is answered from the view, with its
+%% slot; an unsigned one as before, and a POST never.
+view_read_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Path = <<"/", P/binary, "~process@1.0/now/count">>,
+    Opts = #{ <<"process-now-from-cache">> => true },
+    ok = hb_process_view:update(P, 3, #{ <<"count">> => <<"3">>, <<"at-slot">> => 3 }, full, Opts),
+    Get = #{ <<"method">> => <<"GET">> },
+    ?assertEqual(
+        {ok, #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"3">> }},
+        view_read(Path, Get, Opts#{ <<"hashpath">> => ignore })
+    ),
+    {ok, Signed} = view_read(Path, Get, Opts),
+    ?assertEqual(<<"3">>, maps:get(<<"body">>, Signed)),
+    ?assertEqual(#{ <<"read-path">> => Path, <<"read-slot">> => <<"3">> },
+        signed_view_read(Signed, Opts#{ <<"force-signed">> => true })),
+    ?assertEqual(none, signed_view_read(Signed, Opts)),
+    ?assertEqual(miss, view_read(Path, #{ <<"method">> => <<"POST">> }, Opts)),
+    hb_process_view:forget(P).
 
 %% @doc Every ingress codec verifies commitments and applies the node's
 %% signature policy before executing the request.

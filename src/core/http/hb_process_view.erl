@@ -40,12 +40,16 @@
 %%% Rows: `{{ProcID, Key}, Value}', `{{ProcID, {results, Slot}}, Results}'
 %%% and `{{ProcID, '$slot'}, Slot}'. Waiters: `{ProcID, Slot, Pid}'.
 -module(hb_process_view).
--export([update/5, read/3, slot/1, held/1, forget/1, enabled/1]).
+-export([update/5, read/3, read_signed/3, slot/1, held/1, forget/1, enabled/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
 -define(TABLE, hb_process_view).
 -define(SLOT, '$slot').
+%% A process's write generation: odd while `update/5' rewrites its rows, so a
+%% reader can tell that a value and the slot it names come from one slot
+%% (`read_signed/3').
+-define(GEN, '$gen').
 %% Keys every computed slot sets besides its patches (`hb_state_patch:apply/5').
 -define(EVERY_SLOT, [<<"results">>, <<"at-slot">>]).
 %% Never published by `now' (`dev_process:without_snapshot').
@@ -79,6 +83,7 @@ update(RawProcID, Slot, Public, Patches, Opts) when is_integer(Slot), is_map(Pub
                                     error -> all
                                 end
                         end,
+                    bump(Tab, ProcID),
                     write(Tab, ProcID, Keys, Public),
                     case maps:find(<<"results">>, Public) of
                         {ok, Results} when is_map(Results) ->
@@ -87,6 +92,7 @@ update(RawProcID, Slot, Public, Patches, Opts) when is_integer(Slot), is_map(Pub
                     end,
                     ets:delete(Tab, {ProcID, {results, Slot - ?RESULTS_KEEP}}),
                     ets:insert(Tab, {{ProcID, ?SLOT}, Slot}),
+                    bump(Tab, ProcID),
                     wake(ProcID, Slot)
             end
     end;
@@ -160,6 +166,50 @@ read(Path, Req, Opts) ->
         {results, ProcID, Slot, Parts} -> read_results(ProcID, Slot, Parts, Req, Opts);
         miss -> miss
     end.
+
+%% @doc `{ok, Result, Slot}' for a `now' read of `Path' the view can answer,
+%% with the slot whose published state holds the value, else `miss'. The pair
+%% is read between two looks at the process's write generation, so a value
+%% is never named with a slot it does not belong to: a node that signs the
+%% pair (`hb_http_server', `force-signed') signs what that slot published.
+%% It never waits: a slot being computed is not the newest published one.
+read_signed(Path, Req, Opts) ->
+    case parse(Path) of
+        {ok, ProcID, Key} ->
+            case servable(Req, Opts) of
+                true -> consistent(ProcID, Key, Opts, 3);
+                false -> miss
+            end;
+        _ -> miss
+    end.
+
+consistent(_ProcID, _Key, _Opts, 0) -> miss;
+consistent(ProcID, Key, Opts, Tries) ->
+    Gen = gen(ProcID),
+    case Gen rem 2 == 0 andalso slot(ProcID) of
+        false -> consistent(ProcID, Key, Opts, Tries - 1);
+        none -> miss;
+        Slot ->
+            Read =
+                try ets:lookup(?TABLE, {ProcID, Key})
+                catch error:badarg -> []
+                end,
+            case {Read, gen(ProcID) == Gen} of
+                {_, false} -> consistent(ProcID, Key, Opts, Tries - 1);
+                {[{_, Value}], true} ->
+                    {ok, Msg} = hb_ao:force_message({ok, Value}, Opts),
+                    {ok, Msg, Slot};
+                {[], true} -> miss
+            end
+    end.
+
+gen(ProcID) ->
+    try ets:lookup_element(?TABLE, {ProcID, ?GEN}, 2)
+    catch error:badarg -> 0
+    end.
+
+bump(Tab, ProcID) ->
+    ets:update_counter(Tab, {ProcID, ?GEN}, 1, {{ProcID, ?GEN}, 0}).
 
 %% A value under the `results' of a slot the view holds, at or below its
 %% newest: what the generic path reads from the slot's stored state.
@@ -414,6 +464,29 @@ await_test() ->
     ets:delete(Durable, P),
     Worker ! stop,
     forget(P).
+
+%% A signed read names the slot its value is from, and is a miss while the
+%% process's rows are being rewritten.
+read_signed_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Opts = #{ <<"process-now-from-cache">> => true },
+    Path = <<"/", P/binary, "~process@1.0/now/count">>,
+    ?assertEqual(miss, read_signed(Path, #{}, Opts)),
+    ok = update(P, 4, #{ <<"count">> => <<"4">>, <<"at-slot">> => 4 }, full, Opts),
+    ?assertEqual({ok, #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"4">> }, 4},
+        read_signed(Path, #{}, Opts)),
+    ?assertEqual(miss, read_signed(<<"/", P/binary, "~process@1.0/now/absent">>, #{}, Opts)),
+    ?assertEqual(miss, read_signed(Path, #{ <<"max-age">> => <<"1">> }, Opts)),
+    ?assertEqual(miss, read_signed(Path, #{}, #{})),
+    % Mid-rewrite (an odd generation): never served.
+    bump(table(), P),
+    ?assertEqual(miss, read_signed(Path, #{}, Opts)),
+    bump(table(), P),
+    ok = update(P, 5, #{ <<"count">> => <<"5">>, <<"at-slot">> => 5 },
+        [#{ <<"path">> => <<"/count">>, <<"value">> => <<"5">> }], Opts),
+    ?assertMatch({ok, #{ <<"body">> := <<"5">> }, 5}, read_signed(Path, #{}, Opts)),
+    forget(P),
+    ?assertEqual(miss, read_signed(Path, #{}, Opts)).
 
 parse_test() ->
     ID = hb_util:human_id(crypto:strong_rand_bytes(32)),
