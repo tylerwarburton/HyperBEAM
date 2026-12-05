@@ -931,14 +931,30 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
             <<"estimate">> => Estimate,
             <<"unpayable">> => Unpayable
         }),
+    % The hold comes from one source: the payer's own balance and grants, else
+    % (with `gas_allowance') the free daily allowance of the write's IP.
     Reserved =
         Unpayable == [] andalso
-            lib_gas_ledger:add_upto(I, {L, held, Account}, Limit, spendable(Ctx, Price)),
+            case lib_gas_ledger:add_upto(I, {L, held, Account}, Limit, spendable(Ctx, Price)) of
+                true -> true;
+                false ->
+                    case allowance_take(Ctx, Limit) of
+                        {ok, Taken} -> {allowance, Taken};
+                        _ -> false
+                    end
+            end,
     Result =
         case {Unpayable, Reserved} of
             {[_ | _], _} ->
                 chain_refuse(C, unpayable, Body#{ <<"body">> => <<"Unpayable node">> });
             {_, false} -> chain_refuse(C, no_funds, Body);
+            {_, {allowance, Keys}} ->
+                case pool_pay(I, L, prices_of(I), Price) of
+                    {ok, _, _} -> ok;
+                    no ->
+                        [lib_gas_ledger:sub(I, K, Limit) || K <- Keys],
+                        chain_refuse(C, pool_empty, Body)
+                end;
             {_, true} ->
                 case pay(Ctx, Price) of
                     {ok, _} ->
@@ -953,7 +969,10 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
         {error, _} -> Result;
         _ ->
             new_chain(C, {Display, Account}, Limit - Price, Price, Estimate,
-                Result == ok andalso Reserved),
+                case Result of
+                    ok -> Reserved;
+                    _ -> false
+                end),
             {ok, Req}
     end.
 
@@ -1006,6 +1025,21 @@ draw(C = #{ i := I, l := L }, CId, Units) ->
             % Free, and counted: a free chain's cost is still its estimate.
             lib_gas_ledger:add(I, {L, cdrawn, CId}, Units),
             free;
+        #{ payer := {_, _}, reserved := {allowance, _} } ->
+            % Held from an IP's allowance: the pool pays what is drawn.
+            case lib_gas_ledger:take(I, {L, cleft, CId}, Units, 0) of
+                false -> over;
+                true ->
+                    case pool_pay(I, L, prices_of(I), Units) of
+                        {ok, _, _} ->
+                            lib_gas_ledger:add(I, {L, cdrawn, CId}, Units),
+                            metric(I, inc, gas_chain_units_total, [drawn], Units),
+                            paid;
+                        no ->
+                            lib_gas_ledger:add(I, {L, cleft, CId}, Units),
+                            over
+                    end
+            end;
         #{ payer := {Display, Account}, reserved := Reserved } ->
             case lib_gas_ledger:take(I, {L, cleft, CId}, Units, 0) of
                 false -> over;
@@ -1168,9 +1202,10 @@ gas_limit(Msg, Opts) ->
 %% @doc What a payer can hold, in PUSD units: its own balance, what the
 %% grants made to it still cover, and its welcome writes (or the writes it
 %% would be given).
-spendable(Ctx = #{ i := I, l := L, account := Acc, prices := Prices }, Price) ->
+spendable(Ctx = #{ i := I, l := L, account := Acc, prices := Prices, opts := Opts }, Price) ->
     Welcome =
-        case lib_gas_ledger:get(I, {L, welcome, Acc}, undefined) of
+        case allowance_cfg(Opts) =/= undefined orelse lib_gas_ledger:get(I, {L, welcome, Acc}, undefined) of
+            true -> 0;
             Left when is_integer(Left) -> max(0, Left) * Price;
             undefined ->
                 case welcome_available(Ctx, Price) of
@@ -1506,6 +1541,17 @@ pool(_Base, _Req, Opts) ->
         <<"matched-total">> =>
             lists:sum([lib_gas_ledger:get(I, {L, matched_total, T}, 0) || T <- tokens(Prices)]),
         <<"burn-24h">> => Burn,
+        <<"allowance">> =>
+            case allowance_cfg(Opts) of
+                undefined -> null;
+                #{ per_ip_day := PerIp, per_v6_48_day := PerV6, node_day := NodeDay } ->
+                    #{
+                        <<"per-ip-day">> => PerIp,
+                        <<"per-v6-48-day">> => PerV6,
+                        <<"node-day">> => NodeDay,
+                        <<"used-today">> => lib_gas_ledger:get(I, {L, <<"allownode">>, Day}, 0)
+                    }
+            end,
         <<"mode">> => atom_to_binary(Mode)
     }).
 
@@ -1803,7 +1849,7 @@ context(I, L, Quote, Request, Opts) ->
 %% `{refused, Reason}'.
 pay(#{ prices := undefined }, _Price) -> {ok, free};
 pay(Ctx = #{ i := I, l := L, account := Acc, display := Display, quote := Quote }, Price) ->
-    Steps = [fun pay_own/2, fun pay_grants/2, fun pay_welcome/2],
+    Steps = [fun pay_own/2, fun pay_grants/2, fun pay_free/2],
     case first(Steps, Ctx, Price, no_funds) of
         {ok, Kind, Token, Units} ->
             Class = maps:get(class, Quote, <<"write">>),
@@ -1932,6 +1978,112 @@ pool_pay(I, L, Prices, Price) ->
         tokens(Prices)
     ).
 
+%%% The daily allowance (node option `gas_allowance', replacing the welcome
+%%% grant when set): every IP may spend `per-ip-day' PUSD units a UTC day of
+%%% the pool's money on writes, their chains' hops, and signed reads, and every
+%%% IPv6 /48 `per-v6-48-day'. The node's whole allowance spend is capped at
+%%% `node-day' a day, a hard limit however many IPs or wallets ask: the node
+%%% counter is durable (under a binary tag, see CHAIN_LEDGER), the per-IP
+%%% ones are memory only (a restart resets them; the node cap still holds).
+%%% Nothing is exempt, and nothing else is free but unsigned reads.
+
+allowance_cfg(Opts) ->
+    case hb_opts:get(gas_allowance, undefined, Opts) of
+        M when is_map(M) ->
+            Cfg = maps:from_list([{hb_util:bin(K), V} || {K, V} <- maps:to_list(M)]),
+            #{
+                per_ip_day => nonneg(field(<<"per-ip-day">>, Cfg, 0)),
+                per_v6_48_day => nonneg(field(<<"per-v6-48-day">>, Cfg, 0)),
+                node_day => nonneg(field(<<"node-day">>, Cfg, 0))
+            };
+        _ -> undefined
+    end.
+
+%% The counters a spend from `Ctx''s IP takes from, with their limits; `no_ip'
+%% for a request with no IP (a delivery, a node's own write).
+allowance_limits(#{ l := L, request := Request, opts := Opts },
+        #{ per_ip_day := PerIp, per_v6_48_day := PerV6, node_day := NodeDay }) ->
+    case client_ip(Request, Opts) of
+        undefined -> no_ip;
+        IP ->
+            Day = day(),
+            [{{L, allowip, IP, Day}, PerIp}] ++
+                case v6_prefix(IP) of
+                    undefined -> [];
+                    Prefix -> [{{L, allowv6, Prefix, Day}, PerV6}]
+                end ++
+                [{{L, <<"allownode">>, Day}, NodeDay}]
+    end.
+
+allowed_class(#{ quote := #{ class := Class } }) ->
+    Class == <<"write">> orelse Class == <<"read-signed">>;
+allowed_class(_) -> true.
+
+%% @doc Take `Units' from the allowance of the request's IP, its /48 and the
+%% node, all or none: `{ok, Keys}' (to give back what is not spent) or
+%% `{refused, Reason}'. Only a request that came over HTTP (`welcome' true).
+allowance_take(Ctx = #{ welcome := true, i := I, l := L, prices := Prices, opts := Opts }, Units) ->
+    maybe
+        Cfg = #{} ?= allowance_cfg(Opts),
+        true ?= allowed_class(Ctx) orelse {refused, no_funds},
+        Limits = [_ | _] ?= allowance_limits(Ctx, Cfg),
+        true ?= pool_has(I, L, Prices, Units) orelse {refused, pool_empty},
+        take_all(I, Limits, Units, [])
+    else
+        no_ip -> {refused, no_ip};
+        {refused, _} = Refused -> Refused;
+        _ -> {refused, no_funds}
+    end;
+allowance_take(_, _) -> {refused, no_funds}.
+
+take_all(_I, [], _Units, Done) -> {ok, Done};
+take_all(I, [{Key, Limit} | Rest], Units, Done) ->
+    case lib_gas_ledger:add_upto(I, Key, Units, Limit) of
+        true -> take_all(I, Rest, Units, [Key | Done]);
+        false ->
+            [lib_gas_ledger:sub(I, K, Units) || K <- Done],
+            {refused,
+                case Key of
+                    {_, <<"allownode">>, _} -> node_budget;
+                    _ -> ip_limit
+                end}
+    end.
+
+%% The third way to pay, after own balance and grants: the IP's allowance when
+%% the node has one, else the welcome grant.
+pay_free(Ctx = #{ opts := Opts }, Price) ->
+    case allowance_cfg(Opts) of
+        undefined -> pay_welcome(Ctx, Price);
+        _ -> pay_allowance(Ctx, Price)
+    end.
+
+pay_allowance(Ctx = #{ i := I, l := L, prices := Prices }, Price) ->
+    case allowance_take(Ctx, Price) of
+        {ok, Keys} ->
+            case pool_pay(I, L, Prices, Price) of
+                {ok, T, Units} -> {ok, allowance, T, Units};
+                no ->
+                    [lib_gas_ledger:sub(I, K, Price) || K <- Keys],
+                    {refused, pool_empty}
+            end;
+        {refused, Reason} -> {refused, Reason}
+    end.
+
+%% @doc Whether `pay_allowance/2' would pay `Price', without paying it.
+allowance_available(Ctx = #{ i := I, l := L, prices := Prices, welcome := true }, Cfg, Price) ->
+    case allowed_class(Ctx) andalso allowance_limits(Ctx, Cfg) of
+        false -> {refused, no_funds};
+        no_ip -> {refused, no_ip};
+        Limits ->
+            Room = lists:all(fun({K, Limit}) -> lib_gas_ledger:get(I, K, 0) + Price =< Limit end, Limits),
+            case {Room, pool_has(I, L, Prices, Price)} of
+                {false, _} -> {refused, ip_limit};
+                {_, false} -> {refused, pool_empty};
+                _ -> {ok, allowance}
+            end
+    end;
+allowance_available(_, _, _) -> {refused, no_funds}.
+
 %% @doc Give the welcome grant to a wallet the node has never seen, if it has
 %% the `needs-key', its IP is under its limits and the pool has funds.
 issue_welcome(Ctx = #{ i := I, l := L, account := Acc, prices := Prices }, Price) ->
@@ -2058,7 +2210,11 @@ available(Ctx = #{ i := I, l := L, account := Acc, prices := Prices }, Price) ->
     case Own orelse grant_available(Ctx, Price) of
         true when Own -> {ok, own};
         true -> {ok, grant};
-        false -> welcome_available(Ctx, Price)
+        false ->
+            case allowance_cfg(maps:get(opts, Ctx)) of
+                undefined -> welcome_available(Ctx, Price);
+                Cfg -> allowance_available(Ctx, Cfg, Price)
+            end
     end.
 
 grant_available(#{ i := I, l := L, account := Acc, prices := Prices }, Price) ->
@@ -2524,6 +2680,7 @@ instance(Opts) -> lib_gas_ledger:instance(Opts, fun on_tick/2, fun durable/1).
 %% IP limits and hourly counts are in memory only: a restart resets them.
 durable({_, Tag, _}) when Tag == nodehour; Tag == issued -> false;
 durable({_, Tag, _, _}) when Tag == ipday; Tag == v6day; Tag == poolhour -> false;
+durable({_, Tag, _, _}) when Tag == allowip; Tag == allowv6 -> false;
 durable({_, freeq, _, _, _}) -> false;
 % A chain in flight, its hold, and the recent ones: memory only (a restart
 % releases every hold). Its rollup and estimate are kept.
@@ -4354,3 +4511,73 @@ atoms_in(T) when is_tuple(T) -> atoms_in(tuple_to_list(T));
 atoms_in(L) when is_list(L) -> lists:flatmap(fun atoms_in/1, L);
 atoms_in(M) when is_map(M) -> atoms_in(maps:to_list(M));
 atoms_in(_) -> [].
+
+%%% The daily allowance (`gas_allowance').
+
+allowance_opts(PerIp, NodeDay, Extra) ->
+    test_opts(maps:merge(#{ <<"gas-allowance">> =>
+        #{ <<"per-ip-day">> => PerIp, <<"per-v6-48-day">> => 100 * PerIp, <<"node-day">> => NodeDay } },
+        Extra)).
+
+signed_read(Wallet, IP) ->
+    Req = hb_message:commit(#{ <<"path">> => <<"/", (new_id())/binary, "~process@1.0/now/x">>,
+        <<"method">> => <<"GET">>, <<"n">> => new_id() }, #{ <<"priv-wallet">> => Wallet }),
+    hb_private:set(Req, <<"ip">>, IP, #{}).
+
+%% @doc Each IP spends at most its allowance a day, on writes and signed
+%% reads, however many wallets it uses; another IP has its own. Nothing is
+%% given per wallet.
+allowance_per_ip_test() ->
+    Opts = allowance_opts(3 * ?PRICE + 1, 1000000, #{}),
+    set_desk(Opts, #{}, #{ token(Opts) => 100000 }),
+    [A, B, C] = [ar_wallet:new(), ar_wallet:new(), ar_wallet:new()],
+    Write = fun(W, IP) -> write(write_req(W, new_id(), #{}, IP), Opts) end,
+    ?assertEqual({ok, true}, Write(A, <<"10.1.0.1">>)),
+    ?assertEqual({ok, true}, Write(A, <<"10.1.0.1">>)),
+    ?assertEqual({ok, true}, Write(B, <<"10.1.0.1">>)),
+    % The IP's three writes are spent, whichever wallet asks.
+    ?assertMatch({error, #{ <<"status">> := 402 }}, Write(C, <<"10.1.0.1">>)),
+    % One unit left: a signed read (1) passes, and the next is refused.
+    ?assertEqual({ok, true}, kernel_charge(signed_read(C, <<"10.1.0.1">>), 1, Opts)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, kernel_charge(signed_read(C, <<"10.1.0.1">>), 1, Opts)),
+    % Another IP has its own allowance.
+    ?assertEqual({ok, true}, Write(C, <<"10.1.0.2">>)),
+    {ok, #{ <<"body">> := Pool }} = pool(#{}, #{}, Opts),
+    ?assertMatch(#{ <<"allowance">> := #{ <<"used-today">> := 201, <<"node-day">> := 1000000 } },
+        hb_json:decode(Pool)),
+    ?assertEqual(0, spent(Opts, A)).
+
+%% @doc The node's daily allowance spend is a hard limit, however many IPs and
+%% wallets ask, and a restart does not reset it.
+allowance_node_budget_is_hard_test() ->
+    Opts = allowance_opts(10 * ?PRICE, 5 * ?PRICE, #{}),
+    set_desk(Opts, #{}, #{ token(Opts) => 100000 }),
+    Ok = fun(N) ->
+        length([ok || I <- lists:seq(1, N),
+            {ok, true} =:= write(write_req(ar_wallet:new(), new_id(), #{},
+                <<"10.2.", (integer_to_binary(I))/binary, ".1">>), Opts)])
+    end,
+    ?assertEqual(5, Ok(10)),
+    ok = lib_gas_ledger:flush(instance(Opts)),
+    ok = lib_gas_ledger:stop(Opts),
+    set_desk(Opts, #{}, #{ token(Opts) => 100000 }),
+    ?assertEqual(0, Ok(3)).
+
+%% @doc A chain may be held from its write's IP allowance: its hops count
+%% against it like any write, and what it does not draw goes back.
+allowance_holds_a_chain_test() ->
+    Opts = allowance_opts(200, 1000000, #{ <<"gas-chain-mode">> => <<"enforce">> }),
+    set_desk(Opts, #{}, #{ token(Opts) => 100000 }),
+    W = ar_wallet:new(),
+    [A, B] = [new_id(), new_id()],
+    {{ok, _}, Root} = c_root(Opts, W, A, #{ <<"gas-limit">> => <<"150">> }),
+    c_compute(Opts, A, 1, Root, 1),
+    {{ok, _}, Hop} = c_hop(Opts, A, 1, <<"1">>, B, #{}, #{}),
+    c_compute(Opts, B, 1, Hop, 0),
+    I = instance(Opts),
+    % Two messages drawn (100), 50 of the hold given back: 100 of 200 used.
+    ?assertEqual(100, lib_gas_ledger:get(I, {real, allowip, <<"10.9.0.1">>, day()}, 0)),
+    ?assertEqual(100, lib_gas_ledger:get(I, {real, pool, key(token(Opts))}, 0)),
+    ?assertEqual(0, spent(Opts, W)),
+    ?assertMatch({{ok, _}, _}, c_root(Opts, ar_wallet:new(), A, #{ <<"gas-limit">> => <<"100">> })),
+    ?assertMatch({{error, #{ <<"status">> := 402 }}, _}, c_root(Opts, ar_wallet:new(), A, #{ <<"gas-limit">> => <<"50">> })).
