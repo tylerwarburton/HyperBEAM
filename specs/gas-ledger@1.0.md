@@ -253,7 +253,6 @@ are separate rows, so switching to `enforce` starts from the real ledger.
 | `gas_exempt_signers` | signers whose messages are free: the operator, the node itself, peer node wallets |
 | `gas_exempt_processes` | processes whose deliveries are free |
 | `gas_exempt_spawners` | launchpad processes: deliveries from every process one has registered are free |
-| `gas_allowance` | `{ per-ip-day, per-v6-48-day, node-day }` in PUSD units: a free daily allowance per IP (writes, their hops, signed reads) from the pool, under a hard per-node daily cap; replaces the welcome grant when set (section 10) |
 | `gas_chain_mode` | `off` (default) / `shadow` / `enforce`: who pays for a delivery (section 10) |
 | `gas_node_name` | the instance name: state and store prefix. One instance per name per VM. |
 | `gas_store` | the store for the write-behind (default: the node's `store`) |
@@ -303,12 +302,6 @@ signer of a write pays for every message it causes:
 or `gas_exempt_spawners`, and not the node's own key (its writes pay from its
 balance; scheduler keys sign assignments, which are never charged). New durable rows are
 keyed by binaries, so a node rolled back to an older build still reads its store.
-
-**The daily allowance** (`gas_allowance`). Pay order: own balance, grants, then the
-request's IP allowance: `per-ip-day` units per IP per UTC day (`per-v6-48-day` per IPv6
-/48), paid by the pool, all of it capped at `node-day` a day for the node (a durable
-counter: a hard limit however many IPs, wallets or restarts). A chain's hold may come
-from its IP's allowance; what it does not draw goes back. `/pool` shows `allowance`.
 
 Metrics: `gas_chain_units_total{kind}` (`drawn|backed|forwarded`),
 `gas_chain_refused_total{reason,mode}`, `gas_chain_ended_total{reason,mode}`,

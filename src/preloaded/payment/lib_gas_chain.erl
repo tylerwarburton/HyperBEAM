@@ -218,10 +218,6 @@ release(I, L, CId, Reason) ->
             case {Payer, Reserved} of
                 {{_, Account}, true} when Left > 0 ->
                     lib_gas_ledger:sub(I, {L, held, Account}, Left);
-                % Held from an IP's daily allowance: what was not drawn goes
-                % back to the IP's, the /48's and the node's counters.
-                {_, {allowance, Keys}} when Left > 0 ->
-                    [lib_gas_ledger:sub(I, K, Left) || K <- Keys];
                 _ -> ok
             end,
             record(I, L, CId, Info, Drawn, Backed, Fwd, Reason)
