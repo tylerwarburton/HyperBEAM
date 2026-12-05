@@ -39,6 +39,11 @@
 %% chains `/chains' lists.
 -define(CHAIN_MS, 3600 * 1000).
 -define(CHAIN_RECENT, 1000).
+%% The chain model's shadow ledger. Every new durable row is keyed by binaries
+%% (and this ledger tag is one): an older build reads the rows back with
+%% binary_to_term(.., [safe]), which refuses an atom it has never seen, so an
+%% atom here would stop a rolled-back node's ledger from starting.
+-define(CHAIN_LEDGER, <<"chain">>).
 %% How long another node's answer about its desk is used.
 -define(PEER_MS, 600000).
 -define(PEER_RETRY_MS, 30000).
@@ -283,7 +288,7 @@ charge_assignment(I, Mode, Req, Msg, Opts) ->
         off -> legacy_assignment(I, Mode, Req, Msg, Opts);
         shadow ->
             Res = legacy_assignment(I, Mode, Req, Msg, Opts),
-            try chain_assignment(I, chain, shadow, Req, Msg, Opts)
+            try chain_assignment(I, ?CHAIN_LEDGER, shadow, Req, Msg, Opts)
             catch Class:Reason:Stack ->
                 ?event(gas_ledger, {chain_shadow_crash, Class, Reason, {trace, Stack}}),
                 catch metric(I, inc, gas_hook_errors_total, [])
@@ -828,7 +833,7 @@ chain_once(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source :
         end,
     New =
         lib_gas_ledger:cache_insert_new(I, Once, true, TTL) andalso
-            (Remote orelse L == chain orelse not already_assigned(ProcID, Msg, Opts)),
+            (Remote orelse L == ?CHAIN_LEDGER orelse not already_assigned(ProcID, Msg, Opts)),
     case New of
         false -> {ok, Req};
         true ->
@@ -858,16 +863,17 @@ chain_key(<<"delivery">>, Req, Msg, Opts) ->
 chain_key(_, _Req, Msg, Opts) -> lib_gas_chain:sig_key(Msg, Opts).
 
 %% @doc A signed write: the root of a chain. Its signer reserves the chain's
-%% limit, then pays for the write from it.
+%% limit, then pays for the write from it. Nobody is exempt: not the node's
+%% own keys, not `gas_exempt_signers' (Tyler, 2026-12-05). A key the node or
+%% its operators write with is funded like any wallet (paralith-mono
+%% `infra/nodes` gas-fund). Scheduler keys sign assignments, which are never
+%% charged; a push this node's deliverer signs is a hop of its chain here, and a
+%% write by this node's key on the node it is pushed to.
 chain_root(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source := Source,
         proc := ProcID, price := Price, class := Class }) ->
     Action = action_of(Msg, Opts),
     Estimate = estimate_units(I, L, key(ProcID), Action, Price),
-    case assignment_payer(I, Source, Req, Msg, Opts) of
-        exempt ->
-            % Free, but measured like any other chain.
-            new_chain(C, exempt, 0, Price, Estimate, false),
-            {ok, Req};
+    case chain_payer(Source, Req, Msg, Opts) of
         undefined ->
             chain_refuse(C, unsigned, payment_body(Price, 0, #{}));
         {Display, Account} ->
@@ -883,12 +889,31 @@ chain_root(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source :
             case Price > 0 andalso free_rule(Ctx, Display, Price) of
                 free ->
                     % A top-up the price table makes free: free all the way,
-                    % like an exempt chain, so a wallet with no gas can pay in.
-                    new_chain(C, exempt, 0, Price, Estimate, false),
+                    % so a wallet with no gas can still pay in.
+                    new_chain(C, free, 0, Price, Estimate, false),
                     {ok, Req};
                 _ -> chain_reserve(C, Ctx, Display, Account, Action, Estimate)
             end
     end.
+
+%% The single private-key signer that put the message on this process
+%% (`authorisers/4', as `assignment_payer/5' finds it), with no exemption.
+chain_payer(Source, Req, Msg, Opts) ->
+    ProcID = hb_maps:get(<<"process">>, Req, <<>>, Opts),
+    Verified = hb_opts:get(verify_assignments, true, Opts) =/= false,
+    case single_payer(authorisers(Msg, ProcID, Verified, Opts)) of
+        undefined when Source == <<"http">> ->
+            case hb_private:get(<<"request">>, Req, undefined, Opts) of
+                Outer when is_map(Outer) -> single_payer(authorisers(Outer, ProcID, true, Opts));
+                _ -> undefined
+            end;
+        Payer -> Payer
+    end.
+
+single_payer([Signer]) ->
+    Display = hb_util:committer_address(Signer),
+    {Display, key(Display)};
+single_payer(_) -> undefined.
 
 chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc := ProcID,
         price := Price }, Ctx, Display, Account, Action, Estimate) ->
@@ -972,15 +997,15 @@ finish_hop(C = #{ req := Req }, CId, Units, ok) ->
     {ok, Req};
 finish_hop(C, CId, _Units, ended) -> chain_end(C, CId, exhausted).
 
-%% Draw `Units' from a chain's hold, paid by its payer: `paid', `exempt', or
+%% Draw `Units' from a chain's hold, paid by its payer: `paid', `free', or
 %% `over' when the hold (or the payer's balance) does not cover it.
 draw(_C, _CId, 0) -> paid;
 draw(C = #{ i := I, l := L }, CId, Units) ->
     case lib_gas_ledger:get(I, {L, chain, CId}, undefined) of
-        #{ payer := exempt } ->
-            % Free, and counted: an exempt chain's cost is still its estimate.
+        #{ payer := free } ->
+            % Free, and counted: a free chain's cost is still its estimate.
             lib_gas_ledger:add(I, {L, cdrawn, CId}, Units),
-            exempt;
+            free;
         #{ payer := {Display, Account}, reserved := Reserved } ->
             case lib_gas_ledger:take(I, {L, cleft, CId}, Units, 0) of
                 false -> over;
@@ -1021,8 +1046,8 @@ back(#{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts }, CId, From, U
     case pay_grants(Ctx, Units) of
         {ok, grant, _T, U} ->
             CId =/= undefined andalso lib_gas_ledger:add(I, {L, cbacked, CId}, Units),
-            lib_gas_ledger:add(I, {L, backed_by, Sender}, Units),
-            L =/= chain andalso lib_gas_ledger:usage_add(I, hour(), Sender, From, U),
+            lib_gas_ledger:add(I, {L, <<"backed_by">>, Sender}, Units),
+            L =/= ?CHAIN_LEDGER andalso lib_gas_ledger:usage_add(I, hour(), Sender, From, U),
             metric(I, inc, gas_chain_units_total, [backed], Units),
             ok;
         _ -> ended
@@ -1117,7 +1142,7 @@ new_chain(#{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey := A
 %% halving each day since, and never less than one write. The nodes its
 %% chains forwarded to are remembered with it.
 estimate_units(I, L, P, A, Price) ->
-    max(Price, lib_gas_chain:decayed(lib_gas_ledger:get(I, {L, est, P, chain_action(A)}, undefined), now_ms())).
+    max(Price, lib_gas_chain:decayed(lib_gas_ledger:get(I, {L, <<"est">>, P, chain_action(A)}, undefined), now_ms())).
 
 chain_action(undefined) -> <<>>;
 chain_action(A) -> A.
@@ -1229,7 +1254,7 @@ unpayable_nodes(I, L, P, A, Opts) ->
     [
         N
     ||
-        N <- lib_gas_ledger:get(I, {L, estnodes, P, chain_action(A)}, []),
+        N <- lib_gas_ledger:get(I, {L, <<"estnodes">>, P, chain_action(A)}, []),
         peer_status(I, N, Opts) == unpayable
     ].
 
@@ -1313,7 +1338,7 @@ chain_estimate(Process, Req, Opts) ->
         <<"action">> => chain_action(Action),
         <<"price">> => Price,
         <<"estimate">> => estimate_units(I, L, key(Process), Action, Price),
-        <<"nodes">> => lib_gas_ledger:get(I, {L, estnodes, key(Process), chain_action(Action)}, []),
+        <<"nodes">> => lib_gas_ledger:get(I, {L, <<"estnodes">>, key(Process), chain_action(Action)}, []),
         <<"unpayable">> => unpayable_nodes(I, L, key(Process), Action, Opts),
         <<"mode">> => atom_to_binary(chain_mode(Opts))
     }).
@@ -1344,27 +1369,27 @@ chains(_Base, Req, Opts) ->
 %% Most chains first.
 rollup(I, L) ->
     Now = now_ms(),
-    Keys = lib_gas_ledger:select(I, [{{{L, acc, '$1', '$2', chains}, '_'}, [], [{{'$1', '$2'}}]}]),
+    Keys = lib_gas_ledger:select(I, [{{{L, <<"acc">>, '$1', '$2', <<"chains">>}, '_'}, [], [{{'$1', '$2'}}]}]),
     Rows = [rollup_row(I, L, P, A, Now) || {P, A} <- Keys],
     lists:sort(fun(X, Y) -> maps:get(<<"chains">>, X) >= maps:get(<<"chains">>, Y) end, Rows).
 
 rollup_row(I, L, P, A, Now) ->
-    Get = fun(F) -> lib_gas_ledger:get(I, {L, acc, P, A, F}, 0) end,
-    Chains = Get(chains),
-    Est = lib_gas_chain:decayed(lib_gas_ledger:get(I, {L, est, P, A}, undefined), Now),
-    Max = lib_gas_ledger:get(I, {L, accmax, P, A}, 0),
+    Get = fun(F) -> lib_gas_ledger:get(I, {L, <<"acc">>, P, A, F}, 0) end,
+    Chains = Get(<<"chains">>),
+    Est = lib_gas_chain:decayed(lib_gas_ledger:get(I, {L, <<"est">>, P, A}, undefined), Now),
+    Max = lib_gas_ledger:get(I, {L, <<"accmax">>, P, A}, 0),
     #{
-        <<"process">> => lib_gas_ledger:get(I, {L, accname, P, A}, P),
+        <<"process">> => lib_gas_ledger:get(I, {L, <<"accname">>, P, A}, P),
         <<"action">> => A,
         <<"chains">> => Chains,
-        <<"mean-drawn">> => Get(drawn) div max(1, Chains),
+        <<"mean-drawn">> => Get(<<"drawn">>) div max(1, Chains),
         <<"max-drawn">> => Max,
         <<"estimate">> => Est,
-        <<"over-estimate">> => Get(over_estimate),
-        <<"over-estimate-units">> => Get(over_estimate_units),
-        <<"overruns">> => Get(overruns),
-        <<"overrun-units">> => Get(overrun_units),
-        <<"ended">> => Get(ended)
+        <<"over-estimate">> => Get(<<"over_estimate">>),
+        <<"over-estimate-units">> => Get(<<"over_estimate_units">>),
+        <<"overruns">> => Get(<<"overruns">>),
+        <<"overrun-units">> => Get(<<"overrun_units">>),
+        <<"ended">> => Get(<<"ended">>)
     }.
 
 %% @doc `GET /~gas-ledger@1.0/account?account=<addr>'.
@@ -1426,7 +1451,7 @@ account_chains(I, Acc, Opts) ->
     #{
         <<"mode">> => atom_to_binary(chain_mode(Opts)),
         <<"held">> => lib_gas_ledger:get(I, {L, held, Acc}, 0),
-        <<"backed">> => lib_gas_ledger:get(I, {L, backed_by, Acc}, 0),
+        <<"backed">> => lib_gas_ledger:get(I, {L, <<"backed_by">>, Acc}, 0),
         <<"ended">> =>
             [
                 S
@@ -1784,9 +1809,9 @@ pay(Ctx = #{ i := I, l := L, account := Acc, display := Display, quote := Quote 
             Class = maps:get(class, Quote, <<"write">>),
             % The chain model's shadow ledger (`chain') counts only its own
             % metrics: the usage and charge figures stay the model in force's.
-            L =/= chain andalso lib_gas_ledger:usage_add(I, hour(), Acc, Display, Units),
+            L =/= ?CHAIN_LEDGER andalso lib_gas_ledger:usage_add(I, hour(), Acc, Display, Units),
             case L of
-                chain -> ok;
+                ?CHAIN_LEDGER -> ok;
                 real ->
                     metric(I, inc, gas_charges_total, [Class, Kind]),
                     metric(I, inc, gas_charged_units_total, [token_metric(Ctx, Token), Kind], Units);
@@ -1921,7 +1946,7 @@ issue_welcome(Ctx = #{ i := I, l := L, account := Acc, prices := Prices }, Price
         lib_gas_ledger:put(I, {L, welcome_granted, Acc}, Writes),
         lib_gas_ledger:add(I, {L, issued, day()}, 1),
         lib_gas_ledger:add(I, {L, issued_total}, 1),
-        L =/= chain andalso metric(I, inc, gas_welcome_issued_total, []),
+        L =/= ?CHAIN_LEDGER andalso metric(I, inc, gas_welcome_issued_total, []),
         ok
     end.
 
@@ -2304,7 +2329,7 @@ on_tick(I, Opts0) ->
     Mode = mode(Opts),
     catch refresh_spawners(I, Opts),
     Mode =/= off andalso (catch apply_matches(I, ledger(Mode))),
-    chain_mode(Opts) == shadow andalso (catch apply_matches(I, chain)),
+    chain_mode(Opts) == shadow andalso (catch apply_matches(I, ?CHAIN_LEDGER)),
     catch lib_gas_chain:sweep(I, Opts),
     Mode =/= off andalso warn_unread_desk(I, Opts),
     set_gauges(I, Mode),
@@ -4161,19 +4186,27 @@ chain_launch_paid_by_launcher_test() ->
     ?assertMatch({ok, _}, hook(<<"delivery">>, Child, ChildID, #{ <<"from-process">> => Pad }, Opts)),
     ?assertEqual(Spawn + ?PRICE, spent(Opts, W)).
 
-%% @doc A chain begun by an exempt signer is free all the way, and measured.
-chain_exempt_originator_test() ->
+%% @doc Nobody is exempt under chains: a key in `gas_exempt_signers' and the
+%% node's own key pay for their chains like any wallet, and are refused like
+%% one when they cannot.
+chain_nobody_is_exempt_test() ->
     Op = ar_wallet:new(),
     Opts = chain_opts(#{ <<"gas-exempt-signers">> => [address(Op)] }),
-    set_desk(Opts, #{}, #{}),
+    Node = hb_util:human_id(ar_wallet:to_address(maps:get(<<"priv-wallet">>, Opts))),
+    set_desk(Opts, maps:merge(deposit(Opts, address(Op), 1000), deposit(Opts, Node, ?PRICE)), #{}),
     [A, B] = [new_id(), new_id()],
-    {{ok, _}, Root} = c_root(Opts, Op, A, #{}),
+    {{ok, _}, Root} = c_root(Opts, Op, A, #{ <<"gas-limit">> => <<"100">> }),
     c_compute(Opts, A, 1, Root, 1),
     {{ok, _}, Hop} = c_hop(Opts, A, 1, <<"1">>, B, #{}, #{}),
     c_compute(Opts, B, 1, Hop, 0),
-    ?assertEqual(0, spent(Opts, Op)),
+    ?assertEqual(2 * ?PRICE, spent(Opts, Op)),
     #{ <<"recent">> := [Last | _] } = chains_json(Opts),
-    ?assertMatch(#{ <<"payer">> := <<"exempt">>, <<"drawn">> := 100 }, Last).
+    ?assertMatch(#{ <<"drawn">> := 100, <<"backed">> := 0 }, Last),
+    ?assertEqual(key(address(Op)), key(maps:get(<<"payer">>, Last))),
+    % The node's own key: one write's worth, then refused.
+    NodeWrite = fun() -> hook(<<"local">>, hb_message:commit(#{ <<"target">> => A, <<"n">> => new_id() }, Opts), A, #{}, Opts) end,
+    ?assertMatch({ok, _}, NodeWrite()),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, NodeWrite()).
 
 %% @doc Hops spend the welcome writes a wallet was given, and a hop never
 %% gives any.
@@ -4211,15 +4244,15 @@ chain_shadow_never_refuses_test() ->
     % The model in force charges the write; the chain model would refuse it.
     ?assertMatch({{ok, _}, _}, c_root(Opts, W, X, #{ <<"gas-limit">> => <<"400">> })),
     ?assertEqual(?PRICE, spent(Opts, W)),
-    ?assertEqual(0, held(Opts, W, chain)),
+    ?assertEqual(0, held(Opts, W, ?CHAIN_LEDGER)),
     {{ok, _}, Root} = c_root(Opts, W, X, #{}),
-    ?assertEqual(0, held(Opts, W, chain)),
+    ?assertEqual(0, held(Opts, W, ?CHAIN_LEDGER)),
     c_compute(Opts, X, 1, Root, 1),
     % Past its one-write hold, with nobody backing X: would end, allowed.
     {{ok, _}, Hop} = c_hop(Opts, X, 1, <<"1">>, X, #{}, #{}),
     c_compute(Opts, X, 2, Hop, 0),
     ?assertEqual(2 * ?PRICE, spent(Opts, W)),
-    ?assertEqual(0, held(Opts, W, chain)),
+    ?assertEqual(0, held(Opts, W, ?CHAIN_LEDGER)),
     #{ <<"mode">> := <<"shadow">>, <<"recent">> := [Last | _] } = chains_json(Opts),
     ?assertMatch(#{ <<"ended">> := <<"exhausted">> }, Last).
 
@@ -4268,4 +4301,56 @@ chain_free_top_up_test() ->
     c_compute(Opts, desk_id(Opts), 1, Notice, 0),
     ?assertEqual(0, spent(Opts, Rich)),
     #{ <<"recent">> := [Last | _] } = chains_json(Opts),
-    ?assertMatch(#{ <<"payer">> := <<"exempt">>, <<"ended">> := null }, Last).
+    ?assertMatch(#{ <<"payer">> := <<"free">>, <<"ended">> := null }, Last).
+
+%% @doc Rollback-safe: every row a chain run writes to the store holds only
+%% atoms the build before chains already wrote. An older build reads rows back
+%% with binary_to_term(.., [safe]), which refuses a new atom, and its ledger
+%% would not start (found on the rollback test, 2026-12-05).
+chain_rows_are_rollback_safe_test() ->
+    lists:foreach(
+        fun(Mode) ->
+            [A, X] = [new_id(), new_id()],
+            % In shadow the model in force charges a delivery to its sender's owner: these have none.
+            Opts = chain_opts(#{ <<"gas-chain-mode">> => Mode, <<"gas-exempt-processes">> => [A, X] }),
+            W = ar_wallet:new(),
+            Fan = ar_wallet:new(),
+            set_desk(Opts,
+                maps:merge(deposit(Opts, address(W), 1000),
+                    #{ address(Fan) => #{ <<"d">> => #{ token(Opts) => 1000 },
+                        <<"g">> => #{ X => [1000, 0, null, 1] } } }),
+                #{ token(Opts) => 10000 }),
+            {{ok, _}, Root} = c_root(Opts, W, A, #{ <<"gas-limit">> => <<"100">> }),
+            c_compute(Opts, A, 1, Root, 1),
+            {{ok, _}, Hop} = c_hop(Opts, A, 1, <<"1">>, X, #{}, #{}),
+            c_compute(Opts, X, 1, Hop, 1),
+            {{ok, _}, Backed} = c_hop(Opts, X, 1, <<"1">>, X, #{}, #{}),
+            c_compute(Opts, X, 2, Backed, 0),
+            % A welcome, on whichever ledger the chain model keeps.
+            {_, _} = c_root(Opts, ar_wallet:new(), A, #{}),
+            ok = lib_gas_ledger:flush(instance(Opts)),
+            Prefix = <<"gas-ledger/", (hb_util:encode(lib_gas_ledger_name(Opts)))/binary, "/r">>,
+            Store = hb_opts:get(store, no_store, Opts),
+            {ok, Children} = hb_store:list(Store, Prefix, Opts),
+            Atoms =
+                lists:usort(lists:flatmap(
+                    fun(Child) ->
+                        {ok, Bin} = hb_store:read(Store, <<Prefix/binary, "/", Child/binary>>, Opts),
+                        atoms_in(binary_to_term(Bin))
+                    end,
+                    Children)),
+            Known = [real, shadow, spent, gspent, credit, poolcredit, pool, welcome,
+                welcome_granted, issued_total, matched, matched_once, matched_total, spawned,
+                true, false, undefined, null],
+            ?assert(length(Children) > 0),
+            ?assertEqual([], Atoms -- Known),
+            ok = lib_gas_ledger:stop(Opts)
+        end,
+        [<<"enforce">>, <<"shadow">>]
+    ).
+
+atoms_in(A) when is_atom(A) -> [A];
+atoms_in(T) when is_tuple(T) -> atoms_in(tuple_to_list(T));
+atoms_in(L) when is_list(L) -> lists:flatmap(fun atoms_in/1, L);
+atoms_in(M) when is_map(M) -> atoms_in(maps:to_list(M));
+atoms_in(_) -> [].

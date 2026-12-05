@@ -44,11 +44,14 @@ mode(Opts) ->
         _ -> off
     end.
 
-%% @doc The ledger chains are kept on: their own (`chain') in shadow, so that
+%% @doc The ledger chains are kept on: their own (`<<"chain">>': a binary, as
+%% every new durable row's key is, since an older build reads rows back with
+%% binary_to_term(.., [safe]), which refuses an atom it has never seen) in
+%% shadow, so that
 %% they never touch the balances in force, and the gas mode's in enforce.
 ledger(Opts) ->
     case mode(Opts) of
-        shadow -> chain;
+        shadow -> <<"chain">>;
         _ ->
             case hb_opts:get(gas_mode, <<"shadow">>, Opts) of
                 M when M == enforce; M == <<"enforce">> -> real;
@@ -247,40 +250,40 @@ record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
     case maps:get(orphan, Info, false) of
         true -> ok;
         false ->
-            Add = fun(F, V) -> lib_gas_ledger:add(I, {L, acc, P, A, F}, V) end,
-            Add(chains, 1),
-            Add(drawn, Cost),
-            Add(overruns, case Backed > 0 orelse Ended =/= false of true -> 1; false -> 0 end),
-            Add(overrun_units, Backed),
-            Add(ended, case Ended of false -> 0; _ -> 1 end),
+            Add = fun(F, V) -> lib_gas_ledger:add(I, {L, <<"acc">>, P, A, F}, V) end,
+            Add(<<"chains">>, 1),
+            Add(<<"drawn">>, Cost),
+            Add(<<"overruns">>, case Backed > 0 orelse Ended =/= false of true -> 1; false -> 0 end),
+            Add(<<"overrun_units">>, Backed),
+            Add(<<"ended">>, case Ended of false -> 0; _ -> 1 end),
             % Against the estimate in force when the chain began: what
             % `/chains' says is wrong.
-            Add(over_estimate, case Cost > Est of true -> 1; false -> 0 end),
-            Add(over_estimate_units, max(0, Cost - Est)),
-            Cost > lib_gas_ledger:get(I, {L, accmax, P, A}, 0)
-                andalso lib_gas_ledger:put(I, {L, accmax, P, A}, Cost),
-            lib_gas_ledger:put(I, {L, accname, P, A}, Display),
+            Add(<<"over_estimate">>, case Cost > Est of true -> 1; false -> 0 end),
+            Add(<<"over_estimate_units">>, max(0, Cost - Est)),
+            Cost > lib_gas_ledger:get(I, {L, <<"accmax">>, P, A}, 0)
+                andalso lib_gas_ledger:put(I, {L, <<"accmax">>, P, A}, Cost),
+            lib_gas_ledger:put(I, {L, <<"accname">>, P, A}, Display),
             update_estimate(I, L, P, A, Cost, [Loc || {Loc, _} <- Fwd])
     end,
     metric(I, gas_chain_released_total, [Reason], 1).
 
 payer_name({Display, _}) -> Display;
-payer_name(exempt) -> <<"exempt">>;
+payer_name(free) -> <<"free">>;
 payer_name(_) -> null.
 
 %% The estimate for a `(process, Action)': the most a chain of it cost,
 %% halving each day since. The nodes its chains forwarded to are kept with it.
 update_estimate(I, L, P, A, Cost, Locs) ->
     Now = now_ms(),
-    Old = decayed(lib_gas_ledger:get(I, {L, est, P, A}, undefined), Now),
-    lib_gas_ledger:put(I, {L, est, P, A}, {max(Cost, Old), Now}),
+    Old = decayed(lib_gas_ledger:get(I, {L, <<"est">>, P, A}, undefined), Now),
+    lib_gas_ledger:put(I, {L, <<"est">>, P, A}, {max(Cost, Old), Now}),
     case Locs of
         [] -> ok;
         _ ->
-            Known = lib_gas_ledger:get(I, {L, estnodes, P, A}, []),
+            Known = lib_gas_ledger:get(I, {L, <<"estnodes">>, P, A}, []),
             case lists:usort(Locs ++ Known) of
                 Known -> ok;
-                New -> lib_gas_ledger:put(I, {L, estnodes, P, A}, New)
+                New -> lib_gas_ledger:put(I, {L, <<"estnodes">>, P, A}, New)
             end
     end.
 

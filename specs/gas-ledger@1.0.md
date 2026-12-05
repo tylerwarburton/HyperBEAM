@@ -298,7 +298,10 @@ signer of a write pays for every message it causes:
   memory: a restart releases every hold.
 - **Modes.** `shadow` runs the chain model on its own ledger (`chain`) beside
   the model in force and refuses nothing; `enforce` replaces the per-delivery
-  charge, and `gas_exempt_processes` and `gas_exempt_spawners` no longer apply.
+  charge. Nothing is exempt in either: not `gas_exempt_signers`, `gas_exempt_processes`
+or `gas_exempt_spawners`, and not the node's own key (its writes pay from its
+balance; scheduler keys sign assignments, which are never charged). New durable rows are
+keyed by binaries, so a node rolled back to an older build still reads its store.
 
 Metrics: `gas_chain_units_total{kind}` (`drawn|backed|forwarded`),
 `gas_chain_refused_total{reason,mode}`, `gas_chain_ended_total{reason,mode}`,
