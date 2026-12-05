@@ -85,6 +85,24 @@
 %%% `rpc-file' names a file holding the RPC URL. Use it: a URL carries its
 %%% provider key, and everything under `bridge' is served by
 %%% GET /~meta@1.0/info/bridge.
+%%%
+%%% Several roots (PUSD, PAR): `bridge => #{ roots => [Root, ...], Shared... }'.
+%%% Each root runs its own loop with its own state, replica and follow files.
+%%% A root is its own `pusd', `fast-ledgers', `chains', `state-file',
+%%% `follow-file' and `replica-dir' over everything else under `bridge'. A
+%%% file it does not name is the shared name (or the default) with `-<pusd>'
+%%% before its extension, so two roots never share one. A root whose `pusd',
+%%% or any of those files, repeats an earlier root's is not started.
+%%%
+%%% `chains' (default `[base, solana, sui]') is what a root's withdrawals and
+%%% deposits run on. Only those of them configured are scanned and signed
+%%% for. `arweave' is never scanned, signed or certified by any node: an L1
+%%% transfer tagged `Assign-To: <root>' lands in the root's own schedule and
+%%% proves the deposit or payout itself (paralith-mono products/bridge/PAR.md).
+%%% So a root with `chains => [arweave]' runs only its fast ledgers and its
+%%% membership. `status', `keys' and `chain-sig' take `root=<pusd>' (default
+%%% the first root); `root-endorse' goes to the root its certificate targets;
+%%% `nudge' reaches every loop.
 -module(dev_bridge_attestor).
 -implements(<<"bridge-attestor@1.0">>).
 -export([device_info/1, start/3, status/3, keys/3, nudge/3, root_endorse/3, chain_sig/3]).
@@ -115,6 +133,12 @@
 -define(AUTHOR_SIGNATURES, [<<"rsa-pss-sha256">>, <<"rsa-pss-sha512">>]).
 %% pusd.lua MAX_FAST_LEDGERS: active ledgers, and peers one ledger accepts.
 -define(MAX_FAST_LEDGERS, 16).
+%% The chains a node scans and signs for. `arweave' is not one of them.
+-define(SCANNED_CHAINS, [<<"base">>, <<"solana">>, <<"sui">>]).
+%% What each of several roots holds for itself, never shared (`roots/1').
+-define(ROOT_FILES, [<<"state-file">>, <<"follow-file">>, <<"replica-dir">>]).
+-define(ROOT_FILE_DEFAULTS, [<<"bridge-state.json">>, <<"bridge-follow.json">>, <<"bridge-replica">>]).
+-define(ROOT_OWN, [<<"pusd">>, <<"fast-ledgers">>, <<"chains">> | ?ROOT_FILES]).
 
 device_info(_) ->
     #{ exports => [<<"start">>, <<"status">>, <<"keys">>, <<"nudge">>,
@@ -132,39 +156,54 @@ device_info(_) ->
 %% the hook was given it.
 start(_Base, Req, Opts) ->
     NodeMsg = hb_maps:get(<<"body">>, Req, Opts, Opts),
-    try
-        LoopOpts = maps:remove(<<"hashpath">>, Opts),
-        case config(LoopOpts) of
-            #{ <<"pusd">> := _, <<"scheduler-url">> := _ } = Cfg ->
-                case hb_name:lookup(?NAME) of
-                    Pid when is_pid(Pid) -> ok;
-                    _ ->
-                        Pid = spawn(fun() -> init(Cfg, LoopOpts) end),
-                        hb_name:register(?NAME, Pid)
-                end;
-            _ ->
-                ?event(bridge, {not_configured})
+    LoopOpts = maps:remove(<<"hashpath">>, Opts),
+    Roots = try roots(config(LoopOpts))
+            catch C:R:T -> ?event(bridge, {start_failed, element(2, failure(C, R, T))}), []
+            end,
+    % Each root starts, or fails to, alone.
+    lists:foreach(fun({Slot, Cfg}) ->
+        try start_loop(Slot, Cfg, LoopOpts)
+        catch Class:Reason:Trace ->
+            ?event(bridge, {start_failed, Slot, element(2, failure(Class, Reason, Trace))})
         end
-    catch C:R:T -> ?event(bridge, {start_failed, element(2, failure(C, R, T))})
-    end,
+    end, Roots),
     {ok, #{ <<"body">> => NodeMsg }}.
 
-status(_Base, _Req, _Opts) -> served(status).
+start_loop(Slot, Cfg = #{ <<"pusd">> := _, <<"scheduler-url">> := _ }, Opts) ->
+    case hb_name:lookup(loop_name(Slot)) of
+        Pid when is_pid(Pid) -> ok;
+        _ ->
+            % Roots may share one keys file: made here, once, before any loop
+            % reads it.
+            _ = load_keys(maps:get(<<"keys-file">>, Cfg, <<"bridge-keys.json">>)),
+            Pid = spawn(fun() -> init(Slot, Cfg, Opts) end),
+            hb_name:register(loop_name(Slot), Pid)
+    end;
+start_loop(Slot, _Cfg, _Opts) ->
+    ?event(bridge, {not_configured, Slot}).
+
+status(_Base, Req, Opts) -> served(root_slot(Req, Opts), status).
 
 %% @doc The public keys and possession proof, made once when the loop starts.
-keys(_Base, _Req, _Opts) -> served(keys).
+keys(_Base, Req, Opts) -> served(root_slot(Req, Opts), keys).
 
-served(Row) ->
-    try ets:lookup(?SERVED, Row) of
+served(Row) -> served(1, Row).
+
+served(Slot, Row) ->
+    try ets:lookup(served_table(Slot), Row) of
         [{Row, Answer}] -> {ok, json(Answer)};
         [] -> {error, <<"The bridge loop is not running on this node">>}
     catch error:badarg -> {error, <<"The bridge loop is not running on this node">>}
     end.
 
-nudge(_Base, _Req, _Opts) ->
-    case hb_name:lookup(?NAME) of
-        Pid when is_pid(Pid) -> Pid ! nudge, {ok, json(#{ <<"ok">> => true })};
-        _ -> {error, <<"The bridge loop is not running on this node">>}
+%% A nudge only brings a pass forward, so it reaches every loop.
+nudge(_Base, _Req, Opts) ->
+    Loops = [Pid || {Slot, _} <- slots(Opts), Pid <- [hb_name:lookup(loop_name(Slot))], is_pid(Pid)],
+    case Loops of
+        [] -> {error, <<"The bridge loop is not running on this node">>};
+        _ ->
+            lists:foreach(fun(Pid) -> Pid ! nudge end, Loops),
+            {ok, json(#{ <<"ok">> => true })}
     end.
 
 %% @doc Endorse an independently signed root operation. The loop chooses its
@@ -185,7 +224,8 @@ root_endorse(_Base, Req, Opts) ->
     end,
     case Signed of
         {ok, Committed} ->
-            case call({root_endorse, Committed, ledger_spawns(Committed, Opts)}) of
+            Slot = root_slot(maps:get(<<"target">>, Committed, undefined), Opts),
+            case call(Slot, {root_endorse, Committed, ledger_spawns(Committed, Opts)}) of
                 {ok, Endorsement} -> {ok, json(Endorsement)};
                 Error -> Error
             end;
@@ -206,7 +246,7 @@ ledger_spawns(Message, Opts) ->
         true = valid_root_address(Ledger),
         Author = root_field(<<"author">>, Payload),
         Author = payload_authority(Payload),
-        Cfg = config(Opts),
+        {_, Cfg} = root_config(maps:get(<<"target">>, Message, undefined), Opts),
         [Spec] = [S || {K, S} <- maps:to_list(maps:get(<<"fast-ledgers">>, Cfg, #{})),
             hb_util:to_lower(K) =:= hb_util:to_lower(Ledger)],
         Proc = #{} = lib_bridge_replica:spawned(Ledger, fast_ledger_node(Spec, Cfg), Opts),
@@ -247,7 +287,7 @@ chain_sig(_Base, Req, Opts) ->
     case Lookup of
         invalid -> {error, #{<<"status">> => 400, <<"body">> => <<"Name one withdrawal or one proposal">>}};
         _ ->
-            case served_chain_sig(Lookup) of
+            case served_chain_sig(root_slot(Req, Opts), Lookup) of
                 {ok, Answer} -> {ok, json(Answer)};
                 _ -> {error, #{<<"status">> => 404, <<"body">> => <<"No chain signature for that record">>}}
             end
@@ -255,8 +295,8 @@ chain_sig(_Base, Req, Opts) ->
 
 %% The request carries the moment its caller stops waiting, so the loop never
 %% spends work on an answer nobody will read.
-call(Msg) ->
-    case hb_name:lookup(?NAME) of
+call(Slot, Msg) ->
+    case hb_name:lookup(loop_name(Slot)) of
         Pid when is_pid(Pid) ->
             Ref = make_ref(),
             Pid ! {Msg, self(), Ref, erlang:monotonic_time(millisecond) + ?CALL_MS},
@@ -274,17 +314,111 @@ config(Opts) ->
         _ -> #{}
     end.
 
+%%% Roots ---------------------------------------------------------------------
+
+%% @doc Every root this node attests, each `{Slot, Cfg}': `bridge' itself, or
+%% each of `bridge.roots' over the rest of `bridge'. A slot is the root's
+%% place in the configured list, and names its loop and its served rows.
+roots(Cfg) ->
+    case maps:get(<<"roots">>, Cfg, undefined) of
+        undefined -> [{1, only_chains(Cfg)}];
+        Listed ->
+            Own = as_list(Listed),
+            distinct_roots(lists:zip(lists:seq(1, length(Own)), Own),
+                maps:remove(<<"roots">>, Cfg), [])
+    end.
+
+%% A root is skipped, not merged, when it names no `pusd' or repeats an
+%% earlier root's `pusd' or files: two loops on one state file would each
+%% overwrite the other's cursors.
+distinct_roots([], _Shared, Acc) -> lists:reverse(Acc);
+distinct_roots([{Slot, Own} | Rest], Shared, Acc) ->
+    Cfg = case Own of
+        #{ <<"pusd">> := Pusd } when is_binary(Pusd) -> root_cfg(Shared, Own, Pusd);
+        _ -> invalid
+    end,
+    Taken = [V || {_, C} <- Acc, K <- [<<"pusd">> | ?ROOT_FILES], V <- [maps:get(K, C)]],
+    case Cfg =/= invalid andalso
+            [V || K <- [<<"pusd">> | ?ROOT_FILES], V <- [maps:get(K, Cfg)], lists:member(V, Taken)] of
+        [] -> distinct_roots(Rest, Shared, [{Slot, Cfg} | Acc]);
+        _ ->
+            ?event(bridge, {root_not_started, Slot}),
+            distinct_roots(Rest, Shared, Acc)
+    end.
+
+%% A shared file name is never a root's own, only the base of it.
+root_cfg(Shared, Own, Pusd) ->
+    Files = maps:from_list([{K, root_file(maps:get(K, Shared, Default), Pusd)}
+        || {K, Default} <- lists:zip(?ROOT_FILES, ?ROOT_FILE_DEFAULTS), not maps:is_key(K, Own)]),
+    only_chains(maps:merge(maps:merge(maps:without(?ROOT_OWN, Shared), Files), Own)).
+
+%% `<dir>/<name>-<root><ext>'.
+root_file(Path0, Root) ->
+    Path = hb_util:bin(Path0),
+    Ext = hb_util:bin(filename:extension(Path)),
+    <<(binary:part(Path, 0, byte_size(Path) - byte_size(Ext)))/binary, "-", Root/binary, Ext/binary>>.
+
+%% @doc A root's config holds only the scanned chains it runs on (`chains'):
+%% the rest are neither scanned, nor signed for, nor their RPC files read.
+only_chains(Cfg) ->
+    Chains = [hb_util:bin(C) || C <- as_list(maps:get(<<"chains">>, Cfg, ?SCANNED_CHAINS))],
+    maps:without([C || C <- ?SCANNED_CHAINS, not lists:member(C, Chains)], Cfg).
+
+%% A config list arrives as a list, or from some loaders as a map keyed 1..N.
+as_list(L) when is_list(L) -> L;
+as_list(M) when is_map(M) -> hb_util:message_to_ordered_list(M).
+
+%% @doc Does this node certify, sign or mint for `Chain' on this root? Only a
+%% chain it scans: never `arweave', whose own transactions prove themselves.
+attested_chain(Chain, Cfg) ->
+    lists:member(Chain, ?SCANNED_CHAINS) andalso maps:is_key(Chain, Cfg).
+
+slots(Opts) ->
+    try roots(config(Opts)) catch _:_ -> [] end.
+
+%% @doc The root a request names (`root=<pusd>', or a certificate's target):
+%% a configured root, or where its loop has followed it since. Else the first.
+root_slot(Req, Opts) when is_map(Req) ->
+    root_slot(hb_maps:get(<<"root">>, Req, undefined, Opts), Opts);
+root_slot(Root, Opts) -> element(1, root_config(Root, Opts)).
+
+root_config(Root, Opts) ->
+    Slots = slots(Opts),
+    Named = [S || S = {Slot, Cfg} <- Slots, Root =/= undefined,
+        maps:get(<<"pusd">>, Cfg, undefined) =:= Root orelse attesting(Slot) =:= Root],
+    case Named ++ Slots of
+        [First | _] -> First;
+        [] -> {1, config(Opts)}
+    end.
+
+%% The root a loop attests now, from the status it serves.
+attesting(Slot) ->
+    try ets:lookup(served_table(Slot), status) of
+        [{status, #{ <<"pusd">> := Pusd }}] -> Pusd;
+        _ -> undefined
+    catch error:badarg -> undefined
+    end.
+
+%% The first root keeps the names a single-root node always had.
+loop_name(1) -> ?NAME;
+loop_name(Slot) -> {<<"bridge-attestor@1.0">>, loop, Slot}.
+
+served_table(1) -> ?SERVED;
+served_table(Slot) -> list_to_atom(atom_to_list(?SERVED) ++ "_" ++ integer_to_list(Slot)).
+
 %%% The loop ------------------------------------------------------------------
 
-init(Cfg0, Opts) ->
-    St = initial_state(Cfg0, Opts),
-    ?event(bridge, {started, {ao, maps:get(me, St)}}),
-    serve({keys, maps:get(public, St)}),
+init(Cfg0, Opts) -> init(1, Cfg0, Opts).
+
+init(Slot, Cfg0, Opts) ->
+    St = (initial_state(Cfg0, Opts))#{ slot => Slot },
+    ?event(bridge, {started, Slot, {ao, maps:get(me, St)}}),
+    serve(Slot, {keys, maps:get(public, St)}),
     self() ! pass,
     loop(St).
 
 initial_state(Cfg0, Opts) ->
-    Cfg = rpc_files(load_follow(Cfg0)),
+    Cfg = rpc_files(load_follow(only_chains(Cfg0))),
     Keys = load_keys(maps:get(<<"keys-file">>, Cfg, <<"bridge-keys.json">>)),
     Me = hb_util:human_id(ar_wallet:to_address(hb_opts:get(priv_wallet, no_viable_wallet, Opts))),
     {Cursors, Deposits, Releases} = load_state(Cfg),
@@ -300,7 +434,7 @@ initial_state(Cfg0, Opts) ->
 %% Every turn of the loop first publishes what `status' answers, so the row is
 %% always the state the loop is in.
 loop(St) ->
-    serve({status, status_view(St)}),
+    serve(maps:get(slot, St, 1), {status, status_view(St)}),
     receive
         pass ->
             Start = os:system_time(millisecond),
@@ -1624,11 +1758,12 @@ remember(Found, St = #{ deposits := D, releases := R }) ->
                 end
         end, St#{ deposits := D, releases := R }, Found).
 
-%% Each unminted deposit this node saw is a mint certificate it may author.
-attest_deposits(Info, St = #{ deposits := Deps }) ->
+%% Each unminted deposit this node saw is a mint certificate it may author,
+%% on a chain it scans (a state file may hold one from a chain since dropped).
+attest_deposits(Info, St = #{ deposits := Deps, cfg := Cfg }) ->
     maps:fold(
         fun(Id, #{ chain := Chain, nonce := N } = E, S) ->
-            case minted(Info, Chain, N) of
+            case (not attested_chain(Chain, Cfg)) orelse minted(Info, Chain, N) of
                 true -> S#{ deposits := maps:remove(Id, maps:get(deposits, S)) };
                 false ->
                     committee_plan(<<"mint:", Id/binary>>, #{
@@ -1665,6 +1800,7 @@ chain_signatures(Info, Withdrawals, Epoch, St = #{ me := Me, cfg := Cfg, keys :=
     Namespace = hb_util:int(maps:get(<<"namespace">>, Info, 0)),
     Releases = maps:from_list([{Id, Sig} || W <- Withdrawals, is_map(W),
         maps:get(<<"status">>, W, <<>>) =:= <<"pending">>,
+        attested_chain(maps:get(<<"chain">>, W, undefined), Cfg),
         Id <- [hb_util:bin(maps:get(<<"id">>, W, <<>>))],
         Sig <- [try withdrawal_signature(W, Epoch, Cfg, Keys, Namespace) catch _:_ -> skip end],
         Sig =/= skip]),
@@ -1678,25 +1814,27 @@ chain_signatures(Info, Withdrawals, Epoch, St = #{ me := Me, cfg := Cfg, keys :=
 
 %% @doc Hand the pass's signatures to the request side, replaced only when
 %% they change. Called by the loop after each pass.
-publish_chain_sigs(#{ me := Me, chain_sigs := Sigs }) ->
-    case catch ets:lookup(?SERVED, chain_sigs) of
+publish_chain_sigs(St = #{ me := Me, chain_sigs := Sigs }) ->
+    Slot = maps:get(slot, St, 1),
+    case catch ets:lookup(served_table(Slot), chain_sigs) of
         [{chain_sigs, {Me, Sigs}}] -> ok;
-        _ -> serve({chain_sigs, {Me, Sigs}})
+        _ -> serve(Slot, {chain_sigs, {Me, Sigs}})
     end;
 publish_chain_sigs(_St) -> ok.
 
-%% @doc One row of what requests read: a table only the loop writes
-%% (protected), and gone with it. Only the loop calls this.
-serve(Row) ->
-    case ets:whereis(?SERVED) of
-        undefined -> ets:new(?SERVED, [named_table, protected, set, {read_concurrency, true}]);
+%% @doc One row of what requests read: a table per root that only its loop
+%% writes (protected), and gone with it. Only the loop calls this.
+serve(Slot, Row) ->
+    Table = served_table(Slot),
+    case ets:whereis(Table) of
+        undefined -> ets:new(Table, [named_table, protected, set, {read_concurrency, true}]);
         _ -> ok
     end,
-    true = ets:insert(?SERVED, Row).
+    true = ets:insert(Table, Row).
 
 %% @doc A request's answer from the published row: nothing is signed for it.
-served_chain_sig({Kind, Id}) ->
-    try ets:lookup(?SERVED, chain_sigs) of
+served_chain_sig(Slot, {Kind, Id}) ->
+    try ets:lookup(served_table(Slot), chain_sigs) of
         [{chain_sigs, {Me, Sigs}}] -> chain_sig_answer(Kind, Id, #{ me => Me, chain_sigs => Sigs });
         [] -> {error, not_found}
     catch error:badarg -> {error, not_found}
@@ -1772,9 +1910,12 @@ committee_action(A) ->
     lists:member(A, [<<"Bridge-Mint">>, <<"Ledger-Exit">>, <<"Ledger-Move-Root">>,
         <<"Bridge-Released">>, <<"Ledger-Credited">>, <<"Attestor-Apply">>]).
 
-acknowledge(Withdrawals, St = #{ releases := Rel }) ->
+%% A release is certified only on a chain this node scans: an Arweave payout
+%% is its own proof, and the root takes no certificate for one.
+acknowledge(Withdrawals, St = #{ releases := Rel, cfg := Cfg }) ->
     Pending = maps:from_list([{maps:get(<<"id">>, W), true} || W <- Withdrawals,
-        maps:get(<<"status">>, W, <<>>) =:= <<"pending">>]),
+        maps:get(<<"status">>, W, <<>>) =:= <<"pending">>,
+        attested_chain(maps:get(<<"chain">>, W, undefined), Cfg)]),
     maps:fold(
         fun(Id, E, S) ->
             case maps:is_key(Id, Pending) of
@@ -2205,8 +2346,8 @@ collect_root_proofs(Ref, Pending, Proofs, Request, Deadline, Opts) ->
     end.
 
 %% @doc Local requests traverse the same verified-state policy as remote ones.
-request_root_proof(#{<<"ao">> := Me}, Intent, #{me := Me}) ->
-    {ok, Proof} = call({root_endorse, Intent}),
+request_root_proof(#{<<"ao">> := Me}, Intent, St = #{me := Me}) ->
+    {ok, Proof} = call(maps:get(slot, St, 1), {root_endorse, Intent}),
     Proof;
 request_root_proof(#{<<"ao">> := Address}, Intent, #{opts := Opts}) ->
     {ok, Location} = hb_ao:resolve(#{<<"device">> => <<"location@1.0">>},
@@ -4291,3 +4432,182 @@ served_rows() ->
         stop_and_wait(Loop)
     end,
     ?assertMatch({error, _}, status(#{}, #{}, #{})).
+
+%%% Several roots -------------------------------------------------------------
+
+%% One root configured the old way is that config, as it always was; `roots'
+%% makes one config per root over the shared rest, each with its own files,
+%% lanes and chains. A root that would share a file or a `pusd' is not run.
+roots_config_test() ->
+    [P1, P2, L1, L2] = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 4)],
+    Base = #{ <<"contract">> => <<"0x11">>, <<"chain-id">> => 8453 },
+    Single = #{ <<"pusd">> => P1, <<"scheduler-url">> => <<"http://s">>,
+        <<"state-file">> => <<"/k/bridge-state.json">>, <<"base">> => Base,
+        <<"sui">> => #{ <<"bridge">> => <<"0x22">> } },
+    ?assertEqual([{1, Single}], roots(Single)),
+    ?assertEqual([{1, maps:remove(<<"sui">>, Single#{ <<"chains">> => [<<"base">>] })}],
+        roots(Single#{ <<"chains">> => [<<"base">>] })),
+    Shared = maps:without([<<"pusd">>], Single#{ <<"replica-dir">> => <<"/c/bridge-replica">>,
+        <<"fast-ledgers">> => #{ L1 => #{} } }),
+    Pusd = #{ <<"pusd">> => P1, <<"state-file">> => <<"/k/bridge-state.json">>,
+        <<"fast-ledgers">> => #{ L1 => #{ <<"node">> => <<"http://l1">> } } },
+    Par = #{ <<"pusd">> => P2, <<"chains">> => [<<"arweave">>],
+        <<"fast-ledgers">> => #{ L2 => #{ <<"node">> => <<"http://l2">> } } },
+    [{1, C1}, {2, C2}] = roots(Shared#{ <<"roots">> => [Pusd, Par] }),
+    % PUSD keeps the state file it names, its chains and its own lanes.
+    ?assertEqual(<<"/k/bridge-state.json">>, maps:get(<<"state-file">>, C1)),
+    ?assertEqual(<<"/c/bridge-replica-", P1/binary>>, maps:get(<<"replica-dir">>, C1)),
+    ?assertEqual(<<"bridge-follow-", P1/binary, ".json">>, maps:get(<<"follow-file">>, C1)),
+    ?assertEqual(Base, maps:get(<<"base">>, C1)),
+    ?assertEqual([L1], maps:keys(maps:get(<<"fast-ledgers">>, C1))),
+    % PAR: the shared transport, its own files and lanes, and no scanned chain.
+    ?assertEqual(<<"http://s">>, maps:get(<<"scheduler-url">>, C2)),
+    ?assertEqual(<<"/k/bridge-state-", P2/binary, ".json">>, maps:get(<<"state-file">>, C2)),
+    ?assertEqual(<<"/c/bridge-replica-", P2/binary>>, maps:get(<<"replica-dir">>, C2)),
+    ?assertEqual([L2], maps:keys(maps:get(<<"fast-ledgers">>, C2))),
+    ?assertEqual([], [C || C <- ?SCANNED_CHAINS, maps:is_key(C, C2)]),
+    % A list some loaders hand over as a map keyed 1..N is the same list.
+    ?assertEqual([{1, C1}, {2, C2}],
+        roots(Shared#{ <<"roots">> => #{ <<"1">> => Pusd, <<"2">> => Par } })),
+    % Sharing a file, repeating a root, or naming none: that root is not run,
+    % the others are, in their own slots.
+    ?assertEqual([1], [S || {S, _} <- roots(Shared#{ <<"roots">> =>
+        [Pusd, Par#{ <<"state-file">> => <<"/k/bridge-state.json">> }] })]),
+    ?assertEqual([1], [S || {S, _} <- roots(Shared#{ <<"roots">> => [Pusd, Pusd] })]),
+    ?assertEqual([2], [S || {S, _} <- roots(Shared#{ <<"roots">> =>
+        [maps:remove(<<"pusd">>, Pusd), Par] })]).
+
+%% A root on Arweave alone: nothing is scanned, no withdrawal is signed or
+%% certified released, no deposit is minted, and no change gets a chain
+%% signature. Its membership still runs: an approved proposal is still
+%% applied. PUSD beside it never signs an Arweave withdrawal either.
+arweave_only_root_test() ->
+    [P1, P2] = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 2)],
+    Me = <<"me">>,
+    Shared = #{ <<"scheduler-url">> => <<"http://s">>,
+        <<"base">> => #{ <<"chain-id">> => 8453,
+            <<"contract">> => <<"0x1111111111111111111111111111111111111111">> } },
+    [{1, Pusd}, {2, Par}] = roots(Shared#{ <<"roots">> => [#{ <<"pusd">> => P1 },
+        #{ <<"pusd">> => P2, <<"chains">> => [<<"arweave">>] }] }),
+    ?assertEqual({[], #{}}, scan(Par, #{}, #{})),
+    W = fun(Id, Chain) -> #{ <<"id">> => Id, <<"chain">> => Chain, <<"status">> => <<"pending">>,
+        <<"amount">> => <<"1">>, <<"to">> => <<"0x3333333333333333333333333333333333333333">>,
+        <<"token">> => <<"0x2222222222222222222222222222222222222222">> } end,
+    Withdrawals = [W(<<"1">>, <<"base">>), W(<<"2">>, <<"arweave">>)],
+    Applied = #{ <<"id">> => 4, <<"status">> => <<"applied">>, <<"priorEpoch">> => 1,
+        <<"currentEpoch">> => 1, <<"newEpoch">> => 2, <<"prior">> => [#{ <<"ao">> => Me }],
+        <<"set">> => [#{ <<"ao">> => Me, <<"base">> => <<"0x3333333333333333333333333333333333333333">>,
+            <<"solana">> => <<"x">>, <<"sui">> => <<"0x">> }] },
+    Open = #{ <<"id">> => 5, <<"status">> => <<"open">>, <<"approvals">> => #{ Me => true } },
+    Info = #{ <<"proposals">> => [Applied, Open] },
+    St = fun(Cfg) -> #{ me => Me, cfg => Cfg, namespace => 0, sent => #{}, skipped => #{},
+        committee => [], keys => #{ base => binary:copy(<<1>>, 32) },
+        releases => #{ <<"1">> => #{ kind => released, tx => <<"0xb">> },
+            <<"2">> => #{ kind => released, tx => <<"ar">> } },
+        deposits => #{ <<"arweave:7">> => #{ kind => deposit, chain => <<"arweave">>, nonce => 7,
+            token => <<"t">>, recipient => <<"r">>, amount => <<"1">> } } } end,
+    Run = fun(Cfg) ->
+        S = acknowledge(Withdrawals, chain_signatures(Info, Withdrawals, 1,
+            apply_proposals(Info, attest_deposits(Info, St(Cfg))))),
+        {maps:get(chain_sigs, S), [K || {K, _} <- maps:get(committee, S)], maps:get(deposits, S)}
+    end,
+    % PUSD: Base signed and certified released, the Arweave withdrawal neither.
+    {PusdSigs, PusdPlans, PusdDeposits} = Run(Pusd),
+    ?assertEqual([<<"1">>], maps:keys(maps:get(withdrawal, PusdSigs))),
+    ?assertEqual([<<"base">>], maps:keys(maps:get(<<"4">>, maps:get(proposal, PusdSigs)))),
+    ?assertEqual([<<"apply:5">>, <<"released:1">>], lists:sort(PusdPlans)),
+    ?assertEqual(#{}, PusdDeposits),
+    % PAR: no signature of any kind, and only the membership certificate.
+    {ParSigs, ParPlans, ParDeposits} = Run(Par),
+    ?assertEqual(#{ withdrawal => #{}, proposal => #{} }, ParSigs),
+    ?assertEqual([<<"apply:5">>], ParPlans),
+    ?assertEqual(#{}, ParDeposits).
+
+two_roots_test_() ->
+    {timeout, 60, fun two_roots/0}.
+
+%% The `start' hook runs one loop per root, each serving its own status and
+%% chain signatures under `root=', and a nudge reaches both.
+two_roots() ->
+    hb:init(),
+    stop_loop(),
+    Opts = ao_test_opts(),
+    Dir = <<"/tmp/bridge-two-roots-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary>>,
+    [P1, P2] = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 2)],
+    Shared = maps:remove(<<"pusd">>, (ao_test_cfg(P1, Dir))#{
+        <<"scheduler-url">> => <<"http://127.0.0.1:1">>, <<"interval">> => 600000,
+        <<"replica-dir">> => <<Dir/binary, "/replica">>,
+        <<"base">> => #{ <<"rpc">> => <<"http://127.0.0.1:2">> } }),
+    NodeOpts = Opts#{ <<"bridge">> => Shared#{ <<"roots">> => [#{ <<"pusd">> => P1 },
+        #{ <<"pusd">> => P2, <<"chains">> => [<<"arweave">>] }] } },
+    Node = hb_http_server:start_node(NodeOpts#{
+        <<"on">> => #{ <<"start">> => #{ <<"device">> => <<"bridge-attestor@1.0">> } } }),
+    Get = fun(Path) ->
+        case hb_http:get(Node, Path, Opts) of
+            {ok, Res} -> {ok, hb_json:decode(hb_maps:get(<<"body">>, Res, Res, Opts))};
+            Error -> Error
+        end
+    end,
+    try
+        % PUSD's loop runs Base; PAR's runs no chain at all.
+        {ok, Status2} = until_ok(fun() -> Get(<<"/~bridge-attestor@1.0/status?root=", P2/binary>>) end, 50),
+        ?assertMatch(#{ <<"pusd">> := P2 }, Status2),
+        ?assertEqual([<<"scheduler-url">>], maps:keys(maps:get(<<"rpcs">>, Status2))),
+        {ok, Status1} = until_ok(fun() -> Get(<<"/~bridge-attestor@1.0/status?root=", P1/binary>>) end, 50),
+        ?assertMatch(#{ <<"pusd">> := P1, <<"rpcs">> := #{ <<"base">> := <<"127.0.0.1">> } }, Status1),
+        ?assertMatch({ok, #{ <<"pusd">> := P1 }}, Get(<<"/~bridge-attestor@1.0/status">>)),
+        % One identity: both roots serve the keys of the one keys file.
+        {ok, Keys} = Get(<<"/~bridge-attestor@1.0/keys">>),
+        ?assertEqual({ok, Keys}, Get(<<"/~bridge-attestor@1.0/keys?root=", P2/binary>>)),
+        [L1, L2] = [hb_name:lookup(loop_name(S)) || S <- [1, 2]],
+        ?assert(is_pid(L1) andalso is_pid(L2) andalso L1 =/= L2),
+        ?assertMatch({ok, _}, nudge(#{}, #{}, NodeOpts))
+    after
+        stop_loop(),
+        case hb_name:lookup(loop_name(2)) of
+            Pid when is_pid(Pid) -> hb_name:unregister(loop_name(2)), stop_and_wait(Pid);
+            _ -> ok
+        end
+    end,
+    ?assertMatch({error, _}, served(2, status)).
+
+%% Withdrawal ids are each root's own (both count from 1), so a chain
+%% signature is served from the named root's row only, and a certificate is
+%% endorsed by the loop of the root it targets.
+chain_sig_by_root_test() ->
+    stop_loop(),
+    [P1, P2] = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 2)],
+    Opts = #{ <<"bridge">> => #{ <<"scheduler-url">> => <<"http://s">>,
+        <<"roots">> => [#{ <<"pusd">> => P1 }, #{ <<"pusd">> => P2, <<"chains">> => [<<"arweave">>] }] } },
+    ?assertEqual(1, root_slot(#{}, Opts)),
+    ?assertEqual(2, root_slot(#{ <<"root">> => P2 }, Opts)),
+    ?assertEqual(1, root_slot(<<"unknown">>, Opts)),
+    Parent = self(),
+    Owner = spawn(fun() ->
+        publish_chain_sigs(#{ slot => 2, me => <<"me">>,
+            chain_sigs => #{ withdrawal => #{ <<"1">> => <<"0xpar">> }, proposal => #{} } }),
+        % A loop serves the root it attests now, which a follow may have moved.
+        serve(2, {status, #{ <<"pusd">> => <<"successor">> }}),
+        Parent ! served,
+        receive stop -> ok end
+    end),
+    receive served -> ok after 2000 -> error(not_served) end,
+    try
+        {ok, #{ <<"body">> := Body }} = chain_sig(#{}, #{ <<"withdrawal">> => <<"1">>, <<"root">> => P2 }, Opts),
+        ?assertMatch(#{ <<"sig">> := <<"0xpar">> }, hb_json:decode(Body)),
+        ?assertMatch({error, #{ <<"status">> := 404 }}, chain_sig(#{}, #{ <<"withdrawal">> => <<"1">> }, Opts)),
+        ?assertEqual(2, root_slot(<<"successor">>, Opts)),
+        % PUSD's loop answers PUSD's certificate; PAR's (no loop in its slot)
+        % never reaches it.
+        Pusd = spawn(fun() -> receive {_, From, Ref, _} -> From ! {Ref, {error, <<"pusd loop">>}} end end),
+        hb_name:register(?NAME, Pusd),
+        Wallet = ar_wallet:new(),
+        Cert = fun(Root) -> hb_message:commit(#{ <<"target">> => Root, <<"action">> => <<"Transfer">> },
+            #{ <<"priv-wallet">> => Wallet }, <<"ans104@1.0">>) end,
+        ?assertEqual({error, <<"The bridge loop is not running on this node">>},
+            root_endorse(#{}, #{ <<"certificate">> => Cert(P2) }, Opts)),
+        ?assertEqual({error, <<"pusd loop">>}, root_endorse(#{}, #{ <<"certificate">> => Cert(P1) }, Opts))
+    after
+        stop_and_wait(Owner),
+        hb_name:unregister(?NAME)
+    end.
