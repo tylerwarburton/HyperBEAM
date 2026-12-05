@@ -2856,7 +2856,20 @@ signed_view_read_reply_test() ->
     ?assertEqual(<<"7">>, maps:get(<<"read-slot">>, Reply)),
     ?assertEqual(Path, maps:get(<<"read-path">>, Reply)),
     ?assertEqual(<<"{\"a\":42}">>, maps:get(<<"body">>, Reply)),
-    ?assert(hb_test_utils:has_committed_keys(Reply, [<<"body">>, <<"read-path">>, <<"read-slot">>])),
+    SignerKeys =
+        lists:append(
+            [
+                case maps:get(<<"committed">>, C, []) of
+                    M when is_map(M) -> maps:values(M);
+                    L -> L
+                end
+            ||
+                C <- maps:values(maps:get(<<"commitments">>, Reply)),
+                maps:get(<<"committer">>, C, undefined) == Signer
+            ]
+        ),
+    ?assert(lists:all(fun(K) -> lists:member(K, SignerKeys) end,
+        [<<"body">>, <<"read-path">>, <<"read-slot">>])),
     % JSON: the body is unchanged; the attestation in the headers verifies and
     % binds that body.
     JSON = #{ <<"accept">> => <<"application/json">> },
