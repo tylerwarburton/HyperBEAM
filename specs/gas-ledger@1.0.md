@@ -229,6 +229,9 @@ which its deliverer retries. A crash in the handler is counted in
   `{ node, pool: { <token>: { deposited, spent, balance } }, welcome-issued: { today, total }, matched-total, burn-24h, mode }`
 - `GET /~gas-ledger@1.0/top?n=50` → `[ { account, spent-24h, writes-24h, kind } ]` (n at most 500)
 - `GET /~gas-ledger@1.0/prices` → `{ prices, desk, refreshed-at }`
+- `GET /~gas-ledger@1.0/estimate?process=<pid>&action=<A>` → `{ process, action, price, estimate, nodes, unpayable, mode }`: what a write holds by default for its chain (section 10). Without `process` the key is p4's `estimate`.
+- `GET /~gas-ledger@1.0/chains?n=100[&payer=|&process=]` → `{ mode, in-flight, recent: [ { chain, process, action, payer, estimate, held, drawn, backed, forwarded, ended, released, at } ], by-action: [ { process, action, chains, mean-drawn, max-drawn, estimate, over-estimate, over-estimate-units, overruns, overrun-units, ended } ] }`
+- `account` also answers `chain: { mode, held, backed, ended }`.
 
 Usage for `today` and `top` is kept in memory, per hour, for 25 hours.
 `account` reads only that account's rows. `top` walks the usage table at most
@@ -250,6 +253,7 @@ are separate rows, so switching to `enforce` starts from the real ledger.
 | `gas_exempt_signers` | signers whose messages are free: the operator, the node itself, peer node wallets |
 | `gas_exempt_processes` | processes whose deliveries are free |
 | `gas_exempt_spawners` | launchpad processes: deliveries from every process one has registered are free |
+| `gas_chain_mode` | `off` (default) / `shadow` / `enforce`: who pays for a delivery (section 10) |
 | `gas_node_name` | the instance name: state and store prefix. One instance per name per VM. |
 | `gas_store` | the store for the write-behind (default: the node's `store`) |
 
@@ -268,7 +272,39 @@ Until the desk has been read the device fails open: everything is priced 0.
 `gas_desk_refresh_age_seconds` then counts from the instance's start, and the
 node logs a `warning` once.
 
-## 10. Example node configuration (`config.json`)
+## 10. Chains (`gas_chain_mode`)
+
+The design is paralith-mono `docs/plans/GAS_CHAIN_BILLING.md`. With chains on, the
+signer of a write pays for every message it causes:
+
+- **The hold.** A signed write holds its `Gas-Limit` tag (PUSD units), else the
+  estimate for its process and `Action`, from what its signer can spend (own
+  balance, grants, welcome writes, less what its chains in flight hold), or is
+  refused with 402 and `held`, `limit`, `estimate`, `unpayable`. A top-up the
+  table makes `free` is free all the way.
+- **Hops.** Every message the chain causes on this node is paid from the hold.
+  Past it, the grants made to the *sending process* pay (the process ID is the
+  grantee). With none left the message is not assigned: a 402 with `gas:
+  exhausted`, which the deliverer finishes as terminal.
+- **Other nodes.** A delivery that leaves takes a forward out of the hold: the
+  peer's `/estimate` for its target (asked in the background, kept 10 minutes),
+  else one write; nothing for a node with no desk. The peer bills this node's
+  wallet, as any signer. A peer whose desk takes none of this node's tokens is
+  `unpayable`: a hop to it ends (`gas: unpayable`), and a write whose estimate
+  records it is refused at the start.
+- **Release.** A chain is released when nothing of it is in flight, or after
+  10 idle minutes; what is left of the hold goes back. Its cost becomes the
+  estimate (the most such chains cost, halving each day). Chain state is in
+  memory: a restart releases every hold.
+- **Modes.** `shadow` runs the chain model on its own ledger (`chain`) beside
+  the model in force and refuses nothing; `enforce` replaces the per-delivery
+  charge, and `gas_exempt_processes` and `gas_exempt_spawners` no longer apply.
+
+Metrics: `gas_chain_units_total{kind}` (`drawn|backed|forwarded`),
+`gas_chain_refused_total{reason,mode}`, `gas_chain_ended_total{reason,mode}`,
+`gas_chain_released_total{reason}`, `gas_chain_orphans_total`.
+
+## 11. Example node configuration (`config.json`)
 
 ```json
 {

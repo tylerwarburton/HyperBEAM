@@ -65,7 +65,7 @@
 %%% confirms nothing, and promoting it once froze every follower on 11-16:
 %%% arweave.net 429'd one read and was never asked again.
 -module(dev_scheduler_follower).
--device_libraries([lib_bridge_replica, lib_process_cache, lib_process_delivery,
+-device_libraries([lib_gas_chain, lib_gas_ledger, lib_bridge_replica, lib_process_cache, lib_process_delivery,
     lib_arweave_scheduler_blocks]).
 -export([check/5, ensure/3]).
 -export([archived_ids/1, window_confirmed/4]).

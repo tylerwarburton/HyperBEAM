@@ -873,6 +873,11 @@ read_slot(Slot, State = #{ proc_id := ProcID, store := Store, opts := Opts }) ->
 
 add_slot(Slot, Outbox, Signed, State = #{ slots := Slots, done := Done }) ->
     Keys = maps:keys(Outbox),
+    % The slot's gas chain now has these entries in flight
+    % (`lib_gas_chain:slot_loaded/4'; nothing when chains are off).
+    lib_gas_chain:slot_loaded(maps:get(proc_id, State), Slot,
+        length([K || K <- Keys, entry_target(maps:get(K, Outbox)) =/= undefined]),
+        maps:get(opts, State)),
     State2 =
         State#{
             slots := gb_trees:insert(Slot,
@@ -1093,6 +1098,12 @@ terminal_all(Target, Reason, State = #{ queues := Queues }) ->
 %% few targets that ever sent an entry back have.
 finish(Slot, Key, Receipt, State = #{ entries := Entries, owed := Owed }) ->
     {#{ target := Target }, Rest} = maps:take({Slot, Key}, Entries),
+    % An entry finished without an assignment leaves its gas chain.
+    case Receipt of
+        #{ <<"status">> := <<"terminal">> } ->
+            lib_gas_chain:entry_done(maps:get(proc_id, State), Slot, maps:get(opts, State));
+        _ -> ok
+    end,
     State2 =
         case maps:get(Target, Owed) of
             1 ->
@@ -1496,14 +1507,19 @@ post_signed(TargetProcess, Target, undefined, Signed, Opts) ->
         Opts#{ <<"cache-control">> => [<<"no-store">>] }
     );
 post_signed(_TargetProcess, Target, Location, Signed, Opts) ->
+    % `location' names the node it leaves for: gas that travels with a hop is
+    % that node's to bill (`dev_gas_ledger').
     Departure =
         case hb_maps:get(<<"from-process">>, Signed, undefined, Opts) of
-            undefined -> #{ <<"source">> => <<"delivery">>, <<"remote">> => true };
+            undefined ->
+                #{ <<"source">> => <<"delivery">>, <<"remote">> => true,
+                    <<"location">> => Location };
             From ->
                 #{
                     <<"source">> => <<"delivery">>,
                     <<"from-process">> => From,
-                    <<"remote">> => true
+                    <<"remote">> => true,
+                    <<"location">> => Location
                 }
         end,
     case lib_process:schedule_hook(Target, Signed, Departure, Opts) of
@@ -1537,6 +1553,13 @@ by_status(307, _Where, Res, Opts) ->
         _ -> retry
     end;
 by_status(422, _Where, _Res, _Opts) -> downgrade;
+% The node's gas hook ended the entry's chain (`dev_gas_ledger', `gas'
+% `exhausted' or `unpayable'): never assigned, and never will be.
+by_status(402, _Where, Res, Opts) ->
+    case hb_ao:get(<<"gas">>, Res, undefined, Opts) of
+        G when G == <<"exhausted">>; G == <<"unpayable">> -> {terminal, 402};
+        _ -> retry
+    end;
 by_status(S, local, _Res, _Opts) when S == 400; S == 413 -> {terminal, S};
 by_status(503, _Where, Res, Opts) ->
     % A verifying door names when the entry is worth posting again
@@ -2702,3 +2725,18 @@ missing_target_memory_test() ->
     ?assertNot(recently_missing(ID, 0)),
     forget_missing(ID),
     ?assertNot(recently_missing(ID, 600)).
+
+%% @doc The node's gas hook ending an entry's chain (`gas' `exhausted' or
+%% `unpayable') is terminal wherever the entry was going; any other 402 is
+%% retried.
+gas_refusal_is_terminal_test() ->
+    O = #{},
+    [
+        ?assertEqual({terminal, 402},
+            classify({error, #{ <<"status">> => 402, <<"gas">> => G }}, Where, O))
+    ||
+        G <- [<<"exhausted">>, <<"unpayable">>], Where <- [local, remote]
+    ],
+    ?assertEqual(retry, classify({error, #{ <<"status">> => 402 }}, local, O)),
+    ?assertEqual(retry,
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"other">> }}, remote, O)).

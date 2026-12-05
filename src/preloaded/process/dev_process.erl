@@ -40,7 +40,7 @@
 %%%     Cache-Keys:      A list of the keys that should be cached for all 
 %%%                      assignments, in addition to `/Results'.
 -module(dev_process).
--device_libraries([lib_process, lib_process_cache, lib_process_delivery]).
+-device_libraries([lib_gas_chain, lib_gas_ledger, lib_process, lib_process_cache, lib_process_delivery]).
 %%% Public API
 -export([device_info/1]).
 -export([as/3, compute/3, schedule/3, slot/3, now/3, push/3, snapshot/3]).
@@ -875,6 +875,11 @@ compute_slot(ProcID, State, RawInputMsg, InitReq, TargetSlot, Opts) ->
                     PrepTimeMicroSecs + RuntimeMicroSecs,
                     Opts
                 ),
+            HasOutbox = lib_process_cache:has_outbox(ProcID, NewProcStateMsgWithSlot, Opts),
+            % The slot joins its gas chain before its `o' row is written, so
+            % the deliverer never loads an outbox whose chain is not known
+            % (`lib_gas_chain:computed/5'; nothing when chains are off).
+            lib_gas_chain:computed(ProcID, Slot, RawInputMsg, HasOutbox, Opts),
             % Force a snapshot of the target slot so the terminal state is
             % restorable; intermediate slots snapshot per the configured interval.
             % See `snapshot_target/3' for turning the forced snapshot off.
@@ -929,7 +934,7 @@ compute_slot(ProcID, State, RawInputMsg, InitReq, TargetSlot, Opts) ->
             % whoever computed it and whether or not anybody asked for a push:
             % its `o' row is already written, before its state row
             % (`lib_process_delivery'). A cast; it never waits.
-            case lib_process_cache:has_outbox(ProcID, NewProcStateMsgWithSlot, Opts) of
+            case HasOutbox of
                 true -> lib_process_delivery:notify(ProcID, Slot, Opts);
                 false -> ok
             end,
@@ -982,7 +987,8 @@ compute_slot(ProcID, State, RawInputMsg, InitReq, TargetSlot, Opts) ->
                     },
                     Opts
                 ),
-
+            % A slot that failed sends nothing: its part of the gas chain ends.
+            lib_gas_chain:computed(ProcID, Slot, RawInputMsg, false, Opts),
             {StoreTimeMicroSecs, _, StoreNotes} =
                 hb_slot_log:run(
                     fun() ->

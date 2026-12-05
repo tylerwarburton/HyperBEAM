@@ -17,7 +17,7 @@
 %%% without it. `async' and `push' are accepted and ignored.
 -module(dev_push).
 -specification("../../../specs/push@1.0.md").
--device_libraries([lib_process, lib_process_cache, lib_process_delivery]).
+-device_libraries([lib_gas_chain, lib_gas_ledger, lib_process, lib_process_cache, lib_process_delivery]).
 %%% Public API
 -export([push/3, schedule/3, pending/3, missing/3]).
 -include("include/hb.hrl").

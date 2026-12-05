@@ -23,8 +23,9 @@
 %%% the row only if the sum stays within a limit, atomically, so concurrent
 %%% charges never overspend and never pass through a single process.
 -module(lib_gas_ledger).
--export([instance/3, stop/1, flush/1, tick/1]).
+-export([instance/3, running/1, stop/1, flush/1, tick/1]).
 -export([add_upto/4, take/4, add/3, get/3, sub/3, insert_new/2, put/3]).
+-export([delete/2, take_row/2, select/2, bump/3]).
 -export([desk_get/3, desk_replace/2, usage_add/5]).
 -export([cache_get/2, cache_put/3, cache_put/4, cache_insert_new/4, cache_delete/2]).
 -include("include/hb.hrl").
@@ -53,6 +54,18 @@ instance(Opts, OnTick, Durable) ->
                 false -> start(Name, Opts, {OnTick, Durable})
             end;
         undefined -> start(Name, Opts, {OnTick, Durable})
+    end.
+
+%% @doc The node's instance if it is running, else `undefined': for callers
+%% that are not the ledger and must never start one.
+running(Opts) ->
+    case persistent_term:get({gas_ledger, name(Opts)}, undefined) of
+        I = #{ owner := Owner } ->
+            case is_process_alive(Owner) of
+                true -> I;
+                false -> undefined
+            end;
+        undefined -> undefined
     end.
 
 %% @doc The name of a node's instance: its `gas_node_name'.
@@ -283,6 +296,35 @@ put(I = #{ rows := Rows }, Key, Value) ->
     ets:insert(Rows, {Key, Value}),
     mark(I, Key),
     ok.
+
+%% @doc Delete a row kept in memory only. A durable row is never deleted:
+%% the store would give it back at the next start.
+delete(#{ rows := Rows, durable := Durable }, Key) ->
+    false = Durable(Key),
+    ets:delete(Rows, Key),
+    ok.
+
+%% @doc Remove a memory-only row and return its value, or `undefined' if
+%% another caller took it first: exactly one caller gets it.
+take_row(#{ rows := Rows, durable := Durable }, Key) ->
+    false = Durable(Key),
+    case ets:take(Rows, Key) of
+        [{_, Value}] -> Value;
+        [] -> undefined
+    end.
+
+%% @doc Add to an integer row that exists, returning its new value, or
+%% `undefined' when it has none (it was removed): a row is never created.
+bump(I = #{ rows := Rows }, Key, Amount) ->
+    try ets:update_counter(Rows, Key, Amount) of
+        New ->
+            mark(I, Key),
+            New
+    catch error:badarg -> undefined
+    end.
+
+%% @doc The rows that match an ETS match specification.
+select(#{ rows := Rows }, Spec) -> ets:select(Rows, Spec).
 
 %% Mark a durable row for the next flush.
 mark(#{ dirty := Dirty, durable := Durable }, Key) ->
