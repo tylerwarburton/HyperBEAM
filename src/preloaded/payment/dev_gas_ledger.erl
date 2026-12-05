@@ -1625,14 +1625,49 @@ price_request(I, Request, Opts) ->
         {undefined, _} -> {0, Quote0#{ special => no_prices }};
         {_, #{ class := Class }} when Class == <<"write">>; Class == <<"spawn">> ->
             {0, Quote0#{ special => assignment }};
-        {_, #{ class := Class, target := Target }} ->
-            Payers = payers(Request, Opts),
-            Quote = Quote0#{ payers => Payers },
-            case one_payer(Payers, Opts) of
-                exempt -> {0, Quote#{ special => exempt }};
-                _ -> {class_price(Prices, Class, Target), Quote#{ special => none }}
+        _ ->
+            case free_read(Prices, Request, Opts) of
+                true -> {0, Quote0#{ special => free }};
+                false -> price_read(Request, Prices, Quote0, Opts)
             end
     end.
+
+price_read(Request, Prices, Quote0 = #{ class := Class, target := Target }, Opts) ->
+    Payers = payers(Request, Opts),
+    Quote = Quote0#{ payers => Payers },
+    case one_payer(Payers, Opts) of
+        exempt -> {0, Quote#{ special => exempt }};
+        _ -> {class_price(Prices, Class, Target), Quote#{ special => none }}
+    end.
+
+%% @doc Whether a read is on the desk's `free-reads' list: the few feeds every
+%% viewer of a site shares (a book, a catalog, the desk's prices), which cost
+%% the node the same however many people watch them. Nothing else is free: a
+%% read keeps its class price unless the table lists its path. Only a `GET':
+%% a dry-run (a `POST' that runs without scheduling) is never free. A path is
+%% compared without its query, segment by segment; a segment ending in `*'
+%% matches any segment that starts with what comes before it.
+free_read(#{ free_reads := Patterns }, Request, Opts) when Patterns =/= [] ->
+    Method = string:uppercase(hb_util:bin(hb_maps:get(<<"method">>, Request, <<"GET">>, Opts))),
+    Method =/= <<"POST">> andalso
+        begin
+            Segs = read_segments(hb_maps:get(<<"path">>, Request, <<"/">>, Opts)),
+            lists:any(fun(P) -> segments_match(P, Segs) end, Patterns)
+        end;
+free_read(_, _, _) -> false.
+
+read_segments(Path) when is_binary(Path) ->
+    [NoQuery | _] = binary:split(Path, <<"?">>),
+    [S || S <- binary:split(NoQuery, <<"/">>, [global]), S =/= <<>>];
+read_segments(_) -> [].
+
+segments_match([], []) -> true;
+segments_match([X | P], [X | S]) -> segments_match(P, S);
+segments_match([Pat | P], [Seg | S]) ->
+    N = byte_size(Pat) - 1,
+    N >= 0 andalso binary:last(Pat) == $* andalso
+        binary:longest_common_prefix([Pat, Seg]) >= N andalso segments_match(P, S);
+segments_match(_, _) -> false.
 
 class_price(Prices = #{ classes := Classes }, Class, Target) ->
     Base = maps:get(Class, Classes, 0),
@@ -1665,12 +1700,6 @@ classify(Request, Opts) when is_map(Request) ->
                     <<"Process">> -> <<"spawn">>;
                     _ -> <<"write">>
                 end;
-            % A read of state (any GET: `now`, `compute`, `slot`, a schedule,
-            % the gas views) is free, signed or not: a site showing what is
-            % there must cost its visitor nothing (Tyler, 2026-12-05). Only a
-            % signed request that runs something without scheduling it (a
-            % POST that is not a write: a dry-run) is a charged read.
-            false when Method =/= <<"POST">> -> <<"read">>;
             false ->
                 case signature_signers(Request, Opts) of
                     [] -> <<"read">>;
@@ -2297,6 +2326,15 @@ parse_prices(Raw) when is_map(Raw) ->
                 percent => nonneg(field(<<"percent">>, M, 0)),
                 cap => nonneg(field(<<"cap">>, M, 0))
             },
+        free_reads =>
+            [
+                read_segments(
+                    binary:replace(hb_util:bin(field(<<"path">>, Rule, <<>>)), <<"{process}">>,
+                        hb_util:bin(field(<<"process">>, Rule, <<>>)), [global]))
+            ||
+                Rule0 <- as_list(field(<<"free-reads">>, Raw, [])),
+                Rule <- [as_map(Rule0)]
+            ],
         free =>
             [
                 #{
@@ -3070,19 +3108,41 @@ classes_test() ->
     Broke = ar_wallet:new(),
     Heavy = new_id(),
     set_desk(Opts, deposit(Opts, address(Broke), 1000), #{},
-        #{ <<"processes">> => #{ Heavy => 15000 } }),
+        #{
+            <<"processes">> => #{ Heavy => 15000 },
+            <<"free-reads">> =>
+                [
+                    #{ <<"process">> => Heavy, <<"path">> => <<"/{process}~process@1.0/now/catalog">> },
+                    #{ <<"process">> => Heavy, <<"path">> => <<"/{process}~process@1.0/now/book-*">> },
+                    #{ <<"path">> => <<"/~gas-ledger@1.0/prices">> }
+                ]
+        }),
     Estimate = fun(Req, O) -> estimate(#{}, #{ <<"request">> => Req }, O) end,
     SignedRead =
         hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/compute">>, <<"method">> => <<"POST">> },
             #{ <<"priv-wallet">> => Broke }),
     ?assertEqual({ok, 1}, Estimate(SignedRead, Opts)),
-    % Reading state is free, signed or not: a published key, a computed slot, the gas views.
+    SignedGet =
+        fun(P, M) -> hb_message:commit(#{ <<"path">> => P, <<"method">> => M }, #{ <<"priv-wallet">> => Broke }) end,
+    % A read on the desk's `free-reads' list is free, signed or not, whatever its query.
     [
-        ?assertEqual({ok, 0}, Estimate(hb_message:commit(#{ <<"path">> => P, <<"method">> => <<"GET">> },
-            #{ <<"priv-wallet">> => Broke }), Opts))
+        ?assertEqual({ok, 0}, Estimate(SignedGet(P, <<"GET">>), Opts))
     ||
-        P <- [<<"/x~process@1.0/now/balances-3">>, <<"/x~process@1.0/compute&slot=9/results">>,
-            <<"/x~process@1.0/slot/current">>, <<"/~gas-ledger@1.0/account?account=x">>, <<"/x~process@1.0/now">>]
+        P <- [<<"/", Heavy/binary, "~process@1.0/now/catalog">>, <<"/", Heavy/binary, "~process@1.0/now/catalog?x=1">>,
+            <<"/", Heavy/binary, "~process@1.0/now/book-rune">>, <<"/~gas-ledger@1.0/prices">>]
+    ],
+    % Anything else keeps its class price: another key, another process, the
+    % same key under a deeper path, a dry-run on a listed path.
+    [
+        ?assertMatch({ok, P} when P > 0, Estimate(SignedGet(Path, M), Opts))
+    ||
+        {Path, M} <- [
+            {<<"/", Heavy/binary, "~process@1.0/now/player-abc">>, <<"GET">>},
+            {<<"/x~process@1.0/now/catalog">>, <<"GET">>},
+            {<<"/", Heavy/binary, "~process@1.0/now/book-rune/x">>, <<"GET">>},
+            {<<"/", Heavy/binary, "~process@1.0/compute&slot=9/results">>, <<"GET">>},
+            {<<"/", Heavy/binary, "~process@1.0/now/catalog">>, <<"POST">>}
+        ]
     ],
     ?assertEqual({ok, 0}, Estimate(#{ <<"path">> => <<"/x/now">> }, Opts)),
     % An unsigned GET push waits for the node's own delivery: a read, free.

@@ -60,9 +60,18 @@ The desk publishes `prices` (JSON):
   "match": { "percent": 100, "cap": 1000000 },
   "surcharge": null,
   "free": [ { "process": "<token pid>", "action": "Transfer", "recipient": "<desk pid>",
-              "min-quantity": 1000, "balance-key": "balance-{address}" } ]
+              "min-quantity": 1000, "balance-key": "balance-{address}" } ],
+  "free-reads": [ { "process": "<pid>", "path": "/{process}~process@1.0/now/catalog" } ]
 }
 ```
+
+`free-reads` lists the reads that cost nothing, signed or not: the few feeds
+every viewer of a site shares, which cost the node the same however many
+people watch them. A read not on the list keeps its class price. `path` is
+compared with the request's path without its query, segment by segment;
+`{process}` is replaced by `process`, and a segment ending in `*` matches
+any segment that starts with what comes before it (`book-*`). Only a `GET` is matched: a dry-run (a `POST` that runs without
+scheduling) is never free.
 
 `processes` are multipliers in basis points (10,000 = 1x). A table that does
 not parse is ignored and the previous one stays in force. `surcharge` is not
@@ -135,6 +144,7 @@ does not publish yet (Rugless `opening`) is not exempt until it does.
 | `write`, `spawn` | a `POST` to a path with a `schedule` or `push` key: priced **0** by p4 (charged at assignment) |
 | `read-signed` | anything else with a payer |
 | `read` | anything else |
+| (0) | a `GET` on the `free-reads` list (§2) |
 
 A path spelling that p4 does not see as a write is at worst priced as a read
 by p4, and is still charged as a write when it is assigned.
