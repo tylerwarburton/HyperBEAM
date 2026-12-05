@@ -205,6 +205,8 @@ release(I, L, CId, Reason) ->
             Left = Take({L, cleft, CId}),
             Drawn = Take({L, cdrawn, CId}),
             Backed = Take({L, cbacked, CId}),
+            % In shadow, what the chain cost past where enforce would have ended it.
+            Beyond = Take({L, cbeyond, CId}),
             _ = Take({L, cfly, CId}),
             _ = Take({L, cseen, CId}),
             Fwd =
@@ -220,7 +222,7 @@ release(I, L, CId, Reason) ->
                     lib_gas_ledger:sub(I, {L, held, Account}, Left);
                 _ -> ok
             end,
-            record(I, L, CId, Info, Drawn, Backed, Fwd, Reason)
+            record(I, L, CId, Info#{ beyond => Beyond }, Drawn, Backed, Fwd, Reason)
     end.
 
 %% A released chain: one of the last `?RECENT' for `/chains', and a line of
@@ -230,7 +232,11 @@ record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
     #{ process := P, display := Display, action := A0, estimate := Est, limit := Limit,
         ended := Ended, payer := Payer } = Info,
     A = case A0 of undefined -> <<>>; _ -> A0 end,
-    Cost = Drawn + Backed,
+    Beyond = maps:get(beyond, Info, 0),
+    % The chain's whole cost: drawn from its hold, paid by backers, and (in
+    % shadow) what ran past where enforce would have stopped it. The estimate
+    % learns from this, so a chain's default hold grows to what it costs.
+    Cost = Drawn + Backed + Beyond,
     N = lib_gas_ledger:add(I, {L, crecent_n}, 1),
     lib_gas_ledger:put(I, {L, crec, N rem ?RECENT},
         #{
@@ -242,6 +248,8 @@ record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
             <<"held">> => Limit,
             <<"drawn">> => Drawn,
             <<"backed">> => Backed,
+            <<"would-draw">> => Cost,
+            <<"would-end-at">> => maps:get(ended_at, Info, null),
             <<"forwarded">> => maps:from_list(Fwd),
             <<"ended">> => case Ended of false -> null; _ -> atom_to_binary(Ended) end,
             <<"released">> => atom_to_binary(Reason),
@@ -255,6 +263,7 @@ record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
             Add(<<"drawn">>, Cost),
             Add(<<"overruns">>, case Backed > 0 orelse Ended =/= false of true -> 1; false -> 0 end),
             Add(<<"overrun_units">>, Backed),
+            Add(<<"beyond">>, Beyond),
             Add(<<"ended">>, case Ended of false -> 0; _ -> 1 end),
             % Against the estimate in force when the chain began: what
             % `/chains' says is wrong.

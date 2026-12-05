@@ -818,7 +818,7 @@ chain_assignment(I, L, Mode, Req, Msg, Opts) ->
             % A node known not to take our gas is refused before the once
             % check, so a retry of the same entry ends too.
             case Remote andalso peer_status(I, maps:get(location, C), Opts) == unpayable of
-                true -> chain_end(C, undefined, unpayable);
+                true -> chain_end(C, undefined, 0, unpayable);
                 false -> chain_once(C)
             end
     end.
@@ -995,7 +995,7 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
 finish_hop(C = #{ req := Req }, CId, Units, ok) ->
     hop_allowed(C, CId, Units),
     {ok, Req};
-finish_hop(C, CId, _Units, ended) -> chain_end(C, CId, exhausted).
+finish_hop(C, CId, Units, ended) -> chain_end(C, CId, Units, exhausted).
 
 %% Draw `Units' from a chain's hold, paid by its payer: `paid', `free', or
 %% `over' when the hold (or the payer's balance) does not cover it.
@@ -1066,17 +1066,21 @@ hop_allowed(#{ i := I, l := L, proc := ProcID, akey := AKey }, CId, _Units) ->
     lib_gas_ledger:cache_put(I, {cpend, L, key(ProcID), AKey}, CId, ?CHAIN_MS).
 
 %% The chain ends at this message. In enforce it is not assigned: a 402
-%% whose `gas' the deliverer reads as terminal. Otherwise it is counted and
-%% goes on, so that shadow sees the rest of the chain.
-chain_end(C = #{ i := I, l := L, mode := Mode, req := Req }, CId, Reason) ->
+%% whose `gas' the deliverer reads as terminal. Otherwise (shadow) it goes on,
+%% and what it and the rest of the chain cost past this point is counted
+%% (`cbeyond'), so the readout and the estimate see the chain's whole cost and
+%% where it would have stopped.
+chain_end(C = #{ i := I, l := L, mode := Mode, req := Req, proc := ProcID }, CId, Units, Reason) ->
     metric(I, inc, gas_chain_ended_total, [Reason, Mode]),
     case CId of
         undefined -> ok;
         _ ->
             case lib_gas_ledger:get(I, {L, chain, CId}, undefined) of
-                Info = #{ ended := false } -> lib_gas_ledger:put(I, {L, chain, CId}, Info#{ ended := Reason });
+                Info = #{ ended := false } ->
+                    lib_gas_ledger:put(I, {L, chain, CId}, Info#{ ended := Reason, ended_at => ProcID });
                 _ -> ok
-            end
+            end,
+            Mode =/= enforce andalso Units > 0 andalso lib_gas_ledger:add(I, {L, cbeyond, CId}, Units)
     end,
     case {Mode, CId} of
         {enforce, _} ->
@@ -1389,6 +1393,7 @@ rollup_row(I, L, P, A, Now) ->
         <<"over-estimate-units">> => Get(<<"over_estimate_units">>),
         <<"overruns">> => Get(<<"overruns">>),
         <<"overrun-units">> => Get(<<"overrun_units">>),
+        <<"beyond-units">> => Get(<<"beyond">>),
         <<"ended">> => Get(<<"ended">>)
     }.
 
@@ -1660,6 +1665,12 @@ classify(Request, Opts) when is_map(Request) ->
                     <<"Process">> -> <<"spawn">>;
                     _ -> <<"write">>
                 end;
+            % A read of state (any GET: `now`, `compute`, `slot`, a schedule,
+            % the gas views) is free, signed or not: a site showing what is
+            % there must cost its visitor nothing (Tyler, 2026-12-05). Only a
+            % signed request that runs something without scheduling it (a
+            % POST that is not a write: a dry-run) is a charged read.
+            false when Method =/= <<"POST">> -> <<"read">>;
             false ->
                 case signature_signers(Request, Opts) of
                     [] -> <<"read">>;
@@ -2529,6 +2540,7 @@ durable({_, freeq, _, _, _}) -> false;
 % releases every hold). Its rollup and estimate are kept.
 durable({_, Tag, _}) when Tag == chain; Tag == cleft; Tag == cdrawn; Tag == cbacked;
         Tag == cfly; Tag == cseen; Tag == held; Tag == crec -> false;
+durable({_, cbeyond, _}) -> false;
 durable({_, crecent_n}) -> false;
 durable({_, cfwd, _, _}) -> false;
 durable(_) -> true.
@@ -2850,8 +2862,8 @@ hmac_impersonation_refused_test() ->
     Req =
         hb_private:set(
             hb_message:commit(
-                #{ <<"path">> => <<"/", Target/binary, "~process@1.0/now">>,
-                    <<"method">> => <<"GET">>, <<"target">> => Target },
+                #{ <<"path">> => <<"/", Target/binary, "~process@1.0/compute">>,
+                    <<"method">> => <<"POST">>, <<"target">> => Target },
                 #{ <<"priv-wallet">> => Attacker }
             ),
             <<"ip">>, <<"10.0.0.9">>, #{}
@@ -3061,8 +3073,17 @@ classes_test() ->
         #{ <<"processes">> => #{ Heavy => 15000 } }),
     Estimate = fun(Req, O) -> estimate(#{}, #{ <<"request">> => Req }, O) end,
     SignedRead =
-        hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> }, #{ <<"priv-wallet">> => Broke }),
+        hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/compute">>, <<"method">> => <<"POST">> },
+            #{ <<"priv-wallet">> => Broke }),
     ?assertEqual({ok, 1}, Estimate(SignedRead, Opts)),
+    % Reading state is free, signed or not: a published key, a computed slot, the gas views.
+    [
+        ?assertEqual({ok, 0}, Estimate(hb_message:commit(#{ <<"path">> => P, <<"method">> => <<"GET">> },
+            #{ <<"priv-wallet">> => Broke }), Opts))
+    ||
+        P <- [<<"/x~process@1.0/now/balances-3">>, <<"/x~process@1.0/compute&slot=9/results">>,
+            <<"/x~process@1.0/slot/current">>, <<"/~gas-ledger@1.0/account?account=x">>, <<"/x~process@1.0/now">>]
+    ],
     ?assertEqual({ok, 0}, Estimate(#{ <<"path">> => <<"/x/now">> }, Opts)),
     % An unsigned GET push waits for the node's own delivery: a read, free.
     PushRead = #{ <<"path">> => <<"/", (new_id())/binary, "~process@1.0/push&slot=3">>, <<"method">> => <<"GET">> },
@@ -3093,7 +3114,8 @@ failed_read_costs_nothing_test() ->
     Opts = test_opts(#{}),
     A = ar_wallet:new(),
     set_desk(Opts, deposit(Opts, address(A), 1000), #{}),
-    Req = hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> }, #{ <<"priv-wallet">> => A }),
+    Req = hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/compute">>, <<"method">> => <<"POST">> },
+        #{ <<"priv-wallet">> => A }),
     ?assertEqual({ok, 1}, price(#{}, #{ <<"request">> => Req, <<"status">> => 200 }, Opts)),
     ?assertEqual({ok, 0}, price(#{}, #{ <<"request">> => Req, <<"status">> => 404 }, Opts)),
     ?assertEqual({ok, 0}, price(#{}, #{ <<"request">> => Req, <<"status">> => 500 }, Opts)).
@@ -3601,7 +3623,7 @@ shadow_never_refuses_test() ->
     set_desk(Opts, #{}, #{}),
     Two =
         hb_message:commit(
-            hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/now">> },
+            hb_message:commit(#{ <<"path">> => <<"/x~process@1.0/compute">>, <<"method">> => <<"POST">> },
                 #{ <<"priv-wallet">> => ar_wallet:new() }),
             #{ <<"priv-wallet">> => ar_wallet:new() }),
     ?assertEqual(2, length(payers(Two, Opts))),
@@ -4354,3 +4376,34 @@ atoms_in(T) when is_tuple(T) -> atoms_in(tuple_to_list(T));
 atoms_in(L) when is_list(L) -> lists:flatmap(fun atoms_in/1, L);
 atoms_in(M) when is_map(M) -> atoms_in(maps:to_list(M));
 atoms_in(_) -> [].
+
+%% @doc Shadow follows a chain past where enforce would end it: the readout has
+%% its whole cost (`would-draw') and the hop it would stop at, and the estimate
+%% learns the whole cost, so the next such chain's default hold covers it.
+chain_shadow_learns_full_cost_test() ->
+    [A, B, C] = [new_id(), new_id(), new_id()],
+    Opts = chain_opts(#{ <<"gas-chain-mode">> => <<"shadow">>, <<"gas-exempt-processes">> => [A, B, C] }),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 10000), #{}),
+    Run = fun(Slot) ->
+        {{ok, _}, Root} = c_root(Opts, W, A, #{}),
+        c_compute(Opts, A, Slot, Root, 1),
+        {{ok, _}, H1} = c_hop(Opts, A, Slot, <<"1">>, B, #{}, #{}),
+        c_compute(Opts, B, Slot, H1, 1),
+        {{ok, _}, H2} = c_hop(Opts, B, Slot, <<"1">>, C, #{}, #{}),
+        c_compute(Opts, C, Slot, H2, 0),
+        #{ <<"recent">> := [Last | _] } = chains_json(Opts),
+        Last
+    end,
+    % The default hold is one write: the first hop would end, and the chain's
+    % whole cost is still seen.
+    First = Run(1),
+    ?assertMatch(#{ <<"ended">> := <<"exhausted">>, <<"would-end-at">> := B, <<"would-draw">> := 150,
+        <<"held">> := ?PRICE }, First),
+    {ok, #{ <<"body">> := Est }} = estimate(#{}, #{ <<"process">> => A, <<"action">> => <<"Go">> }, Opts),
+    ?assertMatch(#{ <<"estimate">> := 150 }, hb_json:decode(Est)),
+    % Learned: the next chain holds 150 and runs to its end.
+    Second = Run(2),
+    ?assertMatch(#{ <<"ended">> := null, <<"would-draw">> := 150, <<"held">> := 150 }, Second),
+    #{ <<"by-action">> := [Row] } = chains_json(Opts),
+    ?assertMatch(#{ <<"chains">> := 2, <<"max-drawn">> := 150, <<"beyond-units">> := 100 }, Row).
