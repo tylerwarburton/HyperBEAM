@@ -2997,6 +2997,53 @@ payer_order_and_grants_test() ->
         #{ token(Opts) => 100000 }),
     ?assertMatch({error, #{ <<"status">> := 402 }}, write(write_req(B, new_id()), Opts)).
 
+%% @doc A site's session key: a key with no deposit of its own, granted a
+%% small limit by its user, signs the user's own-data reads (a signed custom
+%% header, as a browser sends it). The grant pays each read until its limit;
+%% revoked or expired, it pays nothing and the read is refused at admission.
+session_key_reads_paid_by_grant_test() ->
+    Opts = test_opts(#{}),
+    User = ar_wallet:new(),
+    Key = ar_wallet:new(),
+    Now = erlang:system_time(millisecond),
+    Granted =
+        fun(Expires) ->
+            #{
+                address(User) =>
+                    #{
+                        <<"d">> => #{ token(Opts) => 1000 },
+                        <<"g">> => #{ address(Key) => [3, Expires, null, 1] }
+                    }
+            }
+        end,
+    set_desk(Opts, Granted(Now + 60000), #{}),
+    Read =
+        fun() ->
+            hb_message:commit(
+                #{ <<"path">> => <<"/x~process@1.0/now/player-u">>, <<"method">> => <<"GET">>,
+                    <<"x-read">> => <<"1">> },
+                #{ <<"priv-wallet">> => Key }
+            )
+        end,
+    Admit = fun() -> balance(#{}, #{ <<"request">> => Read(), <<"target">> => <<"x">> }, Opts) end,
+    ?assertEqual({ok, 1}, estimate(#{}, #{ <<"request">> => Read() }, Opts)),
+    ?assertEqual({ok, true}, Admit()),
+    [?assertEqual({ok, true}, node_charge(Read(), 1, Opts)) || _ <- lists:seq(1, 3)],
+    ?assertEqual(3, spent(Opts, User)),
+    ?assertEqual(0, spent(Opts, Key)),
+    % The limit is reached: the user's balance is not touched past it.
+    ?assertEqual({ok, 0}, Admit()),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, node_charge(Read(), 1, Opts)),
+    ?assertEqual(3, spent(Opts, User)),
+    % Revoked (the desk drops the row): nothing pays.
+    set_desk(Opts, deposit(Opts, address(User), 1000), #{}),
+    ?assertEqual({ok, 0}, Admit()),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, node_charge(Read(), 1, Opts)),
+    % Expired: nothing pays either.
+    set_desk(Opts, Granted(Now - 1), #{}),
+    ?assertEqual({ok, 0}, Admit()),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, node_charge(Read(), 1, Opts)).
+
 %% @doc The welcome grant: `writes' writes once, paid by the pool, limited by
 %% IP, IPv6 /48 and node-hour, and only with the `needs-key' -- except for the
 %% write that creates the key.
