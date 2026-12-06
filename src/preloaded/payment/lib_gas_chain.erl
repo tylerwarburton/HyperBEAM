@@ -21,20 +21,45 @@
 %%% assigned here is -1 for its entry and +1 for its assignment. What is left
 %%% of the hold goes back to the payer, and the chain is recorded for
 %%% `/chains' and the estimate. A chain idle for `?IDLE_MS' is released too.
-%%% Chain state is in memory: a restart releases every hold.
+%%%
+%%% Everything that says what a chain is and which chain a message belongs
+%%% to is a durable row, so a restart loses track of nothing: the chain (its
+%%% payer and hold), what it has drawn, what is in flight, and its membership
+%%% (`cpend', `cslot', `cloaded'). Every such row is keyed and valued with
+%%% binaries, integers and booleans only: an older build reads rows back with
+%%% binary_to_term(.., [safe]), which refuses an atom it has never seen. A
+%%% membership row names its chain's payer too, so a message of a chain
+%%% released while it waited (idle) is still its payer's. A `cpend' row goes
+%%% when its slot is computed, a `cslot' row when the last entry of its
+%%% slot's outbox is assigned or finished, and a released chain's rows with
+%%% it (from the store too): the rows are bounded by what is in flight.
 -module(lib_gas_chain).
 -export([mode/1, ledger/1, assignment_key/2, origin_key/5, sig_key/2]).
 -export([computed/5, slot_loaded/4, entry_done/3, sweep/2]).
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
+-export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7]).
 -include("include/hb.hrl").
 
-%% How long a slot's chain is remembered for its outbox, a chain with no
-%% activity is held before it is released, the idle sweep's period, and how
-%% many released chains are kept for `/chains'.
--define(CHAIN_MS, 3600 * 1000).
+%% How long a chain with no activity is held before it is released, the
+%% idle sweep's period, and how many released chains are kept for `/chains'.
 -define(IDLE_MS, 600000).
 -define(SWEEP_MS, 30000).
 -define(RECENT, 1000).
+%% A membership row whose chain is gone is kept this long for its slot's
+%% remaining entries (`slot_entry/4' removes it as soon as they are done):
+%% only a row the deliverer never finished is removed by age.
+-define(MEMBER_MS, 86400000).
+%% The estimate's samples (`update_estimate/7'): one per payer per window,
+%% at most `?SAMPLES' payers, each kept `?SAMPLE_MS'; the estimate is their
+%% `?PERCENTILE'th percentile. How often unused estimates are pruned.
+-define(WINDOW_MS, 86400000).
+-define(SAMPLE_MS, 7 * 86400000).
+-define(SAMPLES, 32).
+-define(PERCENTILE, 90).
+-define(PRUNE_MS, 3600000).
+
+%% The membership rows: which chain a message, or a computed slot, is of.
+-define(MEMBERSHIP, [<<"cpend">>, <<"cslot">>, <<"cloaded">>]).
 
 %% @doc `gas_chain_mode': `off', `shadow' or `enforce'.
 mode(Opts) ->
@@ -58,6 +83,12 @@ ledger(Opts) ->
                 _ -> shadow
             end
     end.
+
+%% @doc A new chain's id: unique across restarts (the time it began, and a
+%% count within that millisecond), and below 2^53, so a JSON reader keeps it.
+new_id() ->
+    erlang:system_time(millisecond) * 4096
+        + erlang:unique_integer([positive, monotonic]) rem 4096.
 
 %%% Names
 
@@ -94,6 +125,51 @@ sig_key(Msg, Opts) ->
     {sig, lists:sort([hb_util:human_id(ID) || {ID, C} <- maps:to_list(Comms), is_map(C),
         is_map_key(<<"committer">>, C)])}.
 
+%% A name as a row key: its digest, a binary.
+akey(AKey) -> crypto:hash(sha256, term_to_binary(AKey, [deterministic])).
+
+%%% Membership
+
+%% @doc A message the hook allowed is of chain `CId' until its slot is
+%% computed. The row names the chain's payer as well.
+pend(I, L, P, AKey, CId) ->
+    lib_gas_ledger:put(I, {L, <<"cpend">>, P, akey(AKey)}, member(I, L, CId)).
+
+member(I, L, CId) ->
+    {Payer, Account} =
+        case lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined) of
+            #{ <<"payer">> := Py, <<"account">> := A } -> {Py, A};
+            _ -> {null, null}
+        end,
+    #{ <<"chain">> => CId, <<"payer">> => Payer, <<"account">> => Account, <<"at">> => now_ms() }.
+
+%% @doc The chain a computed slot of `P' belongs to: `{ok, CId, Payer}' with
+%% `Payer' `{Display, Account}', `free' or `none', or `not_found'.
+slot_chain(I, L, P, Slot) ->
+    case lib_gas_ledger:get(I, {L, <<"cslot">>, P, Slot}, undefined) of
+        #{ <<"chain">> := CId } = M when is_integer(CId) ->
+            Payer =
+                case M of
+                    #{ <<"payer">> := <<"free">> } -> free;
+                    #{ <<"payer">> := D, <<"account">> := A } when is_binary(D), is_binary(A) ->
+                        {D, A};
+                    _ -> none
+                end,
+            {ok, CId, Payer};
+        _ -> not_found
+    end.
+
+%% @doc An entry of slot `Slot' of `P' was assigned, left, or finished: when
+%% none of the slot's entries is left, its membership rows go.
+slot_entry(I, L, P, Slot) ->
+    Loaded = {L, <<"cloaded">>, P, Slot},
+    case lib_gas_ledger:bump(I, Loaded, -1) of
+        N when is_integer(N), N =< 0 ->
+            lib_gas_ledger:remove(I, Loaded),
+            lib_gas_ledger:remove(I, {L, <<"cslot">>, P, Slot});
+        _ -> ok
+    end.
+
 %%% The worker and the deliverer
 
 %% @doc A slot of `ProcID' was computed (`dev_process'), before it is stored:
@@ -110,29 +186,34 @@ computed(ProcID, Slot, Assignment, HasOutbox, Opts) ->
             true -> ok;
             false ->
                 P = key(hb_util:human_id(ProcID)),
-                Pending = {cpend, L, P, assignment_key(Assignment, Opts)},
-                case lib_gas_ledger:cache_get(I, Pending) of
-                    {ok, CId} ->
-                        lib_gas_ledger:cache_delete(I, Pending),
-                        lib_gas_ledger:cache_put(I, {cslot, L, P, int(Slot)}, CId, ?CHAIN_MS),
-                        case HasOutbox of
-                            true -> touch(I, L, CId);
-                            false -> fly(I, L, CId, -1)
-                        end;
-                    not_found -> ok
+                Pending = {L, <<"cpend">>, P, akey(assignment_key(Assignment, Opts))},
+                case lib_gas_ledger:take_row(I, Pending) of
+                    #{ <<"chain">> := CId } = Member when HasOutbox ->
+                        lib_gas_ledger:put(I, {L, <<"cslot">>, P, int(Slot)},
+                            Member#{ <<"at">> => now_ms() }),
+                        touch(I, L, CId);
+                    #{ <<"chain">> := CId } -> fly(I, L, CId, -1);
+                    _ -> ok
                 end
         end
     end).
 
 %% @doc The deliverer loaded a slot's outbox, `Live' of whose entries have a
-%% target. Once per slot.
+%% target. Once per slot, across restarts.
 slot_loaded(ProcID, Slot, Live, Opts) ->
     safely(Opts, fun(I, L) ->
         P = key(hb_util:human_id(ProcID)),
-        case lib_gas_ledger:cache_get(I, {cslot, L, P, Slot}) of
-            {ok, CId} ->
-                lib_gas_ledger:cache_insert_new(I, {cloaded, L, P, Slot}, true, ?CHAIN_MS)
-                    andalso fly(I, L, CId, Live - 1);
+        case slot_chain(I, L, P, Slot) of
+            {ok, CId, _} ->
+                % The entries left of the slot (`slot_entry/4').
+                case lib_gas_ledger:insert_new(I, {{L, <<"cloaded">>, P, Slot}, Live}) of
+                    true when Live =< 0 ->
+                        fly(I, L, CId, Live - 1),
+                        lib_gas_ledger:remove(I, {L, <<"cloaded">>, P, Slot}),
+                        lib_gas_ledger:remove(I, {L, <<"cslot">>, P, Slot});
+                    true -> fly(I, L, CId, Live - 1);
+                    false -> ok
+                end;
             not_found -> ok
         end
     end).
@@ -141,8 +222,11 @@ slot_loaded(ProcID, Slot, Live, Opts) ->
 %% target that does not exist, a refusal for good, a chain that ended).
 entry_done(ProcID, Slot, Opts) ->
     safely(Opts, fun(I, L) ->
-        case lib_gas_ledger:cache_get(I, {cslot, L, key(hb_util:human_id(ProcID)), Slot}) of
-            {ok, CId} -> fly(I, L, CId, -1);
+        P = key(hb_util:human_id(ProcID)),
+        case slot_chain(I, L, P, Slot) of
+            {ok, CId, _} ->
+                fly(I, L, CId, -1),
+                slot_entry(I, L, P, Slot);
             not_found -> ok
         end
     end).
@@ -164,78 +248,105 @@ safely(Opts, Fun) ->
             end
     end.
 
-%% @doc Release the chains idle for `?IDLE_MS', at most once per `?SWEEP_MS'
-%% (the ledger owner's tick).
+%% @doc Release the chains idle for `?IDLE_MS', and remove the membership
+%% rows of chains that are gone that the deliverer never finished, at most
+%% once per `?SWEEP_MS' (the ledger owner's tick); and once per `?PRUNE_MS'
+%% the estimates of `(process, Action)'s no longer used (`prune/3').
 sweep(I, Opts) ->
     case mode(Opts) =/= off andalso
             lib_gas_ledger:cache_insert_new(I, chain_sweep, true, ?SWEEP_MS) of
         true ->
             L = ledger(Opts),
-            Cutoff = now_ms() - ?IDLE_MS,
-            Idle = lib_gas_ledger:select(I, [{{{L, cseen, '$1'}, '$2'}, [{'<', '$2', Cutoff}], ['$1']}]),
-            lists:foreach(fun(CId) -> release(I, L, CId, idle) end, Idle);
+            Now = now_ms(),
+            Idle = lib_gas_ledger:select(I,
+                [{{{L, <<"cseen">>, '$1'}, '$2'}, [{'<', '$2', Now - ?IDLE_MS}], ['$1']}]),
+            lists:foreach(fun(CId) -> release(I, L, CId, idle) end, Idle),
+            Members =
+                lib_gas_ledger:select(I,
+                    [
+                        {{{L, T, '_', '_'}, '_'}, [], ['$_']}
+                    ||
+                        T <- ?MEMBERSHIP
+                    ]),
+            [
+                lib_gas_ledger:remove(I, Key)
+            ||
+                {Key, Member} <- Members,
+                stale_member(I, L, Key, Member, Now)
+            ],
+            lib_gas_ledger:cache_insert_new(I, chain_prune, true, ?PRUNE_MS)
+                andalso prune(I, L, Now),
+            ok;
         false -> ok
     end.
 
+%% A membership row is kept while its chain is, and for `?MEMBER_MS' after;
+%% a `cloaded' count goes with its slot's `cslot'.
+stale_member(I, L, {_, <<"cloaded">>, P, Slot}, _Count, _Now) ->
+    lib_gas_ledger:get(I, {L, <<"cslot">>, P, Slot}, undefined) == undefined;
+stale_member(I, L, _Key, #{ <<"chain">> := CId, <<"at">> := At }, Now) ->
+    lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined) == undefined
+        andalso At < Now - ?MEMBER_MS;
+stale_member(_I, _L, _Key, _, _Now) -> true.
+
 %%% In flight
 
-touch(I, L, CId) -> lib_gas_ledger:put(I, {L, cseen, CId}, now_ms()).
+touch(I, L, CId) -> lib_gas_ledger:put(I, {L, <<"cseen">>, CId}, now_ms()).
 
 %% @doc Change what of a chain is in flight; at nothing, release it.
 fly(I, L, CId, Delta) ->
-    case lib_gas_ledger:bump(I, {L, cfly, CId}, Delta) of
+    case lib_gas_ledger:bump(I, {L, <<"cfly">>, CId}, Delta) of
         N when is_integer(N), N =< 0 -> release(I, L, CId, quiet);
         N when is_integer(N) -> touch(I, L, CId);
         undefined -> ok
     end.
 
 %% @doc Release a chain once: what is left of its hold goes back to the
-%% payer, and the chain is recorded.
+%% payer, the chain is recorded, and its rows are removed.
 release(I, L, CId, Reason) ->
-    case lib_gas_ledger:take_row(I, {L, chain, CId}) of
-        undefined -> ok;
-        Info = #{ payer := Payer, reserved := Reserved } ->
+    case lib_gas_ledger:take_row(I, {L, <<"chain">>, CId}) of
+        Info = #{ <<"account">> := Account, <<"reserved">> := Reserved } ->
             Take =
-                fun(K) ->
-                    case lib_gas_ledger:take_row(I, K) of
-                        undefined -> 0;
-                        V -> V
+                fun(T) ->
+                    case lib_gas_ledger:take_row(I, {L, T, CId}) of
+                        V when is_integer(V) -> V;
+                        _ -> 0
                     end
                 end,
-            Left = Take({L, cleft, CId}),
-            Drawn = Take({L, cdrawn, CId}),
-            Backed = Take({L, cbacked, CId}),
+            Left = Take(<<"cleft">>),
+            Drawn = Take(<<"cdrawn">>),
+            Backed = Take(<<"cbacked">>),
+            Over = Take(<<"cover">>),
             % In shadow, what the chain cost past where enforce would have ended it.
-            Beyond = Take({L, cbeyond, CId}),
-            _ = Take({L, cfly, CId}),
-            _ = Take({L, cseen, CId}),
+            Beyond = Take(<<"cbeyond">>),
+            _ = Take(<<"cfly">>),
+            _ = Take(<<"cseen">>),
             Fwd =
                 [
                     {Loc, U}
                 ||
                     {{_, _, _, Loc}, U} <-
-                        lib_gas_ledger:select(I, [{{{L, cfwd, CId, '_'}, '_'}, [], ['$_']}])
+                        lib_gas_ledger:select(I, [{{{L, <<"cfwd">>, CId, '_'}, '_'}, [], ['$_']}])
                 ],
-            [lib_gas_ledger:delete(I, {L, cfwd, CId, Loc}) || {Loc, _} <- Fwd],
-            case {Payer, Reserved} of
-                {{_, Account}, true} when Left > 0 ->
-                    lib_gas_ledger:sub(I, {L, held, Account}, Left);
-                _ -> ok
+            [lib_gas_ledger:remove(I, {L, <<"cfwd">>, CId, Loc}) || {Loc, _} <- Fwd],
+            case Reserved == true andalso is_binary(Account) andalso Left > 0 of
+                true -> lib_gas_ledger:sub(I, {L, <<"held">>, Account}, Left);
+                false -> ok
             end,
-            record(I, L, CId, Info#{ beyond => Beyond }, Drawn, Backed, Fwd, Reason)
+            record(I, L, CId, Info, Drawn, Backed, Over, Beyond, Fwd, Reason);
+        _ -> ok
     end.
 
 %% A released chain: one of the last `?RECENT' for `/chains', and a line of
 %% its root's `(process, Action)' rollup and estimate. A chain whose root
 %% this node never saw (`orphan') has neither.
-record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
-    #{ process := P, display := Display, action := A0, estimate := Est, limit := Limit,
-        ended := Ended, payer := Payer } = Info,
-    A = case A0 of undefined -> <<>>; _ -> A0 end,
-    Beyond = maps:get(beyond, Info, 0),
-    % The chain's whole cost: drawn from its hold, paid by backers, and (in
-    % shadow) what ran past where enforce would have stopped it. The estimate
-    % learns from this, so a chain's default hold grows to what it costs.
+record(I, L, CId, Info, Drawn, Backed, Over, Beyond, Fwd, Reason) ->
+    #{ <<"process">> := P, <<"display">> := Display, <<"action">> := A, <<"estimate">> := Est,
+        <<"limit">> := Limit, <<"ended">> := Ended, <<"payer">> := Payer } = Info,
+    % The chain's whole cost: drawn (from its hold, and past it from its
+    % payer), paid by backers, and (in shadow) what ran past where enforce
+    % would have stopped it. The estimate learns from this, so a chain's
+    % default hold grows to what it costs.
     Cost = Drawn + Backed + Beyond,
     N = lib_gas_ledger:add(I, {L, crecent_n}, 1),
     lib_gas_ledger:put(I, {L, crec, N rem ?RECENT},
@@ -243,28 +354,30 @@ record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
             <<"chain">> => CId,
             <<"process">> => Display,
             <<"action">> => A,
-            <<"payer">> => payer_name(Payer),
+            <<"payer">> => Payer,
             <<"estimate">> => Est,
             <<"held">> => Limit,
             <<"drawn">> => Drawn,
+            <<"overrun">> => Over,
             <<"backed">> => Backed,
             <<"would-draw">> => Cost,
-            <<"would-end-at">> => maps:get(ended_at, Info, null),
+            <<"would-end-at">> => maps:get(<<"ended-at">>, Info, null),
             <<"forwarded">> => maps:from_list(Fwd),
-            <<"ended">> => case Ended of false -> null; _ -> atom_to_binary(Ended) end,
+            <<"ended">> => Ended,
             <<"released">> => atom_to_binary(Reason),
             <<"at">> => now_ms()
         }),
-    case maps:get(orphan, Info, false) of
+    case maps:get(<<"orphan">>, Info, false) of
         true -> ok;
         false ->
             Add = fun(F, V) -> lib_gas_ledger:add(I, {L, <<"acc">>, P, A, F}, V) end,
             Add(<<"chains">>, 1),
             Add(<<"drawn">>, Cost),
-            Add(<<"overruns">>, case Backed > 0 orelse Ended =/= false of true -> 1; false -> 0 end),
-            Add(<<"overrun_units">>, Backed),
+            Add(<<"overruns">>,
+                case Backed > 0 orelse Over > 0 orelse Ended =/= null of true -> 1; false -> 0 end),
+            Add(<<"overrun_units">>, Backed + Over),
             Add(<<"beyond">>, Beyond),
-            Add(<<"ended">>, case Ended of false -> 0; _ -> 1 end),
+            Add(<<"ended">>, case Ended of null -> 0; _ -> 1 end),
             % Against the estimate in force when the chain began: what
             % `/chains' says is wrong.
             Add(<<"over_estimate">>, case Cost > Est of true -> 1; false -> 0 end),
@@ -272,29 +385,116 @@ record(I, L, CId, Info, Drawn, Backed, Fwd, Reason) ->
             Cost > lib_gas_ledger:get(I, {L, <<"accmax">>, P, A}, 0)
                 andalso lib_gas_ledger:put(I, {L, <<"accmax">>, P, A}, Cost),
             lib_gas_ledger:put(I, {L, <<"accname">>, P, A}, Display),
-            update_estimate(I, L, P, A, Cost, [Loc || {Loc, _} <- Fwd])
+            update_estimate(I, L, P, A, sampler(Info), Cost, [Loc || {Loc, _} <- Fwd])
     end,
     metric(I, gas_chain_released_total, [Reason], 1).
 
-payer_name({Display, _}) -> Display;
-payer_name(free) -> <<"free">>;
-payer_name(_) -> null.
+%% Who a chain's cost is a sample of: its payer, one sample per window.
+sampler(#{ <<"account">> := A }) when is_binary(A) -> A;
+sampler(#{ <<"payer">> := P }) when is_binary(P) -> P;
+sampler(_) -> <<>>.
 
-%% The estimate for a `(process, Action)': the most a chain of it cost,
-%% halving each day since. The nodes its chains forwarded to are kept with it.
-update_estimate(I, L, P, A, Cost, Locs) ->
+%% @doc Learn what a chain of `(P, A)' costs. Each payer contributes one
+%% sample per `?WINDOW_MS' (the most its chains cost in it), at most
+%% `?SAMPLES' payers are kept (the oldest go), and a sample lasts
+%% `?SAMPLE_MS'. The estimate is a high percentile of the samples, so one
+%% payer's costly loop moves no one else's hold. The process's largest
+%% estimate (`estmax') is the default for an `Action' of it never measured.
+%% The nodes its chains forwarded to are kept with it.
+update_estimate(I, L, P, A, Payer, Cost, Locs) ->
     Now = now_ms(),
-    Old = decayed(lib_gas_ledger:get(I, {L, <<"est">>, P, A}, undefined), Now),
-    lib_gas_ledger:put(I, {L, <<"est">>, P, A}, {max(Cost, Old), Now}),
+    Key = {L, <<"estp">>, P, A},
+    Live = live_samples(lib_gas_ledger:get(I, Key, #{}), Now),
+    Sample =
+        case maps:get(Payer, Live, undefined) of
+            [Old, At] when At >= Now - ?WINDOW_MS -> [max(Old, Cost), At];
+            _ -> [Cost, Now]
+        end,
+    Samples = newest(Live#{ Payer => Sample }, ?SAMPLES),
+    lib_gas_ledger:put(I, Key, Samples),
+    Est = percentile(Samples),
+    Est > decayed(lib_gas_ledger:get(I, {L, <<"estmax">>, P}, undefined), Now)
+        andalso lib_gas_ledger:put(I, {L, <<"estmax">>, P}, {Est, Now}),
     case Locs of
         [] -> ok;
         _ ->
             Known = lib_gas_ledger:get(I, {L, <<"estnodes">>, P, A}, []),
             case lists:usort(Locs ++ Known) of
                 Known -> ok;
-                New -> lib_gas_ledger:put(I, {L, <<"estnodes">>, P, A}, New)
+                Merged -> lib_gas_ledger:put(I, {L, <<"estnodes">>, P, A}, Merged)
             end
     end.
+
+%% @doc The estimate for `(P, A)': the percentile of its samples, or, for
+%% one measured only before samples (an older build's row), that decayed;
+%% `undefined' if it was never measured.
+estimate(I, L, P, A) ->
+    Now = now_ms(),
+    case live_samples(lib_gas_ledger:get(I, {L, <<"estp">>, P, A}, #{}), Now) of
+        Samples when map_size(Samples) > 0 -> percentile(Samples);
+        _ ->
+            case lib_gas_ledger:get(I, {L, <<"est">>, P, A}, undefined) of
+                undefined -> undefined;
+                Old -> decayed(Old, Now)
+            end
+    end.
+
+live_samples(Samples, Now) when is_map(Samples) ->
+    maps:filter(
+        fun(_, [C, At]) -> is_integer(C) andalso is_integer(At) andalso At >= Now - ?SAMPLE_MS;
+           (_, _) -> false
+        end,
+        Samples);
+live_samples(_, _) -> #{}.
+
+newest(Samples, N) when map_size(Samples) =< N -> Samples;
+newest(Samples, N) ->
+    Sorted = lists:sort(fun({_, [_, A]}, {_, [_, B]}) -> A >= B end, maps:to_list(Samples)),
+    maps:from_list(lists:sublist(Sorted, N)).
+
+%% The nearest-rank percentile of the samples' costs.
+percentile(Samples) ->
+    Costs = lists:sort([C || [C, _] <- maps:values(Samples)]),
+    N = length(Costs),
+    lists:nth(max(1, (?PERCENTILE * N + 99) div 100), Costs).
+
+%% Forget the `(process, Action)'s whose estimate fell below one write:
+%% their samples, rollup and nodes, and a process's largest estimate below
+%% one write. An Action an attacker names once costs rows for a week, not
+%% for ever.
+prune(I, L, Now) ->
+    Write =
+        case lib_gas_ledger:desk_get(I, prices, undefined) of
+            #{ classes := Classes } -> max(1, maps:get(<<"write">>, Classes, 1));
+            _ -> 1
+        end,
+    Measured =
+        lists:usort(
+            lib_gas_ledger:select(I, [{{{L, <<"estp">>, '$1', '$2'}, '_'}, [], [{{'$1', '$2'}}]}])
+                ++ lib_gas_ledger:select(I, [{{{L, <<"est">>, '$1', '$2'}, '_'}, [], [{{'$1', '$2'}}]}])),
+    lists:foreach(
+        fun({P, A}) ->
+            case estimate(I, L, P, A) of
+                E when is_integer(E), E >= Write -> ok;
+                _ -> forget(I, L, P, A)
+            end
+        end,
+        Measured),
+    [
+        lib_gas_ledger:remove(I, {L, <<"estmax">>, P})
+    ||
+        {P, M} <- lib_gas_ledger:select(I, [{{{L, <<"estmax">>, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}]),
+        decayed(M, Now) < Write
+    ],
+    ok.
+
+forget(I, L, P, A) ->
+    [lib_gas_ledger:remove(I, {L, T, P, A})
+        || T <- [<<"estp">>, <<"est">>, <<"estnodes">>, <<"accmax">>, <<"accname">>]],
+    [lib_gas_ledger:remove(I, {L, <<"acc">>, P, A, F})
+        || F <- [<<"chains">>, <<"drawn">>, <<"overruns">>, <<"overrun_units">>, <<"beyond">>,
+            <<"ended">>, <<"over_estimate">>, <<"over_estimate_units">>]],
+    ok.
 
 %% @doc An estimate row at `Now': its units, halved for each day since.
 decayed({Units, At}, Now) when is_integer(Units) ->

@@ -93,8 +93,10 @@ string or a published map. Account and process IDs are compared lowercased.
 **Payers.** A payer is named only by a commitment that is a private-key
 signature (`rsa-pss-*`, `ecdsa-*`, `ed25519*`, `eddsa`, `ethereum`,
 `typed_ethereum`, `solana`; algorithm from `type` or `alg`) and that verifies.
-An `hmac-*` commitment never names a payer. A message with a signer that is
-the node or in `gas_exempt_signers` is exempt.
+An `hmac-*` commitment never names a payer. Nobody is exempt, in any mode:
+the node's own key pays like any signer, and `gas_exempt_signers`,
+`gas_exempt_processes` and `gas_exempt_spawners` are read and ignored (a
+warning says so once).
 
 **Writes are charged at assignment, by `on/schedule` (§6), never by p4.** One
 invariant covers every path: each assignment this node makes is charged once,
@@ -119,28 +121,9 @@ never charged to its signer on a process it did not name: the request that
 chose the process pays, or nobody can and it is refused. ANS-104 items sign
 `target`; httpsig clients sign `target` too.
 
-Nothing non-exempt is free because nobody can be named: in `enforce`, an
-assignment with no single payer (as above) is refused, which also refuses a spawn whose
-definition does not have exactly one private-key signer. Deliveries from
-processes in `gas_exempt_processes` are exempt, and so are deliveries from
-every process a launchpad in `gas_exempt_spawners` has registered.
-
-**Launchpad spawns.** Yap and Rugless launches are spawned by the browser
-with a throwaway key that never holds funds, then registered with the
-launchpad, which reads the spawn message itself and lists it only when its
-code is the reference code. The device trusts that list and nothing else: on
-its two-second tick it reads each listed launchpad's newest published state
-from the node's in-memory view (`hb_process_view:held/1`; never computed,
-loaded or waited for) and indexes the `id` (and a launch's `pair`) of every
-row of its `daos-<n>` and `launches-<n>` buckets as a durable row. The hook
-then decides a delivery with one ETS lookup per listed launchpad, keyed by
-the `from-process` the node's own deliverer stamped. A tag naming a
-launchpad, on a spawn or on a message, counts for nothing; a launchpad the
-view has not seen since the node started adds nothing new. Only the
-registered process's own deliveries are free: a message anyone sends it is
-charged to its signer as before, so a launched process sends only when a
-paid input makes it (the reference code has no cron). A launch the launchpad
-does not publish yet (Rugless `opening`) is not exempt until it does.
+Nothing is free because nobody can be named: in `enforce`, an assignment
+with no single payer (as above) is refused, which also refuses a spawn whose
+definition does not have exactly one private-key signer.
 
 **Reads are charged by p4.** p4 prices a request through `estimate`/`price`:
 
@@ -161,7 +144,9 @@ cost (in the token's units), and the sender's balance, as the token publishes
 it under `balance-key` (default `balance-{address}`, from the local process
 cache, never a scheduled read; anything but an integer is 0), covers it after
 the free transfers this node let through for that sender in the last two
-minutes. The sender is the payer, or the sending process for a delivery.
+minutes. A free transfer is one the desk will credit: its `Quantity` is also
+at least the table's `min-share` (PUSD units, or a map of token to units),
+below which the desk refunds instead of crediting. The sender is the payer, or the sending process for a delivery.
 Otherwise it is priced as a write.
 
 **Tags** are matched with `-` and `_` removed and case ignored. If two keys of
@@ -265,9 +250,8 @@ are separate rows, so switching to `enforce` starts from the real ledger.
 |---|---|
 | `gas_mode` | `off` / `shadow` / `enforce` |
 | `gas_desk` | the desk's process ID on this node |
-| `gas_exempt_signers` | signers whose messages are free: the operator, the node itself, peer node wallets |
-| `gas_exempt_processes` | processes whose deliveries are free |
-| `gas_exempt_spawners` | launchpad processes: deliveries from every process one has registered are free |
+| `gas_exempt_signers`, `gas_exempt_processes`, `gas_exempt_spawners` | read and ignored: nobody is exempt |
+| `gas_chain_default_writes` | writes estimated for a chain of a process never measured (default 20; it holds twice that) |
 | `gas_chain_mode` | `off` (default) / `shadow` / `enforce`: who pays for a delivery (section 10) |
 | `gas_node_name` | the instance name: state and store prefix. One instance per name per VM. |
 | `gas_store` | the store for the write-behind (default: the node's `store`) |
@@ -283,44 +267,73 @@ No per-address labels. `gas_charges_total{class,kind}`,
 Refusal reasons: `no_funds`, `welcome_used`, `needs_key`, `pool_empty`,
 `ip_limit`, `node_limit`, `no_ip`, `unsigned` (no single payer can be named).
 
-Until the desk has been read the device fails open: everything is priced 0.
-`gas_desk_refresh_age_seconds` then counts from the instance's start, and the
-node logs a `warning` once.
+In `enforce` the device fails closed: until the desk has been read (no price
+table), or if the hook crashes, an assignment is refused with 503 and
+`retry-after` (the deliverer retries). In `shadow` it allows and counts. A
+ledger whose stored rows cannot be listed does not start; a row that cannot
+be read back is set aside with a warning. `gas_desk_refresh_age_seconds`
+counts from the instance's start until the first read, and the node logs a
+`warning` once.
 
 ## 10. Chains (`gas_chain_mode`)
 
-The design is paralith-mono `docs/plans/GAS_CHAIN_BILLING.md`. With chains on, the
-signer of a write pays for every message it causes:
+The design is paralith-mono `docs/plans/GAS_CHAIN_BILLING.md`. With chains on,
+whoever starts a chain pays for all of it, and no message of it is dropped
+silently:
 
-- **The hold.** A signed write holds its `Gas-Limit` tag (PUSD units), else the
-  estimate for its process and `Action`, from what its signer can spend (own
-  balance, grants, welcome writes, less what its chains in flight hold), or is
-  refused with 402 and `held`, `limit`, `estimate`, `unpayable`. A top-up the
-  table makes `free` is free all the way.
+- **The hold.** A signed write holds twice its estimate (below), or its
+  `Gas-Limit` tag if that is more (a `Gas-Limit` never lowers it), from what
+  its signer can spend (own balance, grants, welcome writes, less what its
+  chains in flight hold), or is refused with 402 and `held`, `limit`,
+  `estimate`, `unpayable`.
+- **The estimate** of a `(process, Action)` is the 90th percentile of what its
+  chains cost, one sample per payer per day (the most that payer's chains cost
+  that day), at most 32 payers, each sample kept 7 days: one payer's costly
+  loop moves no one else's hold. An `Action` never measured is estimated at the
+  process's largest estimate, and a process never measured at
+  `gas_chain_default_writes` writes. An estimate below one write is forgotten
+  with its rollup (hourly). `/estimate` gives `estimate` and `hold`.
 - **Hops.** Every message the chain causes on this node is paid from the hold.
-  Past it, the grants made to the *sending process* pay (the process ID is the
-  grantee). With none left the message is not assigned: a 402 with `gas:
-  exhausted`, which the deliverer finishes as terminal.
+  Past it, the chain's payer pays from what it has that none of its chains
+  holds (never below zero); then the grants made to the *sending process* pay
+  (the process ID is the grantee). With none left the message is not assigned:
+  a 402 with `gas: exhausted`, which the deliverer finishes as terminal, and a
+  `warning` (`gas_chain_ended`) names the process, sender, payer and units.
+- **Free top-ups.** A top-up the table makes `free` starts a chain that is free
+  within a hold like any other (twice its estimate), then is paid by the
+  senders' backers, then ends. `gas_chain_free_roots_total` counts them.
 - **Other nodes.** A delivery that leaves takes a forward out of the hold: the
   peer's `/estimate` for its target (asked in the background, kept 10 minutes),
   else one write; nothing for a node with no desk. The peer bills this node's
-  wallet, as any signer. A peer whose desk takes none of this node's tokens is
-  `unpayable`: a hop to it ends (`gas: unpayable`), and a write whose estimate
-  records it is refused at the start.
+  wallet, as any signer. A push this node receives (a message naming its
+  `from-process`) holds one estimate, ignores any `Gas-Limit` on it, and is
+  refused with a terminal `gas: exhausted` when its signer cannot pay. A peer
+  whose desk takes none of this node's tokens is `unpayable`: a hop to it ends
+  (`gas: unpayable`), and a write whose estimate records it is refused at the
+  start. A peer that answers a page that is not JSON is asked again later.
+- **Durable.** A chain, its hold, what it drew, what is in flight, and which
+  chain each message and computed slot is of (each naming the chain's payer)
+  are durable rows with binary keys: a restart loses track of nothing. A
+  message's row goes when its slot is computed, a slot's when its outbox's last
+  entry is assigned or finished, a chain's when it is released. A message of a
+  chain released while it waited still bills its payer.
 - **Release.** A chain is released when nothing of it is in flight, or after
-  10 idle minutes; what is left of the hold goes back. Its cost becomes the
-  estimate (the most such chains cost, halving each day). Chain state is in
-  memory: a restart releases every hold.
+  10 idle minutes; what is left of the hold goes back, and its cost is a sample
+  of its estimate.
 - **Modes.** `shadow` runs the chain model on its own ledger (`chain`) beside
   the model in force and refuses nothing; `enforce` replaces the per-delivery
-  charge. Nothing is exempt in either: not `gas_exempt_signers`, `gas_exempt_processes`
-or `gas_exempt_spawners`, and not the node's own key (its writes pay from its
-balance; scheduler keys sign assignments, which are never charged). New durable rows are
-keyed by binaries, so a node rolled back to an older build still reads its store.
+  charge. Every durable row is keyed by binaries, so a node rolled back to an
+  older build still reads its store.
 
-Metrics: `gas_chain_units_total{kind}` (`drawn|backed|forwarded`),
+**Welcome is a float.** When a wallet's first deposit is credited, its unused
+welcome writes are retired and what its spent ones cost the sponsor pool is
+repaid to the pool from that deposit (`wsettled`, once per wallet). Wallets
+that had deposited before a ledger first ran this keep what they have.
+
+Metrics: `gas_chain_units_total{kind}` (`drawn|overrun|backed|forwarded`),
 `gas_chain_refused_total{reason,mode}`, `gas_chain_ended_total{reason,mode}`,
-`gas_chain_released_total{reason}`, `gas_chain_orphans_total`.
+`gas_chain_released_total{reason}`, `gas_chain_orphans_total`,
+`gas_chain_free_roots_total`.
 
 ## 11. Example node configuration (`config.json`)
 

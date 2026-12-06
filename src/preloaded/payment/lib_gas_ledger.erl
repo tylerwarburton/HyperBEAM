@@ -10,6 +10,8 @@
 %%%       instance starts. Other rows (IP limits, hourly counts) live in
 %%%       memory only, so nothing that grows with time reaches the store.</li>
 %%%   <li>`dirty': the keys of `rows' changed since the last flush.</li>
+%%%   <li>`gone': the keys of durable rows removed since the last flush, which
+%%%       the flush deletes from the store (`remove/2').</li>
 %%%   <li>`desk': an index of the gas desk's published state, rebuilt by the
 %%%       owner every two seconds. Never written per request.</li>
 %%%   <li>`usage': per-account, per-hour spending, for the read endpoints.
@@ -25,7 +27,7 @@
 -module(lib_gas_ledger).
 -export([instance/3, running/1, stop/1, flush/1, tick/1]).
 -export([add_upto/4, take/4, add/3, get/3, sub/3, insert_new/2, put/3]).
--export([delete/2, take_row/2, select/2, bump/3]).
+-export([delete/2, take_row/2, remove/2, select/2, bump/3]).
 -export([desk_get/3, desk_replace/2, usage_add/5]).
 -export([cache_get/2, cache_put/3, cache_put/4, cache_insert_new/4, cache_delete/2]).
 -include("include/hb.hrl").
@@ -109,6 +111,7 @@ spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
                     durable => Durable,
                     rows => Table(set, [{write_concurrency, auto}, {read_concurrency, true}]),
                     dirty => Table(set, [{write_concurrency, auto}]),
+                    gone => Table(set, [{write_concurrency, auto}]),
                     desk => Table(set, [{read_concurrency, true}]),
                     usage => Table(set, [{write_concurrency, auto}]),
                     cache => Table(set, [{read_concurrency, true}, {write_concurrency, auto}]),
@@ -249,34 +252,54 @@ stop(Opts) ->
 
 %%% Durability
 
-%% @doc Read every stored row into `rows'.
+%% @doc Read every stored row into `rows'. A ledger whose rows cannot be
+%% listed does not start (`gas_ledger_start_failed'): starting empty would
+%% forget every balance and grant, and fail open. A row that cannot be read
+%% back (an atom this build has never seen, a broken value) is set aside with
+%% a warning, never the reason the ledger does not start.
 load(#{ rows := Rows, store := Store, prefix := Prefix, durable := Durable }, Opts) ->
-    case hb_store:list(Store, Prefix, Opts) of
-        {ok, Children} ->
-            lists:foldl(
-                fun(Child, N) ->
-                    case hb_store:read(Store, <<Prefix/binary, "/", Child/binary>>, Opts) of
-                        {ok, Bin} when is_binary(Bin) ->
-                            Row = binary_to_term(Bin, [safe]),
+    Children =
+        case hb_store:list(Store, Prefix, Opts) of
+            {ok, C} -> C;
+            not_found -> [];
+            {error, not_found} -> [];
+            Error -> erlang:error({gas_ledger_rows_unlisted, Error})
+        end,
+    lists:foldl(
+        fun(Child, N) ->
+            Path = <<Prefix/binary, "/", Child/binary>>,
+            case hb_store:read(Store, Path, Opts) of
+                {ok, Bin} when is_binary(Bin) ->
+                    case catch binary_to_term(Bin, [safe]) of
+                        Row when is_tuple(Row), tuple_size(Row) == 2 ->
                             case Durable(element(1, Row)) of
                                 true ->
                                     ets:insert(Rows, Row),
                                     N + 1;
                                 false -> N
                             end;
-                        _ -> N
-                    end
-                end,
-                0,
-                Children
-            );
-        _ -> 0
+                        _ ->
+                            ?event(warning, {gas_ledger_row_set_aside, {path, Path}}),
+                            N
+                    end;
+                _ -> N
+            end
+        end,
+        0,
+        Children
+    ).
+
+%% Write the dirty rows, then delete the removed ones.
+do_flush(I, Opts) ->
+    case flush_dirty(I, Opts) of
+        ok -> flush_gone(I, Opts);
+        Error -> Error
     end.
 
 %% A row's dirty mark is cleared before the row is read, so that a change
 %% after the read marks it again, and is put back if the write does not
 %% succeed: a row is never unmarked until the store has it.
-do_flush(I = #{ dirty := Dirty, rows := Rows, store := Store, prefix := Prefix }, Opts) ->
+flush_dirty(I = #{ dirty := Dirty, rows := Rows, store := Store, prefix := Prefix }, Opts) ->
     case ets:select(Dirty, [{{'$1'}, [], ['$1']}], ?FLUSH_BATCH) of
         '$end_of_table' -> ok;
         {Keys, _Cont} ->
@@ -300,9 +323,57 @@ do_flush(I = #{ dirty := Dirty, rows := Rows, store := Store, prefix := Prefix }
                     ets:insert(Dirty, [{K} || K <- Keys]),
                     ?event(warning, {gas_ledger_flush_failed, {rows, length(Keys)}}),
                     {error, write_failed};
-                {true, true} -> do_flush(I, Opts);
+                {true, true} -> flush_dirty(I, Opts);
                 {true, false} -> ok
             end
+    end.
+
+%% Delete from the store the durable rows removed since the last flush, in
+%% the node's first writable LMDB store (where the rows are written). A key
+%% that has a row again was put back after it was removed: it stays. A store
+%% that cannot delete (no LMDB, an `elmdb' without `delete_batch/2') keeps
+%% the rows: they come back at the next start, and are removed again then.
+flush_gone(I = #{ gone := Gone, rows := Rows, store := Store, prefix := Prefix }, Opts) ->
+    case ets:select(Gone, [{{'$1'}, [], ['$1']}], ?FLUSH_BATCH) of
+        '$end_of_table' -> ok;
+        {Keys, _Cont} ->
+            Paths = [path(Prefix, K) || K <- Keys, not ets:member(Rows, K)],
+            case Paths == [] orelse store_delete(Store, Paths) of
+                Done when Done == true; Done == ok; Done == unsupported ->
+                    [ets:delete(Gone, K) || K <- Keys],
+                    case length(Keys) >= ?FLUSH_BATCH of
+                        true -> flush_gone(I, Opts);
+                        false -> ok
+                    end;
+                _ ->
+                    ?event(warning, {gas_ledger_delete_failed, {rows, length(Paths)}}),
+                    {error, delete_failed}
+            end
+    end;
+flush_gone(_I, _Opts) -> ok.
+
+store_delete(Store, Paths) ->
+    Stores =
+        hb_store:normalize_stores(
+            case Store of
+                L when is_list(L) -> L;
+                M -> [M]
+            end),
+    Writable =
+        [
+            S
+        ||
+            S = #{ <<"store-module">> := hb_store_lmdb } <- Stores,
+            maps:get(<<"read-only">>, S, false) =/= true
+        ],
+    _ = code:ensure_loaded(elmdb),
+    case {Writable, erlang:function_exported(elmdb, delete_batch, 2)} of
+        {[S | _], true} ->
+            case catch elmdb:delete_batch(maps:get(<<"db">>, hb_store:find(S)), Paths) of
+                {ok, _} -> ok;
+                Error -> {error, Error}
+            end;
+        _ -> unsupported
     end.
 
 path(Prefix, Key) ->
@@ -359,20 +430,37 @@ put(I = #{ rows := Rows }, Key, Value) ->
     mark(I, Key),
     ok.
 
-%% @doc Delete a row kept in memory only. A durable row is never deleted:
-%% the store would give it back at the next start.
-delete(#{ rows := Rows, durable := Durable }, Key) ->
-    false = Durable(Key),
+%% @doc Delete a row. A durable row is deleted from the store too, at the
+%% next flush (`remove/2').
+delete(I, Key) -> remove(I, Key).
+
+%% @doc Remove a row and return its value, or `undefined' if another caller
+%% took it first: exactly one caller gets it. A durable row is deleted from
+%% the store at the next flush.
+take_row(I = #{ rows := Rows }, Key) ->
+    case ets:take(Rows, Key) of
+        [{_, Value}] ->
+            gone(I, Key),
+            Value;
+        [] -> undefined
+    end.
+
+%% @doc Remove a row: from memory now, and, if it is durable, from the store
+%% at the next flush, so that it is not given back at the next start.
+remove(I = #{ rows := Rows }, Key) ->
     ets:delete(Rows, Key),
+    gone(I, Key),
     ok.
 
-%% @doc Remove a memory-only row and return its value, or `undefined' if
-%% another caller took it first: exactly one caller gets it.
-take_row(#{ rows := Rows, durable := Durable }, Key) ->
-    false = Durable(Key),
-    case ets:take(Rows, Key) of
-        [{_, Value}] -> Value;
-        [] -> undefined
+gone(I = #{ durable := Durable, dirty := Dirty }, Key) ->
+    case Durable(Key) of
+        true ->
+            ets:delete(Dirty, Key),
+            case I of
+                #{ gone := Gone } -> ets:insert(Gone, {Key});
+                _ -> true
+            end;
+        false -> true
     end.
 
 %% @doc Add to an integer row that exists, returning its new value, or
