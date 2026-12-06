@@ -2073,7 +2073,10 @@ chain_without_client_test_() ->
 %% oldest of its hour, `hb_store_retention'). Its outbox
 %% was delivered by the node, unasked.
 late_push_setup() ->
-    {Sender, SenderID, {Target, TargetID}, _, Opts} = delivery_setup(#{}),
+    % Per-key retention with local tiers: no checkpoint hours
+    % (`hb_store_pstate', whose drops `hours_retention_test_' covers).
+    {Sender, SenderID, {Target, TargetID}, _, Opts} =
+        delivery_setup(#{ <<"process-checkpoint-bucket-seconds">> => false }),
     Before = receiver_slot(Target, Opts),
     lists:foreach(
         fun(N) ->
@@ -2085,9 +2088,14 @@ late_push_setup() ->
     {ok, _} = compute(Sender, 15, Opts),
     ?assert(wait_until(fun() -> delivered(SenderID, [2], Opts) end, 15000)),
     ?assertEqual(Before + 1, receiver_slot(Target, Opts)),
-    % No age floor: only the newest checkpoints are kept, as the test needs.
+    % No age floor and no repair window (`keep-slots' defaults to 2,000,
+    % far above this process's 16 slots): only the newest checkpoints are
+    % kept, and of the older snapshots the oldest of its hour, as the test
+    % needs.
     #{ deleted := Deleted } =
-        hb_store_retention:retain(Opts#{ <<"store-retention-keep-seconds">> => 0 }),
+        hb_store_retention:retain(Opts#{ <<"store-retention-keep-seconds">> => 0,
+            <<"store-retention-keep-slots">> => 0,
+            <<"store-retention-checkpoint-tiers">> => [[3600, 24]] }),
     ?assert(Deleted > 0),
     Rows = fun(Kind) -> rows(SenderID, Kind, Opts) end,
     ?assertNot(lists:member(2, Rows(<<"d">>) ++ Rows(<<"f">>))),
