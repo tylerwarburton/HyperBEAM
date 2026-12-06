@@ -15,12 +15,13 @@
 %%% available for reading instantly (`optimistically'), even before the
 %%% transaction is dispatched.
 %%%
-%%% The node's own wallet pays for every bundle, so an item posted over HTTP
-%%% is taken only from a signer the operator names (`bundler-accept': a list
-%%% of addresses, or `anyone' for a node that charges through a payment
-%%% device). Unset, nobody is: an open endpoint spends the node's AR on
-%%% strangers' bytes. The node's own subsystems queue items in process
-%%% (`queue_local/2'), which no request can reach.
+%%% The endpoint is open: anyone may post, and every signer pays for its own
+%%% bytes from a balance it funded (below), so a stranger with no balance is
+%%% refused 402 before its signature is even checked, and costs the operator
+%%% nothing. `bundler-accept: anyone' instead takes every item at the node's
+%%% expense and keeps no ledger, for a node that charges through a payment
+%%% device. The node's own subsystems queue items in process
+%%% (`queue_local/2'), which no request can reach, and pay the same way.
 %%%
 %%% `bundler-key-location' names the keyfile of the wallet that signs and pays
 %%% for every bundle (one wallet for all of an operator's nodes, say); unset,
@@ -32,8 +33,8 @@
 %%% next item would take past `bundler-max-size' is dispatched first, header
 %%% included, so a max size of N chunks never pays for N+1.
 %%%
-%%% One bundler can serve several nodes: they post their signed items to its
-%%% `item' key, each signer named on `bundler-accept'. An item is taken once:
+%%% One bundler can serve any number of nodes: they post their signed items
+%%% to its `item' key. An item is taken once:
 %%% one the bundler already holds (queued, or in a bundle still seeding) is
 %%% answered as taken and not queued again, so a sender that re-posts, or
 %%% falls back here, never pays twice.
@@ -42,14 +43,18 @@
 %%% node's own items included, so a compromised sender can spend only what
 %%% it paid in. A balance is credited by an Arweave transfer to the bundler
 %%% wallet tagged `Bundler-Credit: <signer address>', once it is mined
-%%% `bundler-credit-confirmations' deep (default 3), and charged at admission
+%%% `bundler-credit-confirmations' deep (default 3). Payment is AR only, the
+%%% currency bundles are paid in. A transfer credits its amount less
+%%% `bundler-fee-percent' (default 0), which the operator keeps: the fee is
+%%% taken once, at deposit, as Turbo takes its own. A balance is charged at admission
 %%% with the item's share of a 256 KiB chunk at the current price
 %%% (bundled bytes x chunk price / 262144, rounded up). An item its signer
 %%% cannot pay for is refused 402, as an unfunded bundler is, and the
 %%% sender's uploader goes to its next target (Turbo). A share by bytes is
 %%% the item's real cost: the dispatch timer posts a bundle whether or not
 %%% the item comes, so the floor of an under-filled bundle is the operator's
-%%% and no sender can raise it. The `spend' key reports each signer's
+%%% and no sender can raise it; the fee pays for it. The `spend' key reports
+%%% the fee, the total the bundler owes in balances, and each signer's
 %%% balance and its bytes for the day.
 %%%
 %%% A bundle's records (each item's row, the bundle's status and times) are
@@ -97,29 +102,23 @@ item(_Base, Req, Opts) ->
             {ok, SubjectKey} -> hb_maps:get(SubjectKey, Req, Req, Opts);
             error -> Req
         end,
-    case verify_message(ItemToProcess, Opts) of
-        {ok, Item} ->
-            case accepts(Item, Opts) of
-                true -> admit(Item, Req, Opts);
-                false ->
+    case funded(ItemToProcess, Opts) of
+        {false, Signer} -> unpaid(Signer, 0, 1, Opts);
+        true ->
+            case verify_message(ItemToProcess, Opts) of
+                {ok, Item} -> admit(Item, Req, Opts);
+                {error, Reason} ->
                     {error, #{
-                        <<"status">> => 403,
-                        <<"error">> => <<"bundler-closed">>,
-                        <<"details">> =>
-                            <<"This node bundles only for the signers it names.">>
+                        <<"status">> => 400,
+                        <<"error">> => <<"invalid-item">>,
+                        <<"details">> => error_to_bin(Reason)
                     }}
-            end;
-        {error, Reason} ->
-            {error, #{
-                <<"status">> => 400,
-                <<"error">> => <<"invalid-item">>,
-                <<"details">> => error_to_bin(Reason)
-            }}
+            end
     end.
 
 %% @doc Queue a signed ANS-104 item from inside the node, paid by the wallet
 %% in `Opts': the scheduler uploader's archive windows and spawns. Not a
-%% device key, so no request reaches it, and `bundler-accept' does not apply.
+%% device key, so no request reaches it. Its signer pays as any other does.
 queue_local(Msg, Opts) ->
     case verify_message(Msg, Opts) of
         {ok, Item} -> admit(Item, #{}, Opts);
@@ -135,18 +134,38 @@ queue_local(Msg, Opts) ->
 %% `queued', `{posted, PostedAt}', `{complete, SeededAt}' or `not_found'. Not a key.
 item_state(ItemID, Opts) -> dev_bundler_cache:item_state(ItemID, Opts).
 
-%% @doc Whether an item posted over HTTP is one this node pays to bundle: its
-%% signer is on `bundler-accept', or that is `anyone'.
-accepts(Item, Opts) ->
-    case hb_opts:get(bundler_accept, [], Opts) of
-        <<"anyone">> -> true;
-        Accept ->
-            Listed = addresses(hb_util:list_option(Accept, Opts)),
-            lists:any(
-                fun(Signer) -> lists:member(Signer, Listed) end,
-                addresses(hb_message:signers(Item, Opts))
-            )
+%% Whether an item posted over HTTP may be checked at all: the signer it
+%% claims has a balance (or the node takes `anyone'). Asked before the
+%% signature is verified, so a stranger with nothing paid in costs one store
+%% read. A forged claim on a funded signer goes on to fail verification, and
+%% an item that claims no signer goes on to be refused as unsigned.
+funded(Item, Opts) ->
+    case anyone(Opts) orelse addresses(hb_message:signers(Item, Opts)) of
+        true -> true;
+        [] -> true;
+        [Signer | _] ->
+            case dev_bundler_cache:balance(Signer, Opts) > 0 of
+                true -> true;
+                false -> {false, Signer}
+            end
     end.
+
+anyone(Opts) -> hb_opts:get(bundler_accept, <<"funded">>, Opts) =:= <<"anyone">>.
+
+%% A 402 that tells the sender how to pay.
+unpaid(Signer, Balance, Price, Opts) ->
+    {error, #{
+        <<"status">> => 402,
+        <<"error">> => <<"bundler-balance-too-low">>,
+        <<"details">> =>
+            <<"The bundler balance of ", Signer/binary, " is ",
+                (integer_to_binary(Balance))/binary,
+                " winston; this item costs ",
+                (integer_to_binary(Price))/binary,
+                ". Fund it with an Arweave transfer to ",
+                (wallet_address(Opts))/binary,
+                " tagged Bundler-Credit: ", Signer/binary, ".">>
+    }}.
 
 %% The Arweave addresses of committers, in any form (`hb_committer:address/1':
 %% an address, `did:ar:' or a `uri-did-ar-' label); others name none.
@@ -175,19 +194,7 @@ admit(Item, Req, Opts) ->
             Signer = signer(Item, Opts),
             case charge(Signer, BundledSize, Opts) of
                 ok -> queue_verified(Item, ItemID, BundledSize, Req, Opts);
-                {unpaid, Balance, Price} ->
-                    {error, #{
-                        <<"status">> => 402,
-                        <<"error">> => <<"bundler-balance-too-low">>,
-                        <<"details">> =>
-                            <<"The bundler balance of ", Signer/binary, " is ",
-                                (integer_to_binary(Balance))/binary,
-                                " winston; this item costs ",
-                                (integer_to_binary(Price))/binary,
-                                ". Fund it with an Arweave transfer to ",
-                                (wallet_address(Opts))/binary,
-                                " tagged Bundler-Credit: ", Signer/binary, ".">>
-                    }};
+                {unpaid, Balance, Price} -> unpaid(Signer, Balance, Price, Opts);
                 {error, Reason} ->
                     {error, #{
                         <<"status">> => 503,
@@ -244,7 +251,7 @@ chunk_price(Opts) ->
 %% an item at a time, so concurrent posts cannot spend one balance twice; it
 %% is not the bundler server, so a post never waits behind a dispatch.
 charge(Signer, Size, Opts) ->
-    case hb_opts:get(bundler_accept, [], Opts) =:= <<"anyone">> orelse chunk_price(Opts) of
+    case anyone(Opts) orelse chunk_price(Opts) of
         true -> ok;
         {error, Reason} -> {error, Reason};
         {ok, ChunkPrice} -> ledger(Opts, {charge, Signer, Size, price(Size, ChunkPrice)})
@@ -291,7 +298,8 @@ wallet_address(Opts) ->
     hb_util:human_id(ar_wallet:to_address(
         hb_opts:get(priv_wallet, hb:wallet(), server_opts(Opts)))).
 
-%% @doc The bundler's ledger: the wallet credits go to, and per signer its
+%% @doc The bundler's ledger: the wallet credits go to, the fee a deposit
+%% pays, what the bundler owes in balances (winston), and per signer its
 %% balance in winston and the bytes it was charged for today (or on `day',
 %% `YYYY-MM-DD'). Read-only. `signers' is JSON text: a nested list would be
 %% answered as a link to it, and a map by address would lose the address's
@@ -305,6 +313,8 @@ spend(_Base, Req, Opts) ->
              <<"bytes">> => maps:get(S, Bytes, 0) }
         || S <- lists:usort(maps:keys(Bytes) ++ maps:keys(Balances)) ],
     {ok, #{ <<"day">> => Day, <<"wallet">> => wallet_address(Opts),
+            <<"fee-percent">> => fee_percent(Opts),
+            <<"owed">> => lists:sum(maps:values(Balances)),
             <<"signers">> => hb_json:encode(Rows) }}.
 
 
@@ -534,10 +544,22 @@ credit_transfers(Opts) ->
     {ok, {{_, 200, _}, _, H}} = hb_http_gate:httpc_request(get,
         {Gateway ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}], Opts),
     Height = binary_to_integer(string:trim(H)),
+    Fee = fee_percent(Opts),
     Credits = credits(transfers(Gateway, wallet_address(Opts), null, Opts), Height, Depth),
-    Done = [ R || {ID, Signer, W} <- Credits, R <- [credit(ID, Signer, W, Opts)], R =:= ok ],
+    Done = [ R || {ID, Signer, W} <- Credits, R <- [credit(ID, Signer, net(W, Fee), Opts)], R =:= ok ],
     Done =/= [] andalso ?event(bundler_short, {bundler_credited, length(Done)}),
     ok.
+
+%% @doc The share of a deposit the operator keeps, in whole percent: 0 up to
+%% 99. Any other value raises, so no transfer is credited until it is fixed.
+fee_percent(Opts) ->
+    case hb_util:int(hb_opts:get(bundler_fee_percent, 0, Opts)) of
+        Fee when Fee >= 0, Fee < 100 -> Fee
+    end.
+
+%% @doc What a deposit of `Winston' credits after a fee of `Fee' percent,
+%% rounded down.
+net(Winston, Fee) -> Winston * (100 - Fee) div 100.
 
 %% Every transfer to the wallet: a gateway filters tags only by name and value,
 %% so the tag is matched here (`credits/3').
@@ -1139,7 +1161,7 @@ credits_test() ->
     ],
     ?assertEqual([{<<"ok">>, S, 1000}], credits(Edges, 100, 3)).
 
-%% @doc `queue_local' skips `bundler-accept': it must never be a key a
+%% @doc `queue_local' takes items from inside the node: it must never be a key a
 %% request can reach. Only `tx' and `item' are.
 local_queue_is_not_a_key_test() ->
     Find = fun(Key) -> hb_device:find_exported_function(#{}, ?MODULE, Key, 3, #{}) end,
@@ -1147,47 +1169,55 @@ local_queue_is_not_a_key_test() ->
     ?assertEqual(not_found, Find(<<"queue_local">>)),
     ?assertEqual(not_found, Find(<<"item_state">>)).
 
-%% @doc A node that names no signer takes no item over HTTP, and caches
-%% nothing for it; a named signer's item is taken.
-closed_by_default_test_parallel() ->
+%% @doc A deposit credits its amount less the fee, rounded down; a fee
+%% outside 0-99 credits nothing.
+fee_test() ->
+    ?assertEqual(700, net(1000, 30)),
+    ?assertEqual(1000, net(1000, 0)),
+    ?assertEqual(6, net(9, 30)),
+    ?assertEqual(30, fee_percent(#{ <<"bundler-fee-percent">> => <<"30">> })),
+    ?assertEqual(0, fee_percent(#{})),
+    ?assertError(_, fee_percent(#{ <<"bundler-fee-percent">> => 100 })),
+    ?assertError(_, fee_percent(#{ <<"bundler-fee-percent">> => -1 })).
+
+%% @doc The endpoint is open to anyone who paid: a stranger with no balance
+%% is refused 402 with nothing cached, before its signature is checked; once
+%% funded, its items are taken; a forged item on a funded signer is refused.
+open_to_funded_test_parallel() ->
     {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
         price => {200, <<"12345">>},
         tx_anchor => {200, hb_util:encode(rand:bytes(32))}
     }),
     try
-        Closed = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+        Opts = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
             <<"priv-wallet">> => ar_wallet:new(),
             <<"store">> => hb_test_utils:test_store()
         },
-        ClosedNode = hb_http_server:start_node(Closed),
-        Stranger = new_data_item(1, 100),
-        ?assertMatch({error, #{ <<"status">> := 403 }},
-            post_data_item(ClosedNode, Stranger, #{})),
-        ?assertEqual([], dev_bundler_cache:list_item_ids(Closed)),
+        Node = hb_http_server:start_node(Opts),
         Wallet = ar_wallet:new(),
-        Listed = Closed#{
-            <<"priv-wallet">> => ar_wallet:new(),
-            <<"store">> => hb_test_utils:test_store(),
-            <<"bundler-accept">> => [hb_util:human_id(ar_wallet:to_address(Wallet))]
-        },
-        ListedNode = hb_http_server:start_node(Listed),
-        % Named but unfunded: refused 402, nothing cached.
+        Address = hb_util:human_id(ar_wallet:to_address(Wallet)),
         ?assertMatch({error, #{ <<"status">> := 402 }},
-            post_data_item(ListedNode, new_data_item(2, 100, Wallet), #{})),
-        ok = credit(<<"transfer">>, hb_util:human_id(ar_wallet:to_address(Wallet)),
-            1_000_000_000, Listed),
-        ?assertMatch({ok, _},
-            post_data_item(ListedNode, new_data_item(2, 100, Wallet), #{})),
-        ?assertMatch({error, #{ <<"status">> := 403 }},
-            post_data_item(ListedNode, new_data_item(3, 100), #{})),
+            post_data_item(Node, new_data_item(1, 100, Wallet), #{})),
+        % Unfunded and forged: 402 all the same, the signature never checked.
+        Forged = (new_data_item(2, 100, Wallet))#tx{ data = <<"changed">> },
+        ?assertMatch({error, #{ <<"status">> := 402 }}, post_data_item(Node, Forged, #{})),
+        ?assertEqual([], dev_bundler_cache:list_item_ids(Opts)),
+        ok = credit(<<"transfer">>, Address, 1_000_000_000, Opts),
+        ?assertMatch({ok, _}, post_data_item(Node, new_data_item(3, 100, Wallet), #{})),
+        ?assertMatch({error, #{ <<"status">> := 400 }}, post_data_item(Node, Forged, #{})),
+        % Another stranger is still refused.
+        ?assertMatch({error, #{ <<"status">> := 402 }},
+            post_data_item(Node, new_data_item(4, 100), #{})),
+        {ok, Spend} = spend(#{}, #{}, Opts),
+        ?assertEqual(0, maps:get(<<"fee-percent">>, Spend)),
+        ?assert(maps:get(<<"owed">>, Spend) < 1_000_000_000),
         ok
     after
         stop_test_servers(ServerHandle)
     end.
 
-%% @doc The node's own subsystems queue in process, whoever `bundler-accept'
-%% names, paid from the item signer's balance, and the item is bundled and
-%% posted.
+%% @doc The node's own subsystems queue in process, paid from the item
+%% signer's balance, and the item is bundled and posted.
 queue_local_test_parallel() ->
     {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
         price => {200, <<"12345">>},
