@@ -108,10 +108,6 @@
 %%% proxy's address in `http-trusted-proxies': a request from a listed address
 %%% takes the caller's address from its `x-real-ip' header.
 -module(hb_http_server).
-%% Signatures over view reads, by signer, codec, path, slot and value
-%% (`view_signature/3').
--define(VIEW_SIGNATURES, hb_http_view_signatures).
--define(VIEW_SIGNATURES_MAX, 50000).
 -export([start/0, start/1, start_application/0, allowed_methods/2, init/2]).
 -export([set_opts/1, set_opts/2, get_opts/0, get_opts/1, with_node_committer/1]).
 -export([update_opts/2, set_default_opts/1, set_proc_server_id/1]).
@@ -1210,18 +1206,7 @@ signed_view_read(_Msg, _Opts) ->
 %% path and the slot it was read at, committed by the node's key.
 sign_view_result(none, _Codec, Msg, _Opts) -> Msg;
 sign_view_result(Read, <<"httpsig@1.0">>, Msg, Opts) ->
-    Unsigned = maps:merge(Msg, Read),
-    Public = hb_private:reset(Unsigned),
-    Commitments =
-        view_signature(
-            {<<"httpsig@1.0">>, Read, crypto:hash(sha256, term_to_binary(Public, [deterministic]))},
-            fun() ->
-                maps:get(<<"commitments">>,
-                    hb_message:commit(Unsigned, Opts, <<"httpsig@1.0">>))
-            end,
-            Opts
-        ),
-    Unsigned#{ <<"commitments">> => Commitments };
+    hb_message:commit(maps:merge(Msg, Read), Opts, <<"httpsig@1.0">>);
 sign_view_result(_Read, _Codec, Msg, _Opts) -> Msg.
 
 %% @doc Sign a view read sent in any other codec, whose body a client parses as
@@ -1230,65 +1215,22 @@ sign_view_result(_Read, _Codec, Msg, _Opts) -> Msg.
 %% the slot -- is added to the reply as `httpsig@1.0' headers.
 attest_view_read(none, _Codec, Encoded, _Opts) -> Encoded;
 attest_view_read(_Read, <<"httpsig@1.0">>, Encoded, _Opts) -> Encoded;
-attest_view_read(Read, Codec, {Status, Headers, Body}, Opts) ->
+attest_view_read(Read, _Codec, {Status, Headers, Body}, Opts) ->
     Digest = base64:encode(crypto:hash(sha256, Body)),
-    Attestation =
-        view_signature(
-            {Codec, Read, Digest},
-            fun() ->
-                Signed =
-                    hb_message:commit(
-                        Read#{ <<"body-digest">> => <<"sha-256=:", Digest/binary, ":">> },
-                        Opts,
-                        <<"httpsig@1.0">>
-                    ),
-                maps:without([<<"body">>],
-                    hb_message:convert(
-                        Signed,
-                        <<"httpsig@1.0">>,
-                        <<"structured@1.0">>,
-                        maps:without(?NODE_KEY_OPTS, Opts)
-                    ))
-            end,
-            Opts
+    Signed =
+        hb_message:commit(
+            Read#{ <<"body-digest">> => <<"sha-256=:", Digest/binary, ":">> },
+            Opts,
+            <<"httpsig@1.0">>
         ),
-    {Status, maps:merge(Headers, Attestation), Body}.
-
-%% @doc The node's signature over a view read, made once per signer, path,
-%% slot and value: an RSA-4096 signature is ~6 ms of CPU (i7-6700), most of a
-%% signed read's cost once the read itself comes from the view, and clients
-%% poll the same key many times between the slots that change it. The signed
-%% statement is identical either way. The table is emptied when it reaches
-%% `?VIEW_SIGNATURES_MAX' entries.
-view_signature(Key, Sign, Opts) ->
-    Tab = view_signatures(),
-    Full = {hb_opts:committer(Opts), Key},
-    case ets:lookup(Tab, Full) of
-        [{_, Signature}] -> Signature;
-        [] ->
-            Signature = Sign(),
-            ets:info(Tab, size) >= ?VIEW_SIGNATURES_MAX andalso ets:delete_all_objects(Tab),
-            ets:insert(Tab, {Full, Signature}),
-            Signature
-    end.
-
-%% The table is owned by a process that never exits.
-view_signatures() ->
-    case ets:whereis(?VIEW_SIGNATURES) of
-        undefined ->
-            Self = self(),
-            Ref = make_ref(),
-            spawn(fun() ->
-                try ets:new(?VIEW_SIGNATURES, [named_table, public, set,
-                        {read_concurrency, true}, {write_concurrency, true}]) of
-                    _ -> Self ! Ref, receive never -> ok end
-                catch error:badarg -> Self ! Ref
-                end
-            end),
-            receive Ref -> ok end,
-            ets:whereis(?VIEW_SIGNATURES);
-        Tab -> Tab
-    end.
+    Attestation =
+        hb_message:convert(
+            Signed,
+            <<"httpsig@1.0">>,
+            <<"structured@1.0">>,
+            maps:without(?NODE_KEY_OPTS, Opts)
+        ),
+    {Status, maps:merge(Headers, maps:without([<<"body">>], Attestation)), Body}.
 
 %% @doc `POST /<pid>~process@1.0/schedule' straight to the process's running
 %% scheduler server (`dev_scheduler:direct/3'), without resolving
@@ -1852,10 +1794,45 @@ is_cors_key(<<"access-control-", _/binary>>) -> true;
 is_cors_key(_) -> false.
 
 %% @doc Generate the headers and body for a HTTP response message.
+%% A signed view read's reply is the same bytes for every reader of its path
+%% at its slot in the same encoding, so it is made once (`hb_signed_reads'),
+%% except a browser's HTML index of it, which runs on the request.
 encode_reply(Status, TABMReq, RawMessage, Opts) ->
     {Codec, ContentType} = accept_to_codec(TABMReq, RawMessage, Opts),
     SignOpts = accept_signature(TABMReq, Opts),
-    ViewRead = signed_view_read(RawMessage, SignOpts),
+    AcceptBundle =
+        hb_util:bool(
+            hb_maps:get(<<"accept-bundle">>, TABMReq, false, Opts)
+        ),
+    Encode =
+        fun(ViewRead) ->
+            encode_reply(Status, TABMReq, RawMessage, Codec, ContentType,
+                AcceptBundle, ViewRead, SignOpts, Opts)
+        end,
+    case signed_view_read(RawMessage, SignOpts) of
+        #{ <<"read-path">> := <<"/", ProcID:43/binary, _/binary>> = Path,
+                <<"read-slot">> := Slot } = ViewRead ->
+            Index =
+                Codec == <<"httpsig@1.0">> andalso not AcceptBundle andalso
+                    prefers_html(TABMReq, Opts) andalso
+                    hb_opts:get(generate_index, true, Opts) == true,
+            case Index of
+                true -> Encode(ViewRead);
+                false ->
+                    hb_signed_reads:reply(
+                        ProcID,
+                        {hb_opts:committer(SignOpts), Path, Status, Codec,
+                            ContentType, AcceptBundle},
+                        binary_to_integer(Slot),
+                        fun() -> Encode(ViewRead) end,
+                        SignOpts
+                    )
+            end;
+        ViewRead -> Encode(ViewRead)
+    end.
+
+encode_reply(Status, TABMReq, RawMessage, Codec, ContentType, AcceptBundle,
+        ViewRead, SignOpts, Opts) ->
     Message =
         maybe_sign(
             sign_view_result(ViewRead, Codec, RawMessage, SignOpts),
@@ -1866,10 +1843,6 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
     % converted to the target wire codec, if paranoid mode enables http_result.
     hb_message:paranoid_verify(http_result, Message, Opts),
     ?event_debug(debug_http, {encoding_reply, {codec, Codec}, {message, Message}}),
-    AcceptBundle =
-        hb_util:bool(
-            hb_maps:get(<<"accept-bundle">>, TABMReq, false, Opts)
-        ),
     ?event_debug(debug_http,
         {encoding_reply,
             {status, Status},
@@ -2962,6 +2935,58 @@ signed_view_read_reply_test() ->
     % Without `force-signed' the same result carries no node signature.
     {200, UHeaders, _} = encode_reply(200, #{}, Msg, Opts#{ <<"force-signed">> => false }),
     ?assertEqual(nomatch, binary:match(maps:get(<<"signature-input">>, UHeaders), Signer)).
+
+%% @doc A kept signed reply is the bytes the first reader was sent; an
+%% uncached one differs only in its (randomly salted) signature and the
+%% label derived from it. A read made
+%% after the process publishes a newer slot is signed anew, and each encoding
+%% is its own reply.
+signed_read_cache_test() ->
+    Wallet = ar_wallet:new(),
+    Opts = #{ <<"force-signed">> => true, <<"priv-wallet">> => Wallet,
+        <<"process-now-from-cache">> => true },
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Path = <<"/", P/binary, "~process@1.0/now/count">>,
+    Get = #{ <<"method">> => <<"GET">> },
+    JSON = #{ <<"accept">> => <<"application/json">> },
+    Read =
+        fun(Accept, O) ->
+            {ok, Msg} = view_read(Path, Get, Opts),
+            encode_reply(200, Accept, Msg, O)
+        end,
+    ok = hb_process_view:update(P, 3, #{ <<"count">> => #{ <<"n">> => 3 }, <<"at-slot">> => 3 }, full, Opts),
+    {200, H1, B1} = Cold = Read(JSON, Opts),
+    ?assertEqual(Cold, Read(JSON, Opts)),
+    {200, HU, BU} = Read(JSON, Opts#{ <<"signed-read-cache-bytes">> => 0 }),
+    ?assertEqual(B1, BU),
+    % The commitment's label (in `signature-input') is derived from the
+    % signature, so it differs with it.
+    Unsigned = fun(H) -> maps:without([<<"signature">>, <<"signature-input">>], H) end,
+    ?assertEqual(Unsigned(H1), Unsigned(HU)),
+    ?assertNotEqual(maps:get(<<"signature">>, H1), maps:get(<<"signature">>, HU)),
+    Verify =
+        fun(H) ->
+            hb_message:verify(
+                hb_message:convert(
+                    maps:with([<<"signature">>, <<"signature-input">>, <<"body-digest">>,
+                        <<"read-path">>, <<"read-slot">>], H),
+                    <<"structured@1.0">>, <<"httpsig@1.0">>, Opts),
+                all, Opts)
+        end,
+    ?assert(Verify(H1)),
+    ?assert(Verify(HU)),
+    % httpsig is a reply of its own, kept too.
+    {200, _, _} = Sig = Read(#{}, Opts),
+    ?assertEqual(Sig, Read(#{}, Opts)),
+    ?assertNotEqual(Cold, Sig),
+    % The process moves on: the next read states and signs the new slot.
+    ok = hb_process_view:update(P, 4, #{ <<"count">> => #{ <<"n">> => 4 }, <<"at-slot">> => 4 },
+        [#{ <<"path">> => <<"/count">>, <<"value">> => #{ <<"n">> => 4 } }], Opts),
+    {200, H4, B4} = Read(JSON, Opts),
+    ?assertEqual(<<"4">>, maps:get(<<"read-slot">>, H4)),
+    ?assertNotEqual(B1, B4),
+    ?assert(Verify(H4)),
+    hb_process_view:forget(P).
 
 %% @doc A signed GET of a published key is answered from the view, with its
 %% slot; an unsigned one as before, and a POST never.
