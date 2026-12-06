@@ -16,12 +16,22 @@
 opts(Opts) ->
     Opts#{
         <<"store">> =>
-            hb_opts:get(
-                scheduler_store,
-                hb_opts:get(store, no_viable_store, Opts),
-                Opts
-            )
+            case hb_opts:get(scheduler_store, undefined, Opts) of
+                undefined -> unrouted_store(Opts);
+                Store -> Store
+            end
     }.
+
+%% @doc The node's store, for a node with no scheduler store. An
+%% `irreplaceable-store' becomes the scheduler's store when the node starts
+%% (`node-services@1.0', the `start' hook). Configured but never started,
+%% every assignment would land in the node's store, where retention may prune
+%% it: refuse instead.
+unrouted_store(Opts) ->
+    case hb_opts:get(<<"irreplaceable-store">>, undefined, Opts) of
+        undefined -> hb_opts:get(store, no_viable_store, Opts);
+        _ -> throw({irreplaceable_store_not_started, <<"node-services@1.0">>})
+    end.
 
 %% @doc Cache an assignment under the process whose schedule was requested.
 %% The assignment's own process field cannot select the cache namespace.

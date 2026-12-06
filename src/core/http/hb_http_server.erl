@@ -369,97 +369,6 @@ print_greeter(Config, PrivWallet) ->
         ]
     ).
 
-%% @doc A node with a durable delivery store delivers the outbox of every
-%% process it schedules itself, and answers a push with receipts
-%% (`lib_process_delivery'). It says so at `/~meta@1.0/info/outbox-delivery',
-%% which clients read to decide whether a push is a delivery or a wait.
-%% The test is `lib_process_cache:delivery_store/1''s: a writable LMDB store.
-advertise_delivery(NodeMsg) ->
-    Stores =
-        case hb_opts:get(<<"store">>, [], NodeMsg) of
-            M when is_map(M) -> [M];
-            L when is_list(L) -> L;
-            _ -> []
-        end,
-    Durable =
-        [ S || S = #{ <<"store-module">> := hb_store_lmdb } <- hb_store:normalize_stores(Stores),
-               not is_map_key(<<"access">>, S),
-               maps:get(<<"read-only">>, S, false) =/= true ],
-    case Durable of
-        [] -> NodeMsg;
-        _ -> NodeMsg#{ <<"outbox-delivery">> => <<"durable">> }
-    end.
-
-%% @doc Once the node is up, start a deliverer for every process it schedules
-%% that is owed an outbox delivery from before the restart
-%% (`process@1.0/deliveries'). It runs in the background and never fails the
-%% start.
-start_delivery_sweep(NodeMsg) ->
-    spawn(fun() ->
-        timer:sleep(1000),
-        try
-            hb_ao:raw(
-                <<"process@1.0">>,
-                #{},
-                #{ <<"path">> => <<"deliveries">> },
-                NodeMsg#{ <<"process-delivery-sweep">> => true }
-            )
-        catch Class:Reason ->
-            ?event(warning, {delivery_sweep_failed, {class, Class}, {reason, Reason}})
-        end
-    end).
-
-%% @doc Once the node is up, start the server and uploader of every process
-%% that joined the fingerprinted set and is owed a window
-%% (`scheduler@1.0/fingerprints'): a restart between a durable mark and its
-%% wake must not leave the process's verifiers waiting. In the background,
-%% never failing the start.
-start_fingerprint_sweep(NodeMsg) ->
-    spawn(fun() ->
-        timer:sleep(1000),
-        try
-            hb_ao:raw(
-                <<"scheduler@1.0">>,
-                #{},
-                #{ <<"path">> => <<"fingerprints">> },
-                NodeMsg#{ <<"scheduler-fingerprint-sweep">> => true }
-            )
-        catch Class:Reason ->
-            ?event(warning, {fingerprint_sweep_failed, {class, Class}, {reason, Reason}})
-        end
-    end).
-
-%% @doc Keep the node's Arweave index at the confirmed tip in the background,
-%% and every process in `arweave-scheduler-follow-processes' computed to its
-%% head (`arweave-scheduler@1.0/follow').
-%% Without it the index advances only when something reads a schedule, one sync
-%% budget per read, so a node nobody happens to query falls hours behind and its
-%% `/now' serves an old state. Runs only when an anchor is pinned. It goes
-%% through the device, as the sweep does, because preloaded device modules are
-%% not loaded yet when the node starts.
-start_arweave_follow(NodeMsg) ->
-    Interval = hb_util:int(
-        hb_opts:get(arweave_scheduler_follow_ms, 30000, NodeMsg)),
-    case hb_opts:get(arweave_scheduler_from_hash, not_found, NodeMsg) of
-        not_found -> ok;
-        _ when Interval =< 0 -> ok;
-        _ -> spawn(fun() -> arweave_follow(Interval, NodeMsg) end)
-    end.
-
-arweave_follow(Interval, NodeMsg) ->
-    timer:sleep(Interval),
-    try
-        hb_ao:raw(
-            <<"arweave-scheduler@1.0">>,
-            #{},
-            #{ <<"path">> => <<"follow">> },
-            NodeMsg
-        )
-    catch Class:Reason ->
-        ?event(warning, {arweave_follow_failed, {class, Class}, {reason, Reason}})
-    end,
-    arweave_follow(Interval, NodeMsg).
-
 %% @doc Trigger the creation of a new HTTP server node. Accepts a `NodeMsg'
 %% message, which is used to configure the server. This function executed the
 %% `start' hook on the node, giving it the opportunity to modify the `NodeMsg'
@@ -474,22 +383,7 @@ new_server(RawNodeMsg) ->
     HookMsg = #{ <<"body">> => RawNodeMsgWithDefaults },
     NodeMsg =
         case hb_hook:on(<<"start">>, HookMsg, RawNodeMsgWithDefaults) of
-            {ok, #{ <<"body">> := NodeMsgAfterHook }} ->
-                % With an `irreplaceable-store', start it, make it the
-                % scheduler's store and add it (read-only) to the node's
-                % store list. Unchanged otherwise.
-                % Then start store retention, if it is on.
-                % Store modules as atoms, whatever the config format gave.
-                NodeMsgIrr =
-                    advertise_delivery(
-                        hb_store_irreplaceable:node_message(
-                            hb_store:normalize_opts(NodeMsgAfterHook))),
-                _ = hb_store_retention:maybe_start(NodeMsgIrr),
-                _ = hb_store_cold:maybe_start(NodeMsgIrr),
-                _ = start_delivery_sweep(NodeMsgIrr),
-                _ = start_fingerprint_sweep(NodeMsgIrr),
-                _ = start_arweave_follow(NodeMsgIrr),
-                NodeMsgIrr;
+            {ok, #{ <<"body">> := NodeMsgAfterHook }} -> NodeMsgAfterHook;
             Unexpected ->
                 ?event(http,
                     {failed_to_start_server,

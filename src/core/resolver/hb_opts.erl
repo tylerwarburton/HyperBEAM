@@ -588,6 +588,9 @@ raw_default_message() ->
             <<"routes">> => []
         },
         <<"on">> => #{
+            % The node's own background services, each off unless its own
+            % options turn it on (`node-services@1.0').
+            <<"start">> => #{ <<"device">> => <<"node-services@1.0">> },
             <<"cache-write">> =>
                 #{ <<"device">> => <<"match@1.0">>, <<"path">> => <<"index">>,
                     <<"match-paths">> => #{
