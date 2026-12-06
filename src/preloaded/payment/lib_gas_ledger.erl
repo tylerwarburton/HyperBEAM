@@ -34,6 +34,10 @@
 %% How often dirty rows are written to the store, and the desk is read.
 -define(FLUSH_MS, 1000).
 -define(TICK_MS, 2000).
+%% A tick's work (reading the desk, applying matches) runs in its own process,
+%% and one that has not finished by then is killed: the owner itself never
+%% waits on a read, so flushing rows to the store never stops behind one.
+-define(TICK_DEADLINE_MS, 60000).
 %% Usage rows older than this many hours are dropped.
 -define(USAGE_HOURS, 25).
 %% The most rows written to the store in one batch.
@@ -42,9 +46,10 @@
 %%% Instances
 
 %% @doc Return the instance for the node, starting it if needed. `OnTick' is
-%% called by the owner as `OnTick(Instance, Opts)' once before the instance is
-%% returned for the first time, and then every two seconds. `Durable(Key)'
-%% says whether a row is written to the store.
+%% called as `OnTick(Instance, Opts)' once before the instance is returned for
+%% the first time, and then every two seconds, in a worker of the owner's (one
+%% at a time, killed after `gas_tick_deadline_ms', default 60 s).
+%% `Durable(Key)' says whether a row is written to the store.
 instance(Opts, OnTick, Durable) ->
     Name = name(Opts),
     case persistent_term:get({gas_ledger, Name}, undefined) of
@@ -114,7 +119,7 @@ spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
                 Loaded = load(I, Opts),
                 ?event(gas_ledger, {loaded, {name, Name}, {rows, Loaded}}),
                 persistent_term:put({gas_ledger, Name}, I),
-                catch OnTick(I, Opts),
+                first_tick(I, Opts, OnTick),
                 Caller ! {Ref, I},
                 erlang:send_after(?FLUSH_MS, self(), flush),
                 erlang:send_after(?TICK_MS, self(), tick),
@@ -130,30 +135,87 @@ spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
             erlang:error({gas_ledger_start_failed, Reason})
     end.
 
-loop(I, Opts, OnTick) ->
+loop(I, Opts, OnTick) -> loop(I, Opts, OnTick, idle).
+
+%% `Tick' is `idle' or the running worker: `{Pid, Mon, Started, Waiters,
+%% Next}'. `Waiters' are the `tick/1' callers it answers; `Next' are callers
+%% that asked while it ran, and get a tick that starts after they asked.
+loop(I, Opts, OnTick, Tick) ->
     receive
         flush ->
             catch do_flush(I, Opts),
             erlang:send_after(?FLUSH_MS, self(), flush),
-            loop(I, Opts, OnTick);
+            loop(I, Opts, OnTick, Tick);
         tick ->
-            catch OnTick(I, Opts),
-            catch prune_usage(I),
             erlang:send_after(?TICK_MS, self(), tick),
-            loop(I, Opts, OnTick);
+            loop(I, Opts, OnTick, tick_due(I, Opts, OnTick, Tick, []));
         {call, From, Ref, flush} ->
             From ! {Ref, catch do_flush(I, Opts)},
-            loop(I, Opts, OnTick);
+            loop(I, Opts, OnTick, Tick);
         {call, From, Ref, tick} ->
-            From ! {Ref, catch OnTick(I, Opts)},
-            catch prune_usage(I),
-            loop(I, Opts, OnTick);
+            loop(I, Opts, OnTick, tick_due(I, Opts, OnTick, Tick, [{From, Ref}]));
+        {'DOWN', Mon, process, _Pid, Reason} when is_tuple(Tick), element(2, Tick) =:= Mon ->
+            {_, _, _, Waiters, Next} = Tick,
+            Res =
+                case Reason of
+                    {tick_done, R} -> R;
+                    killed -> {error, tick_timeout};
+                    Other -> {error, Other}
+                end,
+            [From ! {Ref, Res} || {From, Ref} <- Waiters],
+            loop(I, Opts, OnTick,
+                case Next of
+                    [] -> idle;
+                    _ -> start_tick(I, Opts, OnTick, Next)
+                end);
         {call, From, Ref, stop} ->
+            is_tuple(Tick) andalso exit(element(1, Tick), kill),
             persistent_term:erase({gas_ledger, maps:get(name, I)}),
             From ! {Ref, ok};
         _ ->
-            loop(I, Opts, OnTick)
+            loop(I, Opts, OnTick, Tick)
     end.
+
+%% A tick is due: start one, or queue `Callers' for the one after the running
+%% one. A worker past its deadline is killed; its 'DOWN' starts the next.
+tick_due(I, Opts, OnTick, idle, Callers) ->
+    start_tick(I, Opts, OnTick, Callers);
+tick_due(_I, Opts, _OnTick, {Pid, Mon, Started, Waiters, Next}, Callers) ->
+    Age = erlang:monotonic_time(millisecond) - Started,
+    Deadline = hb_opts:get(gas_tick_deadline_ms, ?TICK_DEADLINE_MS, Opts),
+    Age > Deadline andalso tick_timeout(Pid, Age),
+    {Pid, Mon, Started, Waiters, Next ++ Callers}.
+
+tick_timeout(Pid, Age) ->
+    ?event(warning,
+        {gas_ledger_tick_killed,
+            {age_ms, Age},
+            {stack, catch erlang:process_info(Pid, current_stacktrace)}}),
+    catch hb_prometheus:inc(counter, gas_tick_timeouts_total, [], 1),
+    exit(Pid, kill).
+
+%% The tick before the instance is first returned, under the same deadline:
+%% a read that hangs at start must not hold up the node's first gas check.
+first_tick(I, Opts, OnTick) ->
+    {Pid, Mon, Started, _, _} = start_tick(I, Opts, OnTick, []),
+    Deadline = hb_opts:get(gas_tick_deadline_ms, ?TICK_DEADLINE_MS, Opts),
+    receive
+        {'DOWN', Mon, process, Pid, _} -> ok
+    after Deadline ->
+        tick_timeout(Pid, erlang:monotonic_time(millisecond) - Started),
+        receive {'DOWN', Mon, process, Pid, _} -> ok end
+    end.
+
+start_tick(I, Opts, OnTick, Callers) ->
+    {Pid, Mon} =
+        spawn_monitor(
+            fun() ->
+                Res = (catch OnTick(I, Opts)),
+                catch prune_usage(I),
+                exit({tick_done, Res})
+            end
+        ),
+    {Pid, Mon, erlang:monotonic_time(millisecond), Callers, []}.
 
 call(#{ owner := Owner }, Msg) ->
     Ref = make_ref(),
@@ -433,6 +495,39 @@ cache_delete(#{ cache := Cache }, Key) ->
     ok.
 
 %%% Tests
+
+%% @doc A tick that never returns does not stop the owner: rows still flush to
+%% the store while it hangs, it is killed at its deadline, and the next tick
+%% runs. (2026-12-06: a desk read hung the owner on the live Paralith node for
+%% four hours; no deposit was credited and no row was flushed.)
+hung_tick_never_stops_the_owner_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Name = <<"hung-tick-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    Opts = #{ gas_node_name => Name, gas_store => Store, gas_tick_deadline_ms => 300 },
+    Test = self(),
+    OnTick =
+        fun(_I, _) ->
+            Test ! {ticked, self()},
+            case persistent_term:get({hung_tick, Name}, false) of
+                true -> receive never -> ok end;
+                false -> ok
+            end
+        end,
+    I = instance(Opts, OnTick, fun(_) -> true end),
+    receive {ticked, _} -> ok after 1000 -> error(no_first_tick) end,
+    persistent_term:put({hung_tick, Name}, true),
+    Hung = spawn(fun() -> Test ! {hung_result, tick(I)} end),
+    receive {ticked, _} -> ok after 5000 -> error(no_hung_tick) end,
+    true = add_upto(I, {real, spent, <<"a">>, <<"t">>}, 50, 100),
+    ?assertEqual(ok, flush(I)),
+    Reloaded = I#{ rows => ets:new(reloaded, [set, public]) },
+    ?assertEqual(1, load(Reloaded, Opts)),
+    ?assertEqual(50, get(Reloaded, {real, spent, <<"a">>, <<"t">>}, 0)),
+    receive {hung_result, R} -> ?assertEqual({error, tick_timeout}, R) after 10000 -> error({still_hung, Hung}) end,
+    persistent_term:put({hung_tick, Name}, false),
+    ?assertEqual(ok, tick(I)),
+    stop(Opts),
+    persistent_term:erase({hung_tick, Name}).
 
 %% @doc A flush whose write fails keeps its rows dirty, and the next flush
 %% writes them: a row is never lost because one write failed.
