@@ -2509,25 +2509,26 @@ parse_grant(Granter, G) ->
     end.
 
 %% @doc The desk's accounts, one map. A desk whose `deskinfo' names
-%% `buckets' publishes them in `accounts-0' .. `accounts-<buckets - 1>', and
-%% every bucket must read as a JSON object: an absent or unreadable one throws,
-%% so the last index stands rather than its accounts reading as no deposits.
-%% A desk from before buckets publishes one `accounts' key.
+%% `buckets' publishes them in `accounts-0' .. `accounts-<buckets - 1>'; a desk
+%% from before buckets publishes one `accounts' key. Every key read must be
+%% there as a JSON object: an absent or unreadable one throws, so the last
+%% index stands rather than its accounts reading as no deposits.
 desk_accounts(State, Opts) ->
     case field(<<"buckets">>, as_map(published(<<"deskinfo">>, State, Opts)), undefined) of
-        undefined -> as_map(published(<<"accounts">>, State, Opts));
+        undefined -> desk_rows(<<"accounts">>, State, Opts);
         Raw ->
             N = int(Raw),
             (N >= 1 andalso N =< ?DESK_BUCKETS_MAX) orelse throw({desk_buckets, Raw}),
             lists:foldl(
-                fun(B, Acc) -> maps:merge(Acc, desk_bucket(B, State, Opts)) end,
+                fun(B, Acc) ->
+                    maps:merge(Acc, desk_rows(<<"accounts-", (integer_to_binary(B))/binary>>, State, Opts))
+                end,
                 #{},
                 lists:seq(0, N - 1)
             )
     end.
 
-desk_bucket(B, State, Opts) ->
-    Key = <<"accounts-", (integer_to_binary(B))/binary>>,
+desk_rows(Key, State, Opts) ->
     Value =
         case hb_maps:get(Key, State, undefined, Opts) of
             Bin when is_binary(Bin) -> catch hb_json:decode(Bin);
@@ -2537,8 +2538,8 @@ desk_bucket(B, State, Opts) ->
     case Value of
         Decoded when is_map(Decoded) -> Decoded;
         _ ->
-            ?event(warning, {gas_desk_bucket_unreadable, {bucket, Key}}),
-            throw({desk_bucket_unreadable, Key})
+            ?event(warning, {gas_desk_accounts_unreadable, {key, Key}}),
+            throw({desk_accounts_unreadable, Key})
     end.
 
 %% @doc A published key of the desk, decoded from JSON if it is a string. An
@@ -3965,6 +3966,9 @@ desk_buckets_test() ->
     ?assertEqual(2 * ?PRICE, Dep(A)),
     ?assertEqual(502, length(lib_gas_ledger:desk_get(I, depositors, []))),
     ok = set_desk_buckets(Opts, Bigger, 64, none, #{}),
+    ?assertEqual(10 * ?PRICE, Dep(A)),
+    % Neither buckets in `deskinfo' nor an `accounts' key: refused the same way.
+    ok = set_desk_buckets(Opts, #{}, 64, none, #{ <<"deskinfo">> => hb_json:encode(#{}) }),
     ?assertEqual(10 * ?PRICE, Dep(A)).
 
 %% @doc (9) A delivery that leaves for another node is charged here, to its
