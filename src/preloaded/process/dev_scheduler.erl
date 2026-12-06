@@ -550,15 +550,16 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
                                 {redirect, Redirect},
                                 {msg, OnlyCommitted}
                             }),
-                            case departure(Req, Opts) of
-                                proxy ->
+                            case departure(ProcID, OnlyCommitted, Req, Opts) of
+                                true ->
                                     post_remote_schedule(
                                         ProcID,
                                         Redirect,
                                         OnlyCommitted,
                                         Opts
                                     );
-                                redirect -> {ok, Redirect}
+                                redirect -> {ok, Redirect};
+                                {error, Refusal} -> {error, Refusal}
                             end;
                         false -> {ok, Redirect}
                     end;
@@ -694,16 +695,20 @@ schedule_valid(ProcID, PID, Type, Req, Opts) ->
 schedule_hook(ProcID, Msg, SchedReq, Opts) ->
     lib_process:schedule_hook(ProcID, Msg, schedule_source(SchedReq, Opts), Opts).
 
-%% @doc An outbox delivery for a process another node schedules is never
-%% proxied: it is sent back (307), so that its deliverer signs into it the gas
-%% its chain forwards to that node (`lib_gas_chain:stamp/4') and posts it
-%% there itself, the node's `on/schedule' hook drawing exactly that as it
-%% leaves (`lib_process_delivery:post_signed/5'). Anything else is proxied,
-%% and is the remote scheduler's to charge.
-departure(SchedReq, Opts) ->
-    case schedule_source(SchedReq, Opts) of
-        #{ <<"source">> := <<"delivery">> } -> redirect;
-        _ -> proxy
+%% @doc An outbox delivery for a process another node schedules, with gas
+%% chains on (`gas_chain_mode'), is never proxied: it is sent back (307), so
+%% that its deliverer signs into it the gas its chain forwards to that node
+%% (`lib_gas_chain:stamp/4') and posts it there itself, the node's
+%% `on/schedule' hook drawing exactly that as it leaves
+%% (`lib_process_delivery:post_signed/5'). With chains off it is proxied and
+%% passes the hook here, marked `remote'. Anything else proxied is the remote
+%% scheduler's to charge.
+departure(ProcID, Msg, SchedReq, Opts) ->
+    case {schedule_source(SchedReq, Opts), hb_opts:get(gas_chain_mode, <<"off">>, Opts)} of
+        {#{ <<"source">> := <<"delivery">> }, Mode} when Mode =/= off, Mode =/= <<"off">> -> redirect;
+        {Source = #{ <<"source">> := <<"delivery">> }, _} ->
+            lib_process:schedule_hook(ProcID, Msg, Source#{ <<"remote">> => true }, Opts);
+        _ -> true
     end.
 
 %% @doc Where a message to schedule came from, as the node's own code paths
@@ -2401,10 +2406,12 @@ schedule_source_test() ->
     ),
     ?assertEqual(#{ <<"source">> => <<"local">> }, schedule_source(#{}, #{})).
 
-%% @doc An outbox delivery to a process on another scheduler is never proxied,
-%% even when following redirects: the deliverer is given the location, signs
-%% into the push the gas it forwards there, and its post there passes the
-%% hook (`lib_process_delivery'). Nothing is charged or sent here.
+%% @doc An outbox delivery to a process on another scheduler passes the hook
+%% here, marked `remote', before this node proxies it, and is not sent when
+%% refused. Without following redirects the deliverer is given the location,
+%% and its post there passes the hook (`lib_process_delivery'). With gas
+%% chains on it is never proxied: the deliverer is given the location, to sign
+%% into the push the gas it forwards there.
 departing_delivery_hook_test_parallel() ->
     start(),
     RandAddr = hb_util:human_id(crypto:strong_rand_bytes(32)),
@@ -2433,10 +2440,17 @@ departing_delivery_hook_test_parallel() ->
             <<"scheduler-follow-hints">> => true,
             <<"scheduler-follow-redirects">> => true
         },
-    ?assertMatch({ok, #{ <<"status">> := 307, <<"location">> := _ }}, hb_ao:resolve(Proc, Req, Opts)),
-    ?assertEqual([], hook_requests()),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, hb_ao:resolve(Proc, Req, Opts)),
+    ?assertMatch(
+        [#{ <<"source">> := <<"delivery">>, <<"remote">> := true,
+            <<"from-process">> := <<"sender">>, <<"process">> := ProcID }],
+        hook_requests()
+    ),
     ?assertMatch({ok, #{ <<"location">> := _ }},
         hb_ao:resolve(Proc, Req, Opts#{ <<"scheduler-follow-redirects">> => false })),
+    ?assertEqual([], hook_requests()),
+    ?assertMatch({ok, #{ <<"status">> := 307, <<"location">> := _ }},
+        hb_ao:resolve(Proc, Req, Opts#{ <<"gas-chain-mode">> => <<"enforce">> })),
     ?assertEqual([], hook_requests()).
 
 %%% HTTP tests
