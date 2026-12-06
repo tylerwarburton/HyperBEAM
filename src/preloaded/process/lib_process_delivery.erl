@@ -1529,14 +1529,22 @@ post_signed(_TargetProcess, Target, Location, Signed, Opts) ->
     case lib_process:schedule_hook(Target, Signed, Departure, Opts) of
         true ->
             {Node, RedirectPath} = parse_redirect(Location, Opts),
-            Path =
-                case find_type(Signed, Opts) of
-                    <<"Process">> -> <<"/schedule">>;
-                    _ -> RedirectPath
-                end,
+            Path = remote_path(Target, find_type(Signed, Opts), RedirectPath),
             hb_http:post(Node, Path, hb_maps:without([<<"path">>], Signed, Opts), Opts);
         {error, Refusal} -> {error, Refusal}
     end.
+
+%% @doc Where a delivery is posted on another node. A location record names
+%% only the node (`https://host'), and its root is not a scheduler: there the
+%% message goes to its target's `schedule', as `dev_scheduler' proxies it,
+%% which the receiving node prices as the write it is. A location with a path
+%% is followed as it is.
+remote_path(_Target, <<"Process">>, _RedirectPath) -> <<"/schedule">>;
+remote_path(Target, _Type, RedirectPath)
+        when RedirectPath == undefined; RedirectPath == <<>>; RedirectPath == <<"/">> ->
+    [ProcID | _] = binary:split(Target, [<<"?">>, <<"&">>]),
+    <<"/", ProcID/binary, "/schedule">>;
+remote_path(_Target, _Type, RedirectPath) -> RedirectPath.
 
 %% @doc What a scheduler's answer to a POST means for the entry. Only an
 %% answer that proves the message was assigned (with its integer slot), or
@@ -2720,6 +2728,18 @@ departing_post_passes_hook_test() ->
             )
     after 1000 -> error(no_hook)
     end.
+
+remote_path_test() ->
+    T = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Sched = <<"/", T/binary, "/schedule">>,
+    ?assertEqual(Sched, remote_path(T, undefined, <<>>)),
+    ?assertEqual(Sched, remote_path(T, undefined, <<"/">>)),
+    ?assertEqual(Sched, remote_path(<<T/binary, "?hint=x">>, undefined, undefined)),
+    ?assertEqual(<<"/schedule">>, remote_path(T, <<"Process">>, <<>>)),
+    ?assertEqual(<<"/x">>, remote_path(T, undefined, <<"/x">>)),
+    % A location record's URL has an empty path.
+    #{ path := Bare } = uri_string:parse(<<"https://peer.example">>),
+    ?assertEqual(Sched, remote_path(T, undefined, Bare)).
 
 missing_target_memory_test() ->
     ID = hb_util:human_id(crypto:strong_rand_bytes(32)),
