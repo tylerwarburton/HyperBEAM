@@ -62,6 +62,9 @@
 %% soon a question that got none is asked again.
 -define(PEER_MS, 600000).
 -define(PEER_RETRY_MS, 30000).
+%% A peer's estimate is kept a minute: it moves as the peer learns what the
+%% chains forwarded to it cost.
+-define(PEER_EST_MS, 60000).
 -define(BP, 10000).
 %% The key a push carries the units its sender forwarded with it under.
 -define(FORWARD, <<"gas-forward">>).
@@ -559,8 +562,10 @@ stamp(Msg, Target, Location, Opts) when is_map(Msg) ->
     end;
 stamp(Msg, _Target, _Location, _Opts) -> Msg.
 
-%% @doc The units a hop to `Loc' takes with it: what the peer holds for its
-%% target (asked in the background), else one write. Nothing to a free node.
+%% @doc The units a hop to `Loc' takes with it: the peer's estimate for its
+%% target (asked in the background), else the estimate for a process never
+%% measured (`gas_chain_default_writes' writes, as the peer would hold it at
+%% home). Nothing to a free node.
 forward_units(_I, undefined, _P, _Action, Price, _Opts) -> Price;
 forward_units(I, Loc, P, Action, Price, Opts) ->
     case peer_status(I, Loc, Opts) of
@@ -568,11 +573,11 @@ forward_units(I, Loc, P, Action, Price, Opts) ->
         _ ->
             Key = {peer_est, Loc, P, Action},
             case lib_gas_ledger:cache_get(I, Key) of
-                {ok, N} when is_integer(N), N > 0 -> N;
+                {ok, N} when is_integer(N), N > 0 -> max(Price, N);
                 {ok, _} -> Price;
                 not_found ->
                     ask_peer(I, Key, fun() -> peer_estimate(Loc, P, Action, Opts) end),
-                    Price
+                    max(Price, Price * nonneg_opt(gas_chain_default_writes, 20, Opts))
             end
     end.
 
@@ -606,16 +611,27 @@ peer_status(I, Loc, Opts) ->
 %% Ask a peer once per `?PEER_RETRY_MS' per question, off the scheduling
 %% and delivering paths. An answer is kept for `?PEER_MS'.
 ask_peer(I, Key, Ask) ->
-    case lib_gas_ledger:cache_insert_new(I, {asking, Key}, true, ?PEER_RETRY_MS) of
+    TTL =
+        case Key of
+            {peer_est, _, _, _} -> ?PEER_EST_MS;
+            _ -> ?PEER_MS
+        end,
+    case lib_gas_ledger:cache_insert_new(I, {asking, Key}, true, min(TTL, ?PEER_RETRY_MS)) of
         false -> ok;
         true ->
             spawn(fun() ->
                 case catch Ask() of
-                    {ok, Answer} -> lib_gas_ledger:cache_put(I, Key, Answer, ?PEER_MS);
+                    {ok, Answer} -> lib_gas_ledger:cache_put(I, Key, Answer, TTL);
                     _ -> ok
                 end
             end),
             ok
+    end.
+
+nonneg_opt(Key, Default, Opts) ->
+    case catch int(hb_opts:get(Key, Default, Opts)) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> Default
     end.
 
 probe_peer(I, Loc, Opts) ->
@@ -635,14 +651,12 @@ probe_peer(I, Loc, Opts) ->
         error -> error
     end.
 
-%% What the peer holds for a write of `Action' to `P' with no `Gas-Limit'
-%% (`hold', twice its estimate), else its estimate (an older peer): a chain
-%% forwarded there runs on the same hold it would there, so a chain that
-%% forwards on again fits as it would have had it begun there.
+%% The peer's estimate for a write of `Action' to `P': what such a chain costs
+%% there, its own forwards included. The starter pays all of what is
+%% forwarded, so it is the estimate, not the peer's (doubled) hold.
 peer_estimate(Loc, P, Action, Opts) ->
     Query = uri_string:compose_query([{"process", P}, {"action", Action}]),
     case peer_json(Loc, <<"/~gas-ledger@1.0/estimate?", Query/binary>>, Opts) of
-        {ok, #{ <<"hold">> := N }} when is_integer(N), N >= 0 -> {ok, N};
         {ok, #{ <<"estimate">> := N }} when is_integer(N), N >= 0 -> {ok, N};
         _ -> error
     end.

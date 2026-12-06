@@ -1181,7 +1181,10 @@ chain_end(C = #{ i := I, l := L, mode := Mode, req := Req, proc := ProcID, opts 
                 Info#{ <<"ended">> => atom_to_binary(Reason), <<"ended-at">> => ProcID });
         _ -> ok
     end,
-    CId =/= undefined andalso Mode =/= enforce andalso Units > 0
+    % What the chain wanted past where it stopped is part of what it costs, so
+    % the estimate learns it: in shadow every hop past the end, in enforce the
+    % one that ended it (a forward to another node included).
+    CId =/= undefined andalso Units > 0
         andalso lib_gas_ledger:add(I, {L, <<"cbeyond">>, CId}, Units),
     case {Mode, CId} of
         {enforce, _} ->
