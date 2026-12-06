@@ -1285,6 +1285,9 @@ root_publisher_retry_check(Root, St, Info, Opts) ->
     try
         ?assertMatch({error, _}, publish_root_certificate(<<"retry-check">>, Tags, Publisher)),
         [First] = hb_mock_server:get_requests(tx, 1, Gateway),
+        % The 429 cooled the gateway's host (`hb_http_gate'): the retry is the
+        % one a worker makes once the cooldown has passed.
+        hb_http_gate:reset(),
         Fresh = (initial_state(maps:get(cfg, St), PublisherOpts))#{root_certificate_info => Info},
         ?assertMatch({ok, _}, publish_root_certificate(<<"retry-check">>, Tags, Fresh)),
         [First, Second] = hb_mock_server:get_requests(tx, 2, Gateway),
