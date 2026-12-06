@@ -1333,7 +1333,11 @@ sign_entry(TargetProcess, RawMsg, Slot, Key, Codec, Location, State = #{ origin 
                 undefined -> augment_message(Origin, MsgToPush, Opts);
                 _ -> normalize_message(augment_message(Origin, MsgToPush, Opts), Opts)
             end,
-        Signed = apply_security(Augmented, TargetProcess, Codec, maps:get(sign_opts, State, Opts)),
+        % The gas its chain forwards with it to the node it leaves for, signed
+        % in with the rest; nothing for a process on this node, and never
+        % what the process wrote (`lib_gas_chain:stamp/4').
+        Stamped = lib_gas_chain:stamp(Augmented, Target, Location, Opts),
+        Signed = apply_security(Stamped, TargetProcess, Codec, maps:get(sign_opts, State, Opts)),
         case hb_message:signers(Signed, Opts) of
             [] -> {terminal, no_signer};
             _ ->

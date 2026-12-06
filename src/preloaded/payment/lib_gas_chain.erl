@@ -38,6 +38,7 @@
 -export([computed/5, slot_loaded/4, entry_done/3, sweep/2]).
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
 -export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7, update_estimate/8]).
+-export([stamp/4, forward_units/6, peer_base/1, peer_status/3, class_price/3, prices/1]).
 -include("include/hb.hrl").
 
 %% How long a chain with no activity is held before it is released, the
@@ -57,6 +58,13 @@
 -define(SAMPLES, 32).
 -define(PERCENTILE, 90).
 -define(PRUNE_MS, 3600000).
+%% How long a peer's answer (its gas status, an estimate) is kept, and how
+%% soon a question that got none is asked again.
+-define(PEER_MS, 600000).
+-define(PEER_RETRY_MS, 30000).
+-define(BP, 10000).
+%% The key a push carries the units its sender forwarded with it under.
+-define(FORWARD, <<"gas-forward">>).
 
 %% The membership rows: which chain a message, or a computed slot, is of.
 -define(MEMBERSHIP, [<<"cpend">>, <<"cslot">>, <<"cloaded">>]).
@@ -136,20 +144,24 @@ pend(I, L, P, AKey, CId) ->
     lib_gas_ledger:put(I, {L, <<"cpend">>, P, akey(AKey)}, member(I, L, CId)).
 
 member(I, L, CId) ->
-    {Payer, Account} =
+    {Payer, Account, Capped} =
         case lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined) of
-            #{ <<"payer">> := Py, <<"account">> := A } -> {Py, A};
-            _ -> {null, null}
+            #{ <<"payer">> := Py, <<"account">> := A } = Info ->
+                {Py, A, maps:get(<<"capped">>, Info, false) == true};
+            _ -> {null, null, false}
         end,
-    #{ <<"chain">> => CId, <<"payer">> => Payer, <<"account">> => Account, <<"at">> => now_ms() }.
+    #{ <<"chain">> => CId, <<"payer">> => Payer, <<"account">> => Account,
+        <<"capped">> => Capped, <<"at">> => now_ms() }.
 
 %% @doc The chain a computed slot of `P' belongs to: `{ok, CId, Payer}' with
-%% `Payer' `{Display, Account}', `free' or `none', or `not_found'.
+%% `Payer' `{Display, Account}', `free', `none', or `capped' (a chain another
+%% node forwarded units to, which nothing past them may pay), or `not_found'.
 slot_chain(I, L, P, Slot) ->
     case lib_gas_ledger:get(I, {L, <<"cslot">>, P, Slot}, undefined) of
         #{ <<"chain">> := CId } = M when is_integer(CId) ->
             Payer =
                 case M of
+                    #{ <<"capped">> := true } -> capped;
                     #{ <<"payer">> := <<"free">> } -> free;
                     #{ <<"payer">> := D, <<"account">> := A } when is_binary(D), is_binary(A) ->
                         {D, A};
@@ -516,6 +528,162 @@ recent(I, L) ->
         K <- lists:seq(Last, max(1, Last - ?RECENT + 1), -1),
         is_map(S = lib_gas_ledger:get(I, {L, crec, K rem ?RECENT}, undefined))
     ].
+
+%%% Other nodes
+
+%% @doc Stamp a push with the units its chain forwards to the node it leaves
+%% for, before the deliverer signs it: `gas-forward', a key its signature
+%% commits, so that the node it reaches holds exactly that for it, and this
+%% node's departure draws exactly that (`dev_gas_ledger'). Whatever a process
+%% wrote under that name is dropped first: only this node sets it. A push to a
+%% process on this node (`Location' `undefined'), or with chains off, carries
+%% none.
+stamp(Msg, Target, Location, Opts) when is_map(Msg) ->
+    Clean = maps:filter(fun(K, _) -> not (is_binary(K) andalso norm(K) == <<"gasforward">>) end, Msg),
+    case Location == undefined orelse mode(Opts) == off orelse lib_gas_ledger:running(Opts) of
+        I when is_map(I) ->
+            case prices(I) of
+                undefined -> Clean;
+                Prices ->
+                    Class =
+                        case maps:get(<<"type">>, Clean, undefined) of
+                            <<"Process">> -> <<"spawn">>;
+                            _ -> <<"write">>
+                        end,
+                    P = key(hb_util:bin(Target)),
+                    Units = forward_units(I, peer_base(Location), P, action(Clean),
+                        class_price(Prices, Class, P), Opts),
+                    Clean#{ ?FORWARD => integer_to_binary(Units) }
+            end;
+        _ -> Clean
+    end;
+stamp(Msg, _Target, _Location, _Opts) -> Msg.
+
+%% @doc The units a hop to `Loc' takes with it: what the peer holds for its
+%% target (asked in the background), else one write. Nothing to a free node.
+forward_units(_I, undefined, _P, _Action, Price, _Opts) -> Price;
+forward_units(I, Loc, P, Action, Price, Opts) ->
+    case peer_status(I, Loc, Opts) of
+        free -> 0;
+        _ ->
+            Key = {peer_est, Loc, P, Action},
+            case lib_gas_ledger:cache_get(I, Key) of
+                {ok, N} when is_integer(N), N > 0 -> N;
+                {ok, _} -> Price;
+                not_found ->
+                    ask_peer(I, Key, fun() -> peer_estimate(Loc, P, Action, Opts) end),
+                    Price
+            end
+    end.
+
+%% @doc The origin of a scheduler location (`scheme://host:port'), which
+%% names a peer node; `undefined' for none.
+peer_base(Location) when is_binary(Location) ->
+    case catch uri_string:parse(Location) of
+        #{ scheme := S, host := H } = U ->
+            iolist_to_binary([S, "://", H,
+                case maps:get(port, U, undefined) of
+                    undefined -> <<>>;
+                    Port -> [":", integer_to_binary(Port)]
+                end]);
+        _ -> undefined
+    end;
+peer_base(_) -> undefined.
+
+%% @doc Whether a peer node takes this node's gas: `free' (no desk: nothing
+%% to pay), `payable' (its desk takes one of our tokens), `unpayable' (its
+%% desk takes none of them). Asked of the peer in the background and
+%% remembered for `?PEER_MS'; unknown counts as `payable'.
+peer_status(_I, undefined, _Opts) -> payable;
+peer_status(I, Loc, Opts) ->
+    case lib_gas_ledger:cache_get(I, {peer, Loc}) of
+        {ok, Status} -> Status;
+        not_found ->
+            ask_peer(I, {peer, Loc}, fun() -> probe_peer(I, Loc, Opts) end),
+            payable
+    end.
+
+%% Ask a peer once per `?PEER_RETRY_MS' per question, off the scheduling
+%% and delivering paths. An answer is kept for `?PEER_MS'.
+ask_peer(I, Key, Ask) ->
+    case lib_gas_ledger:cache_insert_new(I, {asking, Key}, true, ?PEER_RETRY_MS) of
+        false -> ok;
+        true ->
+            spawn(fun() ->
+                case catch Ask() of
+                    {ok, Answer} -> lib_gas_ledger:cache_put(I, Key, Answer, ?PEER_MS);
+                    _ -> ok
+                end
+            end),
+            ok
+    end.
+
+probe_peer(I, Loc, Opts) ->
+    case peer_json(Loc, <<"/~gas-ledger@1.0/prices">>, Opts) of
+        {ok, #{ <<"prices">> := #{ <<"tokens">> := Tokens } }} when is_map(Tokens) ->
+            Ours =
+                case prices(I) of
+                    #{ tokens := T } -> maps:keys(T);
+                    _ -> []
+                end,
+            case [T || T <- maps:keys(Tokens), lists:member(key(T), Ours)] of
+                [] -> {ok, unpayable};
+                _ -> {ok, payable}
+            end;
+        {ok, _} -> {ok, free};
+        absent -> {ok, free};
+        error -> error
+    end.
+
+%% What the peer holds for a write of `Action' to `P' with no `Gas-Limit'
+%% (`hold', twice its estimate), else its estimate (an older peer): a chain
+%% forwarded there runs on the same hold it would there, so a chain that
+%% forwards on again fits as it would have had it begun there.
+peer_estimate(Loc, P, Action, Opts) ->
+    Query = uri_string:compose_query([{"process", P}, {"action", Action}]),
+    case peer_json(Loc, <<"/~gas-ledger@1.0/estimate?", Query/binary>>, Opts) of
+        {ok, #{ <<"hold">> := N }} when is_integer(N), N >= 0 -> {ok, N};
+        {ok, #{ <<"estimate">> := N }} when is_integer(N), N >= 0 -> {ok, N};
+        _ -> error
+    end.
+
+%% A peer's JSON answer: `{ok, Map}', `absent' for a 404, or `error' for
+%% anything else -- a page that is not JSON at 200 included (the node's
+%% landing page answers for a device it cannot reach), which is asked again
+%% rather than taken for "no gas".
+peer_json(Loc, Path, Opts) ->
+    case catch hb_http:get(Loc, Path, Opts#{ <<"cache-control">> => [<<"no-store">>] }) of
+        {ok, Res} when is_map(Res) ->
+            case hb_maps:get(<<"body">>, Res, Res, Opts) of
+                B when is_binary(B) ->
+                    case catch hb_json:decode(B) of
+                        M when is_map(M) -> {ok, M};
+                        _ -> error
+                    end;
+                M when is_map(M) -> {ok, M};
+                _ -> error
+            end;
+        {error, #{ <<"status">> := 404 }} -> absent;
+        _ -> error
+    end.
+
+%% @doc A class's price for a process: `ceil(classes[class] * multiplier /
+%% 10000)'.
+class_price(Prices = #{ classes := Classes }, Class, Target) ->
+    Base = maps:get(Class, Classes, 0),
+    Multiplier = maps:get(Target, maps:get(processes, Prices), ?BP),
+    (Base * Multiplier + ?BP - 1) div ?BP.
+
+%% @doc The desk's price table the ledger holds, or `undefined'.
+prices(I) -> lib_gas_ledger:desk_get(I, prices, undefined).
+
+action(Msg) ->
+    case [V || {K, V} <- maps:to_list(Msg), is_binary(K), norm(K) == <<"action">>] of
+        [A] when is_binary(A) -> A;
+        _ -> <<>>
+    end.
+
+norm(Name) -> string:lowercase(binary:replace(Name, [<<"-">>, <<"_">>], <<>>, [global])).
 
 %%% Values
 

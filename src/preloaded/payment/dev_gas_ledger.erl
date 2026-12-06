@@ -876,7 +876,7 @@ chain_root(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source :
                     display => Display,
                     welcome => Source == <<"http">>
                 },
-            case Price > 0 andalso free_rule(Ctx, Display, Price) of
+            case Price > 0 andalso not push(C) andalso free_rule(Ctx, Display, Price) of
                 free ->
                     % A top-up the price table makes free, so a wallet with
                     % no gas can still pay in: free within a hold like any
@@ -911,10 +911,14 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
         price := Price }, Ctx, Display, Account, Action, Estimate) ->
     % Twice the estimate: a chain that costs more than any before it still
     % runs on its hold. A `Gas-Limit' can ask for more, never for less: past
-    % the hold the signer pays anyway. A push from another node holds one
-    % estimate and asks nothing: no tag a process wrote sets what it holds.
+    % the hold the signer pays anyway. A push from another node holds exactly
+    % the units its sender forwarded and signed into it (`forwarded/2'), and
+    % nothing past them; one from a node that signs none (an older build)
+    % holds one estimate. No tag a process wrote sets what a push holds.
+    Forwarded = push(C) andalso forwarded(Msg, Opts),
     Limit =
         case push(C) of
+            true when is_integer(Forwarded) -> Forwarded;
             true -> max(Price, Estimate);
             false ->
                 lists:max([Price, 2 * Estimate |
@@ -932,12 +936,15 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
             <<"unpayable">> => Unpayable
         }),
     Reserved =
-        Unpayable == [] andalso
+        Unpayable == [] andalso Limit >= Price andalso
             lib_gas_ledger:add_upto(I, {L, <<"held">>, Account}, Limit, spendable(Ctx, Price)),
     Result =
         case {Unpayable, Reserved} of
             {[_ | _], _} ->
                 chain_refuse(C, unpayable, Body#{ <<"body">> => <<"Unpayable node">> });
+            {_, false} when Limit < Price ->
+                % Forwarded less than this write costs here: it cannot run.
+                chain_refuse(C, short_forward, Body#{ <<"body">> => <<"Forwarded gas does not cover the write">> });
             {_, false} -> chain_refuse(C, no_funds, Body);
             {_, true} ->
                 case pay(Ctx, Price) of
@@ -952,6 +959,10 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
     case Result of
         {error, _} -> Result;
         _ ->
+            % What other nodes forwarded here, by the key that signed it: owed
+            % to us by it, as its deposits here already pay (`/chains' peers).
+            Result == ok andalso Reserved andalso is_integer(Forwarded) andalso
+                lib_gas_ledger:add(I, {L, <<"rcvpeer">>, Account}, Forwarded),
             new_chain(C, {Display, Account}, Limit - Price, Price, Estimate,
                 Result == ok andalso Reserved, true),
             {ok, Req}
@@ -969,25 +980,34 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
                 case lib_gas_chain:slot_chain(I, L, key(F), S) of
                     {ok, CId0, Payer} ->
                         % A chain released while this message waited (idle)
-                        % goes on as its payer's, with no hold left.
-                        case lib_gas_ledger:get(I, {L, <<"chain">>, CId0}, undefined) of
-                            undefined -> {ok, new_chain(C, Payer, 0, 0, 0, false, false), {F, S}};
+                        % goes on as its payer's, with no hold left -- unless
+                        % it ran on units another node forwarded, which
+                        % nothing past them may pay.
+                        case {lib_gas_ledger:get(I, {L, <<"chain">>, CId0}, undefined), Payer} of
+                            {undefined, capped} -> {capped, {F, S}};
+                            {undefined, _} -> {ok, new_chain(C, Payer, 0, 0, 0, false, false), {F, S}};
                             _ -> {ok, CId0, {F, S}}
                         end;
                     not_found -> not_found
                 end;
             _ -> not_found
         end,
+    % A push that leaves draws exactly the units this node's deliverer
+    % signed into it (`lib_gas_chain:stamp/4'); one signed before it did
+    % (queued across an upgrade) draws the estimate as it was.
     Units =
-        case Remote of
-            true -> forward_units(C);
-            false -> Price
+        case {Remote, Remote andalso forwarded(Msg, Opts)} of
+            {true, N} when is_integer(N) -> N;
+            {true, _} -> forward_units(C);
+            {false, _} -> Price
         end,
     case Parent of
+        {capped, _} -> chain_end(C, undefined, Units, exhausted);
         {ok, CId, {FromP, FromSlot}} ->
             Outcome =
                 case draw(C, CId, Units) of
                     over -> back(C, CId, From, Units);
+                    capped -> ended;
                     _ -> ok
                 end,
             % An entry assigned (or left) is one fewer of its slot's; an
@@ -1026,7 +1046,7 @@ draw(C = #{ i := I, l := L }, CId, Units) ->
                     free;
                 false -> over
             end;
-        #{ <<"payer">> := Display, <<"account">> := Account, <<"reserved">> := Reserved }
+        Info = #{ <<"payer">> := Display, <<"account">> := Account, <<"reserved">> := Reserved }
                 when is_binary(Account) ->
             Ctx = payer_ctx(C, Display, Account),
             Held =
@@ -1041,11 +1061,14 @@ draw(C = #{ i := I, l := L }, CId, Units) ->
                     end,
             % Past the hold: what is left of it is the payer's again, and the
             % hop is paid from what the payer has unheld.
-            case Held orelse (give_back(C, CId, Account, Reserved) andalso overrun(Ctx, CId, Units)) of
+            Capped = maps:get(<<"capped">>, Info, false) == true,
+            case Held orelse (not Capped andalso
+                    give_back(C, CId, Account, Reserved) andalso overrun(Ctx, CId, Units)) of
                 true ->
                     lib_gas_ledger:add(I, {L, <<"cdrawn">>, CId}, Units),
                     metric(I, inc, gas_chain_units_total, [drawn], Units),
                     paid;
+                false when Capped -> capped;
                 false -> over
             end;
         _ -> over
@@ -1116,6 +1139,9 @@ back(_, _, _, _) -> ended.
 hop_allowed(_C, undefined, _Units) -> ok;
 hop_allowed(#{ i := I, l := L, remote := true, location := Loc }, CId, Units) ->
     is_binary(Loc) andalso lib_gas_ledger:add(I, {L, <<"cfwd">>, CId, Loc}, Units),
+    % What this node forwarded to each peer, its float there paying it: owed
+    % by its chains' starters, who paid it here (`/chains' peers).
+    is_binary(Loc) andalso lib_gas_ledger:add(I, {L, <<"fwdpeer">>, Loc}, Units),
     metric(I, inc, gas_chain_units_total, [forwarded], Units),
     lib_gas_chain:fly(I, L, CId, -1);
 hop_allowed(#{ i := I, l := L, proc := ProcID, akey := AKey }, CId, _Units) ->
@@ -1211,7 +1237,7 @@ payment_body(Price, Balance, Extra) ->
 %% it has drawn, and what of it is in flight. A chain that does not begin at
 %% its root here (`Root' false: an orphan, or a chain released while one of
 %% its messages waited) teaches no estimate.
-new_chain(#{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey := AKey,
+new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey := AKey,
         remote := Remote, class := Class }, Payer, Left, Drawn, Estimate, Reserved, Root) ->
     CId = lib_gas_chain:new_id(),
     {Name, Account} =
@@ -1232,6 +1258,8 @@ new_chain(#{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey := A
             <<"reserved">> => Reserved == true,
             <<"orphan">> => not Root,
             <<"class">> => Class,
+            % A push another node forwarded units with: nothing past them pays.
+            <<"capped">> => Root andalso push(C),
             <<"started">> => now_ms(),
             <<"ended">> => null,
             <<"ended-at">> => null
@@ -1330,52 +1358,39 @@ grant_room(#{ i := I, l := L, account := Acc, prices := Prices }) ->
 
 %%% Chains: other nodes
 
-%% @doc The origin of a scheduler location (`scheme://host:port'), which
-%% names a peer node; `undefined' for none.
-peer_base(Location) when is_binary(Location) ->
-    case catch uri_string:parse(Location) of
-        #{ scheme := S, host := H } = U ->
-            iolist_to_binary([S, "://", H,
-                case maps:get(port, U, undefined) of
-                    undefined -> <<>>;
-                    Port -> [":", integer_to_binary(Port)]
-                end]);
+peer_base(Location) -> lib_gas_chain:peer_base(Location).
+
+peer_status(I, Loc, Opts) -> lib_gas_chain:peer_status(I, Loc, Opts).
+
+%% @doc The units a hop to its location takes with it, for a push its
+%% deliverer did not stamp (`lib_gas_chain:forward_units/6').
+forward_units(#{ i := I, location := Loc, proc := ProcID, msg := Msg, opts := Opts, price := Price }) ->
+    lib_gas_chain:forward_units(I, Loc, key(ProcID), chain_action(action_of(Msg, Opts)), Price, Opts).
+
+%% @doc The units a push carries from the node that sent it (`gas-forward',
+%% `lib_gas_chain:stamp/4'), if a signature on it commits them; else
+%% `undefined'.
+forwarded(Msg, Opts) when is_map(Msg) ->
+    case [K || K <- maps:keys(Msg), is_binary(K), norm_name(K) == <<"gasforward">>] of
+        [K] ->
+            Comms =
+                case hb_maps:get(<<"commitments">>, Msg, #{}, Opts) of
+                    C when is_map(C) -> hb_cache:ensure_all_loaded(C, Opts);
+                    _ -> #{}
+                end,
+            IDs = [ID || {ID, Comm} <- maps:to_list(Comms), is_signature(Comm)],
+            Signed = [string:lowercase(X) || X <- signed_keys(Msg, IDs, Opts), is_binary(X)],
+            case IDs =/= [] andalso lists:member(string:lowercase(K), Signed) of
+                true ->
+                    case catch int(hb_maps:get(K, Msg, undefined, Opts)) of
+                        N when is_integer(N), N >= 0 -> N;
+                        _ -> undefined
+                    end;
+                false -> undefined
+            end;
         _ -> undefined
     end;
-peer_base(_) -> undefined.
-
-%% @doc Whether a peer node takes this node's gas: `free' (no desk: nothing
-%% to pay), `payable' (its desk takes one of our tokens), `unpayable' (its
-%% desk takes none of them). Asked of the peer in the background and
-%% remembered for `?PEER_MS'; unknown counts as `payable'.
-peer_status(_I, undefined, _Opts) -> payable;
-peer_status(I, Loc, Opts) ->
-    case lib_gas_ledger:cache_get(I, {peer, Loc}) of
-        {ok, Status} -> Status;
-        not_found ->
-            ask_peer(I, Loc, {peer, Loc}, fun() -> probe_peer(I, Loc, Opts) end),
-            payable
-    end.
-
-%% @doc The units a hop to `Loc' takes with it: the peer's estimate for the
-%% target (asked in the background), else one write. Nothing to a free node.
-forward_units(#{ location := undefined, price := Price }) -> Price;
-forward_units(#{ i := I, location := Loc, proc := ProcID, msg := Msg, opts := Opts,
-        price := Price }) ->
-    case peer_status(I, Loc, Opts) of
-        free -> 0;
-        _ ->
-            Action = chain_action(action_of(Msg, Opts)),
-            Key = {peer_est, Loc, key(ProcID), Action},
-            case lib_gas_ledger:cache_get(I, Key) of
-                {ok, N} when is_integer(N), N > 0 -> N;
-                {ok, _} -> Price;
-                not_found ->
-                    ask_peer(I, Loc, Key,
-                        fun() -> peer_estimate(Loc, ProcID, Action, Opts) end),
-                    Price
-            end
-    end.
+forwarded(_, _) -> undefined.
 
 unpayable_nodes(I, L, P, A, Opts) ->
     [
@@ -1384,64 +1399,6 @@ unpayable_nodes(I, L, P, A, Opts) ->
         N <- lib_gas_ledger:get(I, {L, <<"estnodes">>, P, chain_action(A)}, []),
         peer_status(I, N, Opts) == unpayable
     ].
-
-%% Ask a peer once per `?PEER_RETRY_MS' per question, off the scheduling
-%% path. An answer is kept for `?PEER_MS'; no answer is asked again.
-ask_peer(I, _Loc, Key, Ask) ->
-    case lib_gas_ledger:cache_insert_new(I, {asking, Key}, true, ?PEER_RETRY_MS) of
-        false -> ok;
-        true ->
-            spawn(fun() ->
-                case catch Ask() of
-                    {ok, Answer} -> lib_gas_ledger:cache_put(I, Key, Answer, ?PEER_MS);
-                    _ -> ok
-                end
-            end),
-            ok
-    end.
-
-probe_peer(I, Loc, Opts) ->
-    case peer_json(Loc, <<"/~gas-ledger@1.0/prices">>, Opts) of
-        {ok, #{ <<"prices">> := #{ <<"tokens">> := Tokens } }} when is_map(Tokens) ->
-            Ours = maps:keys(maps:get(tokens, prices_of(I), #{})),
-            Theirs = [key(T) || T <- maps:keys(Tokens)],
-            case [T || T <- Theirs, lists:member(T, Ours)] of
-                [] -> {ok, unpayable};
-                _ -> {ok, payable}
-            end;
-        {ok, #{ <<"prices">> := null }} -> {ok, free};
-        {ok, _} -> {ok, free};
-        absent -> {ok, free};
-        error -> error
-    end.
-
-peer_estimate(Loc, ProcID, Action, Opts) ->
-    Query = uri_string:compose_query([{"process", ProcID}, {"action", Action}]),
-    case peer_json(Loc, <<"/~gas-ledger@1.0/estimate?", Query/binary>>, Opts) of
-        {ok, #{ <<"estimate">> := N }} -> {ok, nonneg(N)};
-        _ -> error
-    end.
-
-%% A peer's JSON answer: `{ok, Map}', `absent' for a 404, or `error' for
-%% anything else -- a page that is not JSON at 200 included (the node's
-%% landing page answers for a device it cannot reach), which is asked again
-%% rather than taken for "no gas".
-peer_json(Loc, Path, Opts) ->
-    case catch hb_http:get(Loc, Path, Opts#{ <<"cache-control">> => [<<"no-store">>] }) of
-        {ok, Res} when is_map(Res) ->
-            Body = hb_maps:get(<<"body">>, Res, Res, Opts),
-            case Body of
-                B when is_binary(B) ->
-                    case catch hb_json:decode(B) of
-                        M when is_map(M) -> {ok, M};
-                        _ -> error
-                    end;
-                M when is_map(M) -> {ok, M};
-                _ -> error
-            end;
-        {error, #{ <<"status">> := 404 }} -> absent;
-        _ -> error
-    end.
 
 %%% Read endpoints
 
@@ -1492,6 +1449,15 @@ chains(_Base, Req, Opts) ->
         end,
     json(#{
         <<"mode">> => atom_to_binary(chain_mode(Opts)),
+        <<"peers">> =>
+            #{
+                <<"forwarded">> =>
+                    maps:from_list(lib_gas_ledger:select(I,
+                        [{{{L, <<"fwdpeer">>, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}])),
+                <<"received">> =>
+                    maps:from_list(lib_gas_ledger:select(I,
+                        [{{{L, <<"rcvpeer">>, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}]))
+            },
         <<"in-flight">> =>
             length(lib_gas_ledger:select(I, [{{{L, <<"chain">>, '_'}, '_'}, [], [true]}])),
         <<"recent">> => lists:sublist(lists:filter(Filter, lib_gas_chain:recent(I, L)), N),
@@ -1799,10 +1765,7 @@ segments_match([Pat | P], [Seg | S]) ->
         binary:longest_common_prefix([Pat, Seg]) >= N andalso segments_match(P, S);
 segments_match(_, _) -> false.
 
-class_price(Prices = #{ classes := Classes }, Class, Target) ->
-    Base = maps:get(Class, Classes, 0),
-    Multiplier = maps:get(Target, maps:get(processes, Prices), ?BP),
-    ceil_div(Base * Multiplier, ?BP).
+class_price(Prices, Class, Target) -> lib_gas_chain:class_price(Prices, Class, Target).
 
 %% @doc The class of a request, its target process and the message it
 %% schedules. A write is a `POST' that schedules a message, to `schedule' or
@@ -5215,6 +5178,89 @@ match_waits_for_the_pool_test() ->
     set_desk(Opts, deposit(Opts, address(A), 400), #{ Tok => 10000 }, Match),
     set_desk(Opts, deposit(Opts, address(A), 400), #{ Tok => 10000 }, Match),
     ?assertMatch(#{ <<"balances">> := #{ Tok := #{ <<"matched">> := 400 } } }, account_json(Opts, A)).
+
+%% @doc The deliverer stamps a push for another node with the units its chain
+%% forwards there (the peer's estimate for its target), and drops whatever a
+%% process wrote under that name; a push to a process here carries none.
+chain_stamp_test() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    set_desk(Opts, #{}, #{}),
+    Far = new_id(),
+    Loc = <<"https://peer.test:8443">>,
+    lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS),
+    lib_gas_ledger:cache_put(I, {peer_est, Loc, key(Far), <<"Go">>}, 200, ?PEER_MS),
+    Written = #{ <<"action">> => <<"Go">>, <<"Gas_Forward">> => <<"999999">>, <<"target">> => Far },
+    Stamped = lib_gas_chain:stamp(Written, Far, <<Loc/binary, "/", Far/binary, "~process@1.0/schedule">>, Opts),
+    ?assertEqual(#{ <<"action">> => <<"Go">>, <<"target">> => Far, <<"gas-forward">> => <<"200">> }, Stamped),
+    ?assertEqual(#{ <<"action">> => <<"Go">>, <<"target">> => Far },
+        lib_gas_chain:stamp(Written, Far, undefined, Opts)),
+    % Not cached yet: one write, and the estimate is asked for.
+    Other = new_id(),
+    ?assertMatch(#{ <<"gas-forward">> := <<"50">> },
+        lib_gas_chain:stamp(#{ <<"action">> => <<"Go">> }, Other, Loc, Opts)).
+
+%% @doc A push that leaves draws exactly the units signed into it, whatever
+%% this node now thinks the peer charges, and they are counted as forwarded
+%% to that peer.
+chain_departure_draws_signed_units_test() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+    A = new_id(),
+    Far = new_id(),
+    Loc = <<"https://peer.test:8443">>,
+    lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS),
+    lib_gas_ledger:cache_put(I, {peer_est, Loc, key(Far), <<"Go">>}, 200, ?PEER_MS),
+    {{ok, _}, Root} = c_root(Opts, W, A, #{ <<"gas-limit">> => <<"400">> }),
+    c_compute(Opts, A, 1, Root, 1),
+    ?assertMatch({{ok, _}, _},
+        c_hop(Opts, A, 1, <<"1">>, Far, #{ <<"gas-forward">> => <<"170">> },
+            #{ <<"remote">> => true, <<"location">> => <<Loc/binary, "/", Far/binary, "~process@1.0/schedule">> })),
+    ?assertEqual(?PRICE + 170, spent(Opts, W)),
+    ?assertMatch(#{ <<"peers">> := #{ <<"forwarded">> := #{ Loc := 170 } } }, chains_json(Opts)).
+
+%% @doc The node a push reaches holds exactly the units its sender signed
+%% into it, billed to the sender's float here, and nothing past them: no
+%% overrun, no grants, a terminal 402 when they are spent. A push whose units
+%% no signature commits holds one estimate, capped the same way; one that
+%% forwards less than the write costs here does not run.
+chain_push_runs_on_forwarded_units_test() ->
+    Opts = chain_opts(),
+    Peer = ar_wallet:new(),
+    Fan = ar_wallet:new(),
+    [X, Y] = [new_id(), new_id()],
+    set_desk(Opts,
+        maps:merge(deposit(Opts, address(Peer), 10000),
+            #{ address(Fan) => #{ <<"d">> => #{ token(Opts) => 1000 }, <<"g">> => #{ X => [1000, 0, null, 1] } } }),
+        #{}),
+    Push = fun(Tags) -> maps:merge(#{ <<"from-process">> => new_id(), <<"from-slot">> => <<"1">>,
+        <<"from-outbox-key">> => <<"1">> }, Tags) end,
+    {{ok, _}, Root} = c_root(Opts, Peer, X, Push(#{ <<"gas-forward">> => <<"120">>, <<"gas-limit">> => <<"5000">> })),
+    ?assertEqual(120 - ?PRICE, held(Opts, Peer)),
+    c_compute(Opts, X, 1, Root, 1),
+    {{ok, _}, H1} = c_hop(Opts, X, 1, <<"1">>, X, #{}, #{}),
+    c_compute(Opts, X, 2, H1, 1),
+    % 20 left: X's backer is not asked, nor the sender's float.
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
+        c_hop(Opts, X, 2, <<"1">>, X, #{}, #{})),
+    ?assertEqual(2 * ?PRICE, spent(Opts, Peer)),
+    ?assertEqual(0, spent(Opts, Fan)),
+    lib_gas_chain:entry_done(X, 2, Opts),
+    ?assertEqual(0, held(Opts, Peer)),
+    Sender = key(address(Peer)),
+    ?assertMatch(#{ <<"peers">> := #{ <<"received">> := #{ Sender := 120 } } }, chains_json(Opts)),
+    % Units no signature commits are no units: one estimate (one write here).
+    Unsigned = hb_message:commit(Push(#{ <<"target">> => Y, <<"action">> => <<"Go">>, <<"n">> => new_id() }),
+        #{ <<"priv-wallet">> => Peer }, <<"ans104@1.0">>),
+    ?assertMatch({ok, _}, hook(<<"http">>, Unsigned#{ <<"gas-forward">> => <<"9000">> }, Y,
+        #{ <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Opts)),
+    ?assertEqual(0, held(Opts, Peer)),
+    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    % Less than the write costs here: refused, for good.
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
+        c_root(Opts, Peer, new_id(), Push(#{ <<"gas-forward">> => <<"10">> }))).
 
 %% @doc Rollback-safe: every row a chain run writes to the store holds only
 %% atoms the build before chains already wrote. An older build reads rows back
