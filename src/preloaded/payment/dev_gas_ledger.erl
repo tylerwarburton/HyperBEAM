@@ -2618,6 +2618,7 @@ declare_metrics() ->
     Counter(gas_chain_ended_total, [reason, mode], "Chain messages ended (shadow: would end)."),
     Counter(gas_chain_released_total, [reason], "Chains released, quiet or idle."),
     Counter(gas_chain_orphans_total, [], "Hops of a chain this node does not know."),
+    Counter(gas_tick_timeouts_total, [], "Ledger ticks killed for running past their deadline."),
     hb_prometheus:declare(gauge,
         [{name, gas_pool_balance_units}, {labels, [token]}, {help, "Sponsor pool balance."}]),
     hb_prometheus:declare(gauge,
