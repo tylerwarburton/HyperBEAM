@@ -980,7 +980,9 @@ draw(C = #{ i := I, l := L }, CId, Units) ->
                             lib_gas_ledger:add(I, {L, <<"cleft">>, CId}, Units),
                             false
                     end,
-            case Held orelse overrun(Ctx, CId, Units) of
+            % Past the hold: what is left of it is the payer's again, and the
+            % hop is paid from what the payer has unheld.
+            case Held orelse (give_back(C, CId, Account, Reserved) andalso overrun(Ctx, CId, Units)) of
                 true ->
                     lib_gas_ledger:add(I, {L, <<"cdrawn">>, CId}, Units),
                     metric(I, inc, gas_chain_units_total, [drawn], Units),
@@ -989,6 +991,15 @@ draw(C = #{ i := I, l := L }, CId, Units) ->
             end;
         _ -> over
     end.
+
+%% What is left of a chain's hold (less than a hop) goes back to its payer.
+give_back(#{ i := I, l := L }, CId, Account, Reserved) ->
+    Rest = lib_gas_ledger:get(I, {L, <<"cleft">>, CId}, 0),
+    case is_integer(Rest) andalso Rest > 0 andalso lib_gas_ledger:take(I, {L, <<"cleft">>, CId}, Rest, 0) of
+        true -> Reserved andalso lib_gas_ledger:sub(I, {L, <<"held">>, Account}, Rest);
+        false -> ok
+    end,
+    true.
 
 %% Past the hold, the chain's payer pays from what it has that no chain of
 %% its holds (its balance, the grants made to it, its welcome writes left):
@@ -1142,7 +1153,7 @@ payment_body(Price, Balance, Extra) ->
 %% its root here (`Root' false: an orphan, or a chain released while one of
 %% its messages waited) teaches no estimate.
 new_chain(#{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey := AKey,
-        remote := Remote }, Payer, Left, Drawn, Estimate, Reserved, Root) ->
+        remote := Remote, class := Class }, Payer, Left, Drawn, Estimate, Reserved, Root) ->
     CId = lib_gas_chain:new_id(),
     {Name, Account} =
         case Payer of
@@ -1161,6 +1172,7 @@ new_chain(#{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey := A
             <<"limit">> => Left + Drawn,
             <<"reserved">> => Reserved == true,
             <<"orphan">> => not Root,
+            <<"class">> => Class,
             <<"started">> => now_ms(),
             <<"ended">> => null,
             <<"ended-at">> => null
@@ -4733,6 +4745,28 @@ chain_overrun_paid_by_starter_test() ->
     #{ <<"recent">> := [Last | _] } = chains_json(Opts),
     ?assertMatch(#{ <<"drawn">> := 200, <<"overrun">> := 100, <<"backed">> := 100,
         <<"ended">> := <<"exhausted">> }, Last).
+
+%% @doc What is left of a hold that a hop does not fit goes back to its
+%% payer, so the hop past it is paid from all the payer has: no residue of a
+%% chain's own hold is ever kept from it. A spawn's cost sets no default for
+%% the writes to the process it made.
+chain_hold_residue_is_given_back_test() ->
+    Opts = chain_opts(),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 150), #{}),
+    X = new_id(),
+    {{ok, _}, Root} = c_root(Opts, W, X, #{ <<"gas-limit">> => <<"120">> }),
+    c_compute(Opts, X, 1, Root, 1),
+    {{ok, _}, H1} = c_hop(Opts, X, 1, <<"1">>, X, #{}, #{}),
+    c_compute(Opts, X, 2, H1, 1),
+    ?assertEqual(20, held(Opts, W)),
+    {{ok, _}, _} = c_hop(Opts, X, 2, <<"1">>, X, #{}, #{}),
+    ?assertEqual(150, spent(Opts, W)),
+    ?assertEqual(0, held(Opts, W)),
+    % A spawn chain is no measure of a write's cost.
+    I = instance(Opts),
+    lib_gas_chain:update_estimate(I, real, key(X), <<>>, key(address(W)), 1000000, [], false),
+    ?assertEqual(undefined, lib_gas_ledger:get(I, {real, <<"estmax">>, key(X)}, undefined)).
 
 %% @doc The welcome grant is a float, not a gift: a wallet that spent 30 of its
 %% welcome writes and then deposits has its deposit less those 30 writes, the

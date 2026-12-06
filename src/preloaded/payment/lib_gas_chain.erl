@@ -37,7 +37,7 @@
 -export([mode/1, ledger/1, assignment_key/2, origin_key/5, sig_key/2]).
 -export([computed/5, slot_loaded/4, entry_done/3, sweep/2]).
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
--export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7]).
+-export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7, update_estimate/8]).
 -include("include/hb.hrl").
 
 %% How long a chain with no activity is held before it is released, the
@@ -385,7 +385,10 @@ record(I, L, CId, Info, Drawn, Backed, Over, Beyond, Fwd, Reason) ->
             Cost > lib_gas_ledger:get(I, {L, <<"accmax">>, P, A}, 0)
                 andalso lib_gas_ledger:put(I, {L, <<"accmax">>, P, A}, Cost),
             lib_gas_ledger:put(I, {L, <<"accname">>, P, A}, Display),
-            update_estimate(I, L, P, A, sampler(Info), Cost, [Loc || {Loc, _} <- Fwd])
+            % A spawn's cost is the spawn price: it is no measure of what a
+            % write to the process costs, so it sets no default for one.
+            update_estimate(I, L, P, A, sampler(Info), Cost, [Loc || {Loc, _} <- Fwd],
+                maps:get(<<"class">>, Info, <<"write">>) =/= <<"spawn">>)
     end,
     metric(I, gas_chain_released_total, [Reason], 1).
 
@@ -402,6 +405,9 @@ sampler(_) -> <<>>.
 %% estimate (`estmax') is the default for an `Action' of it never measured.
 %% The nodes its chains forwarded to are kept with it.
 update_estimate(I, L, P, A, Payer, Cost, Locs) ->
+    update_estimate(I, L, P, A, Payer, Cost, Locs, true).
+
+update_estimate(I, L, P, A, Payer, Cost, Locs, Default) ->
     Now = now_ms(),
     Key = {L, <<"estp">>, P, A},
     Live = live_samples(lib_gas_ledger:get(I, Key, #{}), Now),
@@ -413,7 +419,7 @@ update_estimate(I, L, P, A, Payer, Cost, Locs) ->
     Samples = newest(Live#{ Payer => Sample }, ?SAMPLES),
     lib_gas_ledger:put(I, Key, Samples),
     Est = percentile(Samples),
-    Est > decayed(lib_gas_ledger:get(I, {L, <<"estmax">>, P}, undefined), Now)
+    Default andalso Est > decayed(lib_gas_ledger:get(I, {L, <<"estmax">>, P}, undefined), Now)
         andalso lib_gas_ledger:put(I, {L, <<"estmax">>, P}, {Est, Now}),
     case Locs of
         [] -> ok;
