@@ -17,7 +17,7 @@ there it charges **every write**: each assignment the node's scheduler makes,
 at the moment it is made, against the exact message and process assigned.
 
 Prices, deposits, grants and the sponsor pool belong to a **desk**: a process
-on the node that publishes `prices`, `accounts` and `pool`. The device reads
+on the node that publishes `prices`, its accounts and `pool`. The device reads
 them every two seconds from the local process cache, never per request, and
 keeps what the node has charged itself:
 
@@ -78,7 +78,12 @@ not parse is ignored and the previous one stays in force. `surcharge` is not
 implemented and is ignored. Until the desk has published a table, everything
 is priced 0 (fail-open, §9).
 
-`accounts`: `{ <addr>: { "d": { <token>: deposited }, "g": { <grantee>: [limit, expires, token, created] } } }`.
+Accounts: when `deskinfo` (a JSON object) names `buckets`, the desk publishes
+them in `accounts-0` .. `accounts-<buckets - 1>`, and the device reads all of
+them as one map. A bucket that is absent or does not decode refuses the whole
+read: the last index stands, as a bucket's accounts must never read as no
+deposits. A desk without `buckets` publishes one `accounts` key. Either way a
+row is `{ <addr>: { "d": { <token>: deposited }, "g": { <grantee>: [limit, expires, token, created] } } }`.
 `expires` is epoch milliseconds (0 or null: never); `token` null means any
 token in `pay-order`. `pool`: `{ <token>: deposited }`. Each key may be a JSON
 string or a published map. Account and process IDs are compared lowercased.

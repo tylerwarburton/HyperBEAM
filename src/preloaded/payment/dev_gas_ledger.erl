@@ -3,8 +3,10 @@
 %%% them to balances held in ETS and written behind to the node's store.
 %%%
 %%% The desk is a process on the node. Every two seconds the device reads its
-%%% published `prices', `accounts' and `pool' keys from the local process cache
-%%% and rebuilds its index. A balance is what the desk says was deposited, plus
+%%% published `prices', accounts and `pool' keys from the local process cache
+%%% and rebuilds its index. Accounts are the `accounts-<n>' buckets that
+%%% `deskinfo.buckets' names, or a desk's single `accounts' key from before
+%%% buckets. A balance is what the desk says was deposited, plus
 %%% the first-deposit match, minus what this node has charged. A charge never
 %%% sends a message. See `specs/gas-ledger@1.0.md'.
 -module(dev_gas_ledger).
@@ -46,6 +48,8 @@
 -define(CHAIN_LEDGER, <<"chain">>).
 %% How long another node's answer about its desk is used.
 -define(PEER_MS, 600000).
+%% The most `accounts-<n>' buckets a desk may name (it publishes 64).
+-define(DESK_BUCKETS_MAX, 4096).
 -define(PEER_RETRY_MS, 30000).
 
 device_info(_) ->
@@ -2437,7 +2441,7 @@ index_desk(I, Desk, Slot, State, Opts) ->
             Old = prices_of(I),
             {[{prices, Old}, {prices_raw, lib_gas_ledger:desk_get(I, prices_raw, null)}], Old}
         end,
-    Accounts = as_map(published(<<"accounts">>, State, Opts)),
+    Accounts = desk_accounts(State, Opts),
     Pool = as_map(published(<<"pool">>, State, Opts)),
     AccountEntries =
         lists:flatmap(
@@ -2502,6 +2506,40 @@ parse_grant(Granter, G) ->
                 token => case Token of null -> undefined; <<>> -> undefined; T -> key(T) end,
                 created => opt_int(Created)
             }
+    end.
+
+%% @doc The desk's accounts, one map. A desk whose `deskinfo' names
+%% `buckets' publishes them in `accounts-0' .. `accounts-<buckets - 1>'; a desk
+%% from before buckets publishes one `accounts' key. Every key read must be
+%% there as a JSON object: an absent or unreadable one throws, so the last
+%% index stands rather than its accounts reading as no deposits.
+desk_accounts(State, Opts) ->
+    case field(<<"buckets">>, as_map(published(<<"deskinfo">>, State, Opts)), undefined) of
+        undefined -> desk_rows(<<"accounts">>, State, Opts);
+        Raw ->
+            N = int(Raw),
+            (N >= 1 andalso N =< ?DESK_BUCKETS_MAX) orelse throw({desk_buckets, Raw}),
+            lists:foldl(
+                fun(B, Acc) ->
+                    maps:merge(Acc, desk_rows(<<"accounts-", (integer_to_binary(B))/binary>>, State, Opts))
+                end,
+                #{},
+                lists:seq(0, N - 1)
+            )
+    end.
+
+desk_rows(Key, State, Opts) ->
+    Value =
+        case hb_maps:get(Key, State, undefined, Opts) of
+            Bin when is_binary(Bin) -> catch hb_json:decode(Bin);
+            Map when is_map(Map) -> hb_cache:ensure_all_loaded(hb_private:reset(Map), Opts);
+            Other -> Other
+        end,
+    case Value of
+        Decoded when is_map(Decoded) -> Decoded;
+        _ ->
+            ?event(warning, {gas_desk_accounts_unreadable, {key, Key}}),
+            throw({desk_accounts_unreadable, Key})
     end.
 
 %% @doc A published key of the desk, decoded from JSON if it is a string. An
@@ -2795,6 +2833,42 @@ set_desk(Opts, Accounts, Pool, PriceOverrides) ->
         <<"accounts">> => hb_json:encode(Accounts),
         <<"pool">> => hb_json:encode(Pool)
     },
+    {ok, _} = lib_process_cache:write(Desk, Slot, State, Opts),
+    ok = lib_gas_ledger:tick(instance(Opts)),
+    ok.
+
+%% Publish a desk state with its accounts in `N' buckets, as gas-desk.lua
+%% does, leaving out bucket `Missing' (or `none'). `Extra' is laid over it.
+set_desk_buckets(Opts, Accounts, N, Missing, Extra) ->
+    Desk = desk_id(Opts),
+    Slot = erlang:unique_integer([positive, monotonic]),
+    Buckets =
+        maps:fold(
+            fun(A, Row, Acc) ->
+                B = erlang:phash2(A, N),
+                Acc#{ B => (maps:get(B, Acc, #{}))#{ A => Row } }
+            end,
+            maps:from_list([{B, #{}} || B <- lists:seq(0, N - 1)]),
+            Accounts
+        ),
+    State =
+        maps:merge(
+            maps:from_list(
+                [
+                    {<<"accounts-", (integer_to_binary(B))/binary>>, hb_json:encode(Rows)}
+                ||
+                    {B, Rows} <- maps:to_list(Buckets), B =/= Missing
+                ]
+            ),
+            maps:merge(
+                #{
+                    <<"prices">> => hb_json:encode(test_prices(token(Opts), Desk, #{})),
+                    <<"pool">> => hb_json:encode(#{}),
+                    <<"deskinfo">> => hb_json:encode(#{ <<"buckets">> => N })
+                },
+                Extra
+            )
+        ),
     {ok, _} = lib_process_cache:write(Desk, Slot, State, Opts),
     ok = lib_gas_ledger:tick(instance(Opts)),
     ok.
@@ -3889,6 +3963,60 @@ unread_desk_is_visible_test() ->
     ?assert(refresh_age(I) >= 0.02),
     set_desk(Opts, #{}, #{}),
     ?assert(refresh_age(I) < 5).
+
+%% @doc A desk that publishes its accounts in `accounts-<n>' buckets is read
+%% whole, ahead of any `accounts' key it still has; and while a bucket is
+%% missing the read is refused, so the last index stands rather than the
+%% bucket's accounts reading as no deposits.
+desk_buckets_test() ->
+    Opts = test_opts(#{}),
+    I = instance(Opts),
+    A = ar_wallet:new(),
+    G = ar_wallet:new(),
+    Many =
+        maps:from_list(
+            [
+                {<<"acct-", (integer_to_binary(N))/binary>>, #{ <<"d">> => #{ token(Opts) => 1 } }}
+            ||
+                N <- lists:seq(1, 500)
+            ]
+        ),
+    Accounts =
+        maps:merge(
+            Many,
+            maps:merge(
+                deposit(Opts, address(A), 2 * ?PRICE),
+                #{
+                    address(G) =>
+                        #{
+                            <<"d">> => #{ token(Opts) => 1000 },
+                            <<"g">> => #{ address(A) => [?PRICE, 0, null, 2] }
+                        }
+                }
+            )
+        ),
+    Stale = #{ <<"accounts">> => hb_json:encode(deposit(Opts, address(A), 1)) },
+    ok = set_desk_buckets(Opts, Accounts, 64, none, Stale),
+    Dep = fun(W) -> lib_gas_ledger:desk_get(I, {dep, key(address(W)), key(token(Opts))}, 0) end,
+    ?assertEqual(502, length(lib_gas_ledger:desk_get(I, depositors, []))),
+    ?assertEqual(2 * ?PRICE, Dep(A)),
+    Write = fun() -> write(write_req(A, new_id()), Opts) end,
+    ?assertEqual({ok, true}, Write()),
+    ?assertEqual({ok, true}, Write()),
+    ?assertEqual({ok, true}, Write()),
+    ?assertEqual(2 * ?PRICE, spent(Opts, A)),
+    ?assertEqual(?PRICE, spent(Opts, G)),
+    Slot = lib_gas_ledger:desk_get(I, slot, undefined),
+    Bigger = maps:merge(Accounts, deposit(Opts, address(A), 10 * ?PRICE)),
+    ok = set_desk_buckets(Opts, Bigger, 64, erlang:phash2(address(A), 64), #{}),
+    ?assertEqual(Slot, lib_gas_ledger:desk_get(I, slot, undefined)),
+    ?assertEqual(2 * ?PRICE, Dep(A)),
+    ?assertEqual(502, length(lib_gas_ledger:desk_get(I, depositors, []))),
+    ok = set_desk_buckets(Opts, Bigger, 64, none, #{}),
+    ?assertEqual(10 * ?PRICE, Dep(A)),
+    % Neither buckets in `deskinfo' nor an `accounts' key: refused the same way.
+    ok = set_desk_buckets(Opts, #{}, 64, none, #{ <<"deskinfo">> => hb_json:encode(#{}) }),
+    ?assertEqual(10 * ?PRICE, Dep(A)).
 
 %% @doc (9) A delivery that leaves for another node is charged here, to its
 %% sender's owner, once: a copy re-signed for a redirect is the same
