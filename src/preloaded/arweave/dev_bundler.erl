@@ -17,7 +17,7 @@
 %%%
 %%% The endpoint is open: anyone may post, and every signer pays for its own
 %%% bytes from a balance it funded (below), so a stranger with no balance is
-%%% refused 402 before its signature is even checked, and costs the operator
+%%% refused 402 with nothing cached or queued, and costs the operator
 %%% nothing. `bundler-accept: anyone' instead takes every item at the node's
 %%% expense and keeps no ledger, for a node that charges through a payment
 %%% device. The node's own subsystems queue items in process
@@ -102,8 +102,10 @@ item(_Base, Req, Opts) ->
             {ok, SubjectKey} -> hb_maps:get(SubjectKey, Req, Req, Opts);
             error -> Req
         end,
+    % The server polls for credits, so it runs before anyone is funded.
+    ensure_server(Opts),
     case funded(ItemToProcess, Opts) of
-        {false, Signer} -> unpaid(Signer, 0, 1, Opts);
+        {false, Signer} -> unpaid(Signer, <<"0 winston">>, Opts);
         true ->
             case verify_message(ItemToProcess, Opts) of
                 {ok, Item} -> admit(Item, Req, Opts);
@@ -120,6 +122,7 @@ item(_Base, Req, Opts) ->
 %% in `Opts': the scheduler uploader's archive windows and spawns. Not a
 %% device key, so no request reaches it. Its signer pays as any other does.
 queue_local(Msg, Opts) ->
+    ensure_server(Opts),
     case verify_message(Msg, Opts) of
         {ok, Item} -> admit(Item, #{}, Opts);
         {error, Reason} ->
@@ -134,11 +137,11 @@ queue_local(Msg, Opts) ->
 %% `queued', `{posted, PostedAt}', `{complete, SeededAt}' or `not_found'. Not a key.
 item_state(ItemID, Opts) -> dev_bundler_cache:item_state(ItemID, Opts).
 
-%% Whether an item posted over HTTP may be checked at all: the signer it
-%% claims has a balance (or the node takes `anyone'). Asked before the
-%% signature is verified, so a stranger with nothing paid in costs one store
-%% read. A forged claim on a funded signer goes on to fail verification, and
-%% an item that claims no signer goes on to be refused as unsigned.
+%% Whether an item posted over HTTP is worth verifying and sizing: its signer
+%% has a balance (or the node takes `anyone'). The HTTP server has already
+%% checked the request's signature; this keeps an unfunded signer's item to
+%% one store read here, with nothing cached. An item that names no signer
+%% goes on to be refused as unsigned.
 funded(Item, Opts) ->
     case anyone(Opts) orelse addresses(hb_message:signers(Item, Opts)) of
         true -> true;
@@ -154,14 +157,14 @@ anyone(Opts) -> hb_opts:get(bundler_accept, <<"funded">>, Opts) =:= <<"anyone">>
 
 %% A 402 that tells the sender how to pay.
 unpaid(Signer, Balance, Price, Opts) ->
+    unpaid(Signer, <<(integer_to_binary(Balance))/binary, " winston; this item costs ",
+        (integer_to_binary(Price))/binary>>, Opts).
+unpaid(Signer, Shortfall, Opts) ->
     {error, #{
         <<"status">> => 402,
         <<"error">> => <<"bundler-balance-too-low">>,
         <<"details">> =>
-            <<"The bundler balance of ", Signer/binary, " is ",
-                (integer_to_binary(Balance))/binary,
-                " winston; this item costs ",
-                (integer_to_binary(Price))/binary,
+            <<"The bundler balance of ", Signer/binary, " is ", Shortfall/binary,
                 ". Fund it with an Arweave transfer to ",
                 (wallet_address(Opts))/binary,
                 " tagged Bundler-Credit: ", Signer/binary, ".">>
@@ -305,7 +308,8 @@ wallet_address(Opts) ->
 %% answered as a link to it, and a map by address would lose the address's
 %% case in header names.
 spend(_Base, Req, Opts) ->
-    Day = hb_util:bin(hb_maps:get(<<"day">>, Req, today(), Opts)),
+    ensure_server(Opts),
+    Day =hb_util:bin(hb_maps:get(<<"day">>, Req, today(), Opts)),
     Bytes = maps:from_list(dev_bundler_cache:spent(Day, Opts)),
     Balances = maps:from_list(dev_bundler_cache:balances(Opts)),
     Rows =
@@ -1181,8 +1185,8 @@ fee_test() ->
     ?assertError(_, fee_percent(#{ <<"bundler-fee-percent">> => -1 })).
 
 %% @doc The endpoint is open to anyone who paid: a stranger with no balance
-%% is refused 402 with nothing cached, before its signature is checked; once
-%% funded, its items are taken; a forged item on a funded signer is refused.
+%% is refused 402 with nothing cached; once funded, its items are taken; a
+%% forged item is refused 400 (the HTTP server checks every signature).
 open_to_funded_test_parallel() ->
     {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
         price => {200, <<"12345">>},
@@ -1198,9 +1202,8 @@ open_to_funded_test_parallel() ->
         Address = hb_util:human_id(ar_wallet:to_address(Wallet)),
         ?assertMatch({error, #{ <<"status">> := 402 }},
             post_data_item(Node, new_data_item(1, 100, Wallet), #{})),
-        % Unfunded and forged: 402 all the same, the signature never checked.
         Forged = (new_data_item(2, 100, Wallet))#tx{ data = <<"changed">> },
-        ?assertMatch({error, #{ <<"status">> := 402 }}, post_data_item(Node, Forged, #{})),
+        ?assertMatch({error, #{ <<"status">> := 400 }}, post_data_item(Node, Forged, #{})),
         ?assertEqual([], dev_bundler_cache:list_item_ids(Opts)),
         ok = credit(<<"transfer">>, Address, 1_000_000_000, Opts),
         ?assertMatch({ok, _}, post_data_item(Node, new_data_item(3, 100, Wallet), #{})),
