@@ -503,7 +503,9 @@ cache_delete(#{ cache := Cache }, Key) ->
 hung_tick_never_stops_the_owner_test() ->
     Store = hb_test_utils:test_store(hb_store_lmdb),
     Name = <<"hung-tick-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
-    Opts = #{ gas_node_name => Name, gas_store => Store, gas_tick_deadline_ms => 300 },
+    % Binary keys, as a node's config has them: `hb_opts:get/3' canonicalises
+    % an atom key to its dashed binary and never matches an atom-keyed map.
+    Opts = #{ <<"gas-node-name">> => Name, <<"gas-store">> => Store, <<"gas-tick-deadline-ms">> => 300 },
     Test = self(),
     OnTick =
         fun(_I, _) ->
