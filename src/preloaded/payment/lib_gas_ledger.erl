@@ -24,6 +24,18 @@
 %%% A conditional debit is one `ets:select_replace/2' on one row: it adds to
 %%% the row only if the sum stays within a limit, atomically, so concurrent
 %%% charges never overspend and never pass through a single process.
+%%%
+%%% `rows' is ordered by key, and every key is a tuple that begins with its
+%%% ledger and its kind (`{real, <<"cfwd">>, Chain, Node}'). A select whose
+%%% pattern binds those leading elements visits only the rows that begin with
+%%% them, so its cost is the rows it matches, never the table. In a hashed
+%%% table the same select read every row: releasing one gas chain read all of
+%%% them (`lib_gas_chain:release/4'), on the computing, delivering and
+%%% scheduling paths, and the rows grow with every chain in flight. On
+%%% Paralith (2026-12-07; 316,689 chains in flight, ~2M rows) that was ~300 ms
+%%% added to every slot that ended a chain, which held PUSD L1 to a few slots
+%%% a second, and the owner's tick never finished a sweep before it was
+%%% killed.
 -module(lib_gas_ledger).
 -export([instance/3, running/1, stop/1, flush/1, tick/1]).
 -export([add_upto/4, take/4, add/3, get/3, sub/3, insert_new/2, put/3]).
@@ -44,6 +56,9 @@
 -define(USAGE_HOURS, 25).
 %% The most rows written to the store in one batch.
 -define(FLUSH_BATCH, 5000).
+%% The ledgers a key may begin with (`dev_gas_ledger': `real' in enforce,
+%% `shadow' otherwise, and `<<"chain">>' for gas chains in shadow).
+-define(LEDGERS, [real, shadow, <<"chain">>]).
 
 %%% Instances
 
@@ -109,7 +124,7 @@ spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
                     name => Name,
                     owner => self(),
                     durable => Durable,
-                    rows => Table(set, [{write_concurrency, auto}, {read_concurrency, true}]),
+                    rows => new_rows(),
                     dirty => Table(set, [{write_concurrency, auto}]),
                     gone => Table(set, [{write_concurrency, auto}]),
                     desk => Table(set, [{read_concurrency, true}]),
@@ -137,6 +152,11 @@ spawn_owner(Name, RawOpts, {OnTick, Durable}) ->
         {'DOWN', Mon, process, Owner, Reason} ->
             erlang:error({gas_ledger_start_failed, Reason})
     end.
+
+%% The rows table: ordered by key, so a select that binds a key's leading
+%% elements reads only the rows that begin with them (see the module doc).
+new_rows() ->
+    ets:new(gas_ledger, [ordered_set, public, {write_concurrency, auto}, {read_concurrency, true}]).
 
 loop(I, Opts, OnTick) -> loop(I, Opts, OnTick, idle).
 
@@ -473,7 +493,9 @@ bump(I = #{ rows := Rows }, Key, Amount) ->
     catch error:badarg -> undefined
     end.
 
-%% @doc The rows that match an ETS match specification.
+%% @doc The rows that match an ETS match specification. A pattern that binds
+%% the key's ledger and kind reads only those rows; one that leaves them
+%% unbound reads the whole table.
 select(#{ rows := Rows }, Spec) -> ets:select(Rows, Spec).
 
 %% Mark a durable row for the next flush.
@@ -527,20 +549,30 @@ usage_add(#{ usage := Usage }, Hour, Account, Display, Units) ->
 
 %% Drop expired cache entries; usage rows and hourly pool and node rows older
 %% than `?USAGE_HOURS'; per-IP rows older than yesterday; and free-transfer
-%% counts older than two minutes. None of these is durable.
+%% counts older than two minutes. None of these is durable. Each select names
+%% one ledger and one kind, so it reads only those rows (`new_rows/0'): the
+%% rows a select of several patterns reads span all of them.
 prune_usage(#{ usage := Usage, cache := Cache, rows := Rows }) ->
     Now = erlang:system_time(millisecond),
     ets:select_delete(Cache, [{{'_', '_', '$1'}, [{is_integer, '$1'}, {'<', '$1', Now}], [true]}]),
     Minute = erlang:system_time(second) div 60,
-    ets:select_delete(Rows, [{{{'_', freeq, '_', '_', '$1'}, '_'}, [{'<', '$1', Minute - 1}], [true]}]),
     Oldest = erlang:system_time(second) div 3600 - ?USAGE_HOURS,
     ets:select_delete(Usage, [{{{'$1', '_'}, '_', '_', '_'}, [{'<', '$1', Oldest}], [true]}]),
-    ets:select_delete(Rows, [{{{'_', poolhour, '$1', '_'}, '_'}, [{'<', '$1', Oldest}], [true]}]),
-    ets:select_delete(Rows, [{{{'_', nodehour, '$1'}, '_'}, [{'<', '$1', Oldest}], [true]}]),
     % Daily IP counts: today's and yesterday's are kept.
     Yesterday = erlang:system_time(second) div 86400 - 1,
-    ets:select_delete(Rows, [{{{'_', ipday, '_', '$1'}, '_'}, [{'<', '$1', Yesterday}], [true]}]),
-    ets:select_delete(Rows, [{{{'_', v6day, '_', '$1'}, '_'}, [{'<', '$1', Yesterday}], [true]}]).
+    [
+        ets:select_delete(Rows, [Spec])
+    ||
+        L <- ?LEDGERS,
+        Spec <- [
+            {{{L, freeq, '_', '_', '$1'}, '_'}, [{'<', '$1', Minute - 1}], [true]},
+            {{{L, poolhour, '$1', '_'}, '_'}, [{'<', '$1', Oldest}], [true]},
+            {{{L, nodehour, '$1'}, '_'}, [{'<', '$1', Oldest}], [true]},
+            {{{L, ipday, '_', '$1'}, '_'}, [{'<', '$1', Yesterday}], [true]},
+            {{{L, v6day, '_', '$1'}, '_'}, [{'<', '$1', Yesterday}], [true]}
+        ]
+    ],
+    ok.
 
 %%% Cache
 
@@ -618,6 +650,25 @@ hung_tick_never_stops_the_owner_test() ->
     ?assertEqual(ok, tick(I)),
     stop(Opts),
     persistent_term:erase({hung_tick, Name}).
+
+%% @doc The owner's prune reads only the rows it prunes, however many other
+%% rows the ledger holds, and still prunes them. (2026-12-07: in a hashed
+%% table each of its five selects read all ~2M rows on Paralith, every tick.)
+prune_reads_only_its_rows_test() ->
+    Table = fun() -> ets:new(gas_ledger_test, [set, public]) end,
+    I = #{ rows => new_rows(), usage => Table(), cache => Table() },
+    Rows = maps:get(rows, I),
+    ets:insert(Rows, [{{real, <<"cslot">>, <<"p">>, N}, #{}} || N <- lists:seq(1, 300000)]),
+    Minute = erlang:system_time(second) div 60,
+    Day = erlang:system_time(second) div 86400,
+    Old = [{real, freeq, <<"t">>, <<"w">>, Minute - 5}, {shadow, ipday, <<"ip">>, Day - 3}],
+    Fresh = [{real, freeq, <<"t">>, <<"w">>, Minute}, {shadow, ipday, <<"ip">>, Day}],
+    ets:insert(Rows, [{K, 1} || K <- Old ++ Fresh]),
+    {Us, _} = timer:tc(fun() -> [prune_usage(I) || _ <- lists:seq(1, 20)] end),
+    ?assertEqual([], [K || K <- Old, ets:member(Rows, K)]),
+    ?assertEqual(Fresh, [K || K <- Fresh, ets:member(Rows, K)]),
+    ?assertEqual(300004 - length(Old), ets:info(Rows, size)),
+    ?assertMatch(N when N < 1000000, Us).
 
 %% @doc A flush whose write fails keeps its rows dirty, and the next flush
 %% writes them: a row is never lost because one write failed.

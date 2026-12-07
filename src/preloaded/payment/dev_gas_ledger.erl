@@ -5302,6 +5302,36 @@ chain_released_while_waiting_test() ->
     ?assertEqual([], lib_gas_ledger:select(I, [{{{real, <<"cslot">>, key(A), 1}, '_'}, [], ['$_']}])),
     ?assertEqual([], lib_gas_ledger:select(I, [{{{real, <<"cloaded">>, key(A), 1}, '_'}, [], ['$_']}])).
 
+%% @doc Releasing a chain reads that chain's rows, not every chain's: fifty
+%% releases with 300,000 other rows in flight cost what they cost with none,
+%% and each still takes its forwards with it. (Paralith, 2026-12-07: each
+%% release read all ~2M rows, ~300 ms on the computing path of every slot
+%% that ended a chain, and PUSD L1 fell 49,800 slots behind its schedule.)
+chain_release_reads_only_its_rows_test() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    ets:insert(maps:get(rows, I),
+        [{{real, <<"cslot">>, <<"filler">>, N}, #{}} || N <- lists:seq(1, 300000)]),
+    Acc = <<"payer">>,
+    CIds = lists:seq(1, 50),
+    lists:foreach(
+        fun(CId) ->
+            lib_gas_ledger:put(I, {real, <<"chain">>, CId},
+                #{ <<"process">> => <<"p">>, <<"display">> => <<"p">>, <<"action">> => <<"Go">>,
+                    <<"estimate">> => 0, <<"limit">> => 0, <<"ended">> => null,
+                    <<"payer">> => Acc, <<"account">> => Acc, <<"reserved">> => false,
+                    <<"orphan">> => true }),
+            lib_gas_ledger:put(I, {real, <<"cfly">>, CId}, 1),
+            lib_gas_ledger:put(I, {real, <<"cfwd">>, CId, <<"https://peer">>}, CId)
+        end,
+        CIds),
+    {Us, _} = timer:tc(fun() -> [lib_gas_chain:release(I, real, CId, quiet) || CId <- CIds] end),
+    ?assertEqual([], lib_gas_ledger:select(I, [{{{real, <<"cfwd">>, '_', '_'}, '_'}, [], ['$_']}])),
+    ?assertEqual([], lib_gas_ledger:select(I, [{{{real, <<"chain">>, '_'}, '_'}, [], ['$_']}])),
+    ?assertMatch([#{ <<"chain">> := 50, <<"forwarded">> := #{ <<"https://peer">> := 50 } } | _],
+        lib_gas_chain:recent(I, real)),
+    ?assertMatch(N when N < 1000000, Us).
+
 %% @doc A push from another node holds one estimate and nothing a process
 %% wrote: a `Gas-Limit' on it is ignored. One that cannot be paid is refused
 %% with a terminal `gas', so the pushing node's deliverer stops.

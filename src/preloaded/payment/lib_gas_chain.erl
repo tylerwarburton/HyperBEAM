@@ -279,13 +279,13 @@ sweep(I, Opts) ->
             Idle = lib_gas_ledger:select(I,
                 [{{{L, <<"cseen">>, '$1'}, '$2'}, [{'<', '$2', Now - ?IDLE_MS}], ['$1']}]),
             lists:foreach(fun(CId) -> release(I, L, CId, idle) end, Idle),
+            % One select per kind: each reads only its own rows.
             Members =
-                lib_gas_ledger:select(I,
-                    [
-                        {{{L, T, '_', '_'}, '_'}, [], ['$_']}
-                    ||
-                        T <- ?MEMBERSHIP
-                    ]),
+                lists:append([
+                    lib_gas_ledger:select(I, [{{{L, T, '_', '_'}, '_'}, [], ['$_']}])
+                ||
+                    T <- ?MEMBERSHIP
+                ]),
             [
                 lib_gas_ledger:remove(I, Key)
             ||
