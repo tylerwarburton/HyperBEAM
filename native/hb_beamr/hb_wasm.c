@@ -505,6 +505,11 @@ void wasm_execute_function(void* raw) {
     drv_unlock(proc->is_running);
 }
 
+// The number of 32-bit cells the runtime uses for a value of the given kind.
+static uint32_t wasm_val_cells(wasm_valkind_t kind) {
+    return (kind == WASM_I64 || kind == WASM_F64) ? 2 : 1;
+}
+
 int wasm_execute_indirect_function(Proc* proc, const char *field_name, const wasm_val_vec_t* input_args, wasm_val_vec_t* output_results) {
 
 
@@ -578,58 +583,48 @@ int wasm_execute_indirect_function(Proc* proc, const char *field_name, const was
         wasm_ref_delete(function_ref);
         return -1;
     }
-    // The called function returns its results in `argv', so `argv' must
-    // have room for the larger of the arguments and two 64-bit words per
-    // result.
-    uint64_t result_words = result_types->size * 2;
-    wasm_functype_delete(function_type);
-    wasm_func_delete(func);
-    wasm_ref_delete(function_ref);
-
-    // Prepare the arguments for the function call
-    wasm_val_vec_t prepared_args;
-        // If there are no arguments or only one argument (function index), no preparation is needed
-    if (input_args->size <= 1) {
-        DRV_DEBUG("Not enough arguments to create new wasm_val_vec_t");
-        return 0;
+    // The called function takes the arguments the import passes after the
+    // function index.
+    size_t param_count = param_types->size;
+    bool params_match = param_count == input_args->size - 1;
+    for (size_t j = 0; params_match && j < param_count; ++j) {
+        params_match =
+            wasm_valtype_kind(param_types->data[j]) ==
+                input_args->data[j + 1].kind;
+    }
+    if (!params_match) {
+        DRV_DEBUG("Function at index %d does not match the import", function_index);
+        wasm_functype_delete(function_type);
+        wasm_func_delete(func);
+        wasm_ref_delete(function_ref);
+        return -1;
     }
 
-    // Allocate memory for the prepared arguments
-    wasm_val_t* prepared_data = malloc(sizeof(wasm_val_t) * (input_args->size - 1));
-
-    // Copy the arguments starting from the second element (skip function index)
-    for (size_t i = 1; i < input_args->size; ++i) {
-        prepared_data[i - 1] = input_args->data[i];
+    // `wasm_runtime_call_indirect' takes its arguments, and gives back its
+    // results, as 32-bit cells in `argv': one cell for a 32-bit value and
+    // two for a 64-bit value. `argv' has room for the larger of the two.
+    uint32_t argc = 0;
+    for (size_t j = 0; j < param_count; ++j) {
+        argc += wasm_val_cells(wasm_valtype_kind(param_types->data[j]));
     }
-
-    // Create a new wasm_val_vec_t with the prepared arguments
-    wasm_val_vec_new(&prepared_args, input_args->size - 1, prepared_data);
-    free(prepared_data);
-    DRV_DEBUG("Prepared %zu arguments for function call", prepared_args.size);
-
-    uint64_t argc = prepared_args.size;
-    uint64_t argv_words = result_words > argc ? result_words : argc;
-    uint64_t* argv = malloc(sizeof(uint64_t) * (argv_words > 0 ? argv_words : 1));
-    
-    // Convert prepared arguments to an array of 64-bit integers
-    for (uint64_t i = 0; i < argc; ++i) {
-        argv[i] = prepared_args.data[i].of.i64;
+    uint32_t result_cells = 0;
+    for (size_t k = 0; k < result_types->size; ++k) {
+        result_cells += wasm_val_cells(wasm_valtype_kind(result_types->data[k]));
     }
+    uint32_t argv_cells = result_cells > argc ? result_cells : argc;
+    uint32_t* argv = malloc(sizeof(uint32_t) * (argv_cells > 0 ? argv_cells : 1));
 
-
-    /* ---------------- STACK SAVE -----------------*/
-
-    // const char* stack_save_name = "emscripten_stack_get_current";
-    // wasm_val_t *stack_save_params = NULL;
-    // wasm_val_t stack_save_results[1];
-    // if (call_exported_function_runtime(proc, stack_save_name, stack_save_params, stack_save_results) != 0) {
-    //     DRV_DEBUG("Failed to call stack save function");
-    // }
-
-    /* ---------------- STACK SAVE -----------------*/
+    uint32_t cell = 0;
+    for (size_t j = 0; j < param_count; ++j) {
+        const wasm_val_t* arg = &input_args->data[j + 1];
+        uint32_t cells = wasm_val_cells(arg->kind);
+        memcpy(&argv[cell], &arg->of, sizeof(uint32_t) * cells);
+        cell += cells;
+    }
+    DRV_DEBUG("Prepared %zu arguments in %u cells", param_count, argc);
 
     // Attempt to call the function and check for any exceptions
-    if (!wasm_runtime_call_indirect(proc->exec_env, function_index, argc, (uint32_t*)argv)) {
+    if (!wasm_runtime_call_indirect(proc->exec_env, function_index, argc, argv)) {
         wasm_module_inst_t module_inst = wasm_runtime_get_module_inst(proc->exec_env);
         if (wasm_runtime_get_exception(module_inst)) {
             DRV_DEBUG("%s", wasm_runtime_get_exception(module_inst));
@@ -638,16 +633,22 @@ int wasm_execute_indirect_function(Proc* proc, const char *field_name, const was
         result = -1;
     }
 
-    if(result != 0) {
-
-    
-
+    if (result == 0) {
+        cell = 0;
+        for (size_t k = 0; k < result_types->size; ++k) {
+            wasm_val_t* res = &output_results->data[k];
+            res->kind = wasm_valtype_kind(result_types->data[k]);
+            uint32_t cells = wasm_val_cells(res->kind);
+            memset(&res->of, 0, sizeof(res->of));
+            memcpy(&res->of, &argv[cell], sizeof(uint32_t) * cells);
+            cell += cells;
+        }
     }
 
-
-    // Free allocated memory
     free(argv);
-    wasm_val_vec_delete(&prepared_args);
+    wasm_functype_delete(function_type);
+    wasm_func_delete(func);
+    wasm_ref_delete(function_ref);
     DRV_DEBUG("Function call completed successfully");
     return result;
 }

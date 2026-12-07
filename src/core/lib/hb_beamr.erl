@@ -450,6 +450,80 @@ void_import_test() ->
     ?assertEqual({ok, []}, call(WASM, "run", [])),
     stop(WASM).
 
+%% @doc An `invoke_*' import passes every argument to the function in the
+%% table and returns its result. The module holds `sub(A, B) = A - B' at
+%% table index 1 and exports `run(A, B)', which calls it through the import.
+indirect_call_i32_args_test() ->
+    Module =
+        <<
+            0, "asm", 1, 0, 0, 0,
+            1, 14, 2,
+                16#60, 3, 16#7F, 16#7F, 16#7F, 1, 16#7F,
+                16#60, 2, 16#7F, 16#7F, 1, 16#7F,
+            2, 18, 1, 3, "env", 10, "invoke_iii", 16#00, 0,
+            3, 3, 2, 1, 1,
+            4, 4, 1, 16#70, 0, 2,
+            5, 3, 1, 0, 1,
+            7, 35, 2, 3, "run", 16#00, 2,
+                25, "__indirect_function_table", 16#01, 0,
+            9, 7, 1, 0, 16#41, 1, 16#0B, 1, 1,
+            16#0A, 20, 2,
+                7, 0, 16#20, 0, 16#20, 1, 16#6B, 16#0B,
+                10, 0, 16#41, 1, 16#20, 0, 16#20, 1, 16#10, 0, 16#0B
+        >>,
+    {ok, WASM, _Imports, _Exports} = start(Module),
+    ?assertMatch({ok, [7], _}, call(WASM, "run", [10, 3], fun stub/3, #{})),
+    ?assertMatch({ok, [-5], _}, call(WASM, "run", [3, 8], fun stub/3, #{})),
+    stop(WASM).
+
+%% @doc The same call with 64-bit arguments and a 64-bit result.
+indirect_call_i64_args_test() ->
+    Module =
+        <<
+            0, "asm", 1, 0, 0, 0,
+            1, 14, 2,
+                16#60, 3, 16#7F, 16#7E, 16#7E, 1, 16#7E,
+                16#60, 2, 16#7E, 16#7E, 1, 16#7E,
+            2, 18, 1, 3, "env", 10, "invoke_jjj", 16#00, 0,
+            3, 3, 2, 1, 1,
+            4, 4, 1, 16#70, 0, 2,
+            5, 3, 1, 0, 1,
+            7, 35, 2, 3, "run", 16#00, 2,
+                25, "__indirect_function_table", 16#01, 0,
+            9, 7, 1, 0, 16#41, 1, 16#0B, 1, 1,
+            16#0A, 20, 2,
+                7, 0, 16#20, 0, 16#20, 1, 16#7D, 16#0B,
+                10, 0, 16#41, 1, 16#20, 0, 16#20, 1, 16#10, 0, 16#0B
+        >>,
+    {ok, WASM, _Imports, _Exports} = start(Module),
+    ?assertMatch({ok, [7], _}, call(WASM, "run", [10, 3], fun stub/3, #{})),
+    ?assertMatch({ok, [-5], _}, call(WASM, "run", [3, 8], fun stub/3, #{})),
+    stop(WASM).
+
+%% @doc An `invoke_*' import with only a function index still calls the
+%% function: `answer() = 42' at table index 1, called by `run()'.
+indirect_call_no_args_test() ->
+    Module =
+        <<
+            0, "asm", 1, 0, 0, 0,
+            1, 10, 2,
+                16#60, 1, 16#7F, 1, 16#7F,
+                16#60, 0, 1, 16#7F,
+            2, 16, 1, 3, "env", 8, "invoke_i", 16#00, 0,
+            3, 3, 2, 1, 1,
+            4, 4, 1, 16#70, 0, 2,
+            5, 3, 1, 0, 1,
+            7, 35, 2, 3, "run", 16#00, 2,
+                25, "__indirect_function_table", 16#01, 0,
+            9, 7, 1, 0, 16#41, 1, 16#0B, 1, 1,
+            16#0A, 13, 2,
+                4, 0, 16#41, 42, 16#0B,
+                6, 0, 16#41, 1, 16#10, 0, 16#0B
+        >>,
+    {ok, WASM, _Imports, _Exports} = start(Module),
+    ?assertMatch({ok, [42], _}, call(WASM, "run", [], fun stub/3, #{})),
+    stop(WASM).
+
 indirect_table_kind_test() ->
     Module =
         <<
