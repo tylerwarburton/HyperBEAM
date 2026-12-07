@@ -634,6 +634,7 @@ ask_peer(I, Key, Ask) ->
             spawn(fun() ->
                 case catch Ask() of
                     {ok, Answer} -> lib_gas_ledger:cache_put(I, Key, Answer, TTL);
+                    {ok, Answer, Brief} -> lib_gas_ledger:cache_put(I, Key, Answer, min(TTL, Brief));
                     _ -> ok
                 end
             end),
@@ -649,7 +650,15 @@ nonneg_opt(Key, Default, Opts) ->
 probe_peer(I, Loc, Opts) ->
     case peer_json(Loc, <<"/~gas-ledger@1.0/prices">>, Opts) of
         {ok, #{ <<"prices">> := #{ <<"tokens">> := Tokens } }} when is_map(Tokens) ->
-            verdict(families(I, Opts), Tokens);
+            Ours = families(I, Opts),
+            case {verdict(Ours, Tokens), stated(I, Opts)} of
+                % A verdict resting on a token of ours that showed no lane
+                % info is kept only briefly: a lane still loading after a
+                % restart shows none, and a node judged every peer unpayable
+                % for ten minutes after each roll on that.
+                {{ok, V}, false} -> {ok, V, ?PEER_RETRY_MS};
+                {Res, _} -> Res
+            end;
         {ok, _} -> {ok, free};
         absent -> {ok, free};
         error -> error
@@ -665,18 +674,24 @@ verdict(Ours, Tokens) ->
         _ -> {ok, payable}
     end.
 
-%% Our desk's families, or `unknown' while a token's state cannot be read
-%% here: no peer is judged on part of them.
+%% Our desk's families, or `unknown' while the desk has no price table yet or
+%% a token's state cannot be read here: no peer is judged on part of them.
 families(I, Opts) ->
-    IDs =
-        case prices(I) of
-            #{ tokens := T } -> [ID || #{ id := ID } <- maps:values(T)];
-            _ -> []
-        end,
+    IDs = desk_tokens(I),
     Roots = [token_root(I, ID, Opts) || ID <- IDs],
-    case lists:member(unknown, Roots) of
+    case IDs == [] orelse lists:member(unknown, Roots) of
         true -> unknown;
         false -> lists:usort(lists:append(lists:zipwith(fun family/2, IDs, Roots)))
+    end.
+
+%% Whether every token of our desk had its root stated by its lane.
+stated(I, Opts) ->
+    lists:all(fun(ID) -> token_root(I, ID, Opts) =/= ID end, desk_tokens(I)).
+
+desk_tokens(I) ->
+    case prices(I) of
+        #{ tokens := T } -> [ID || #{ id := ID } <- maps:values(T)];
+        _ -> []
     end.
 
 %% A token's family: the token, and the root its lane names.
@@ -689,12 +704,16 @@ stated_root(_) -> undefined.
 %% @doc The root a token's lane names (`laneinfo.root' in its published
 %% state here), or the token itself for one that publishes no lane info (a
 %% root, or a token with no lanes); `unknown' while its state cannot be read
-%% here. Kept for `?PEER_MS'.
+%% here. A stated root is kept for `?PEER_MS'; "no lane info" only for
+%% `?PEER_RETRY_MS', since a lane whose state is still loading shows none.
 token_root(I, ID, Opts) ->
     case lib_gas_ledger:cache_get(I, {token_root, ID}) of
         {ok, Root} -> Root;
         not_found ->
             case catch lane_root(ID, Opts) of
+                ID ->
+                    lib_gas_ledger:cache_put(I, {token_root, ID}, ID, ?PEER_RETRY_MS),
+                    ID;
                 Root when is_binary(Root) ->
                     lib_gas_ledger:cache_put(I, {token_root, ID}, Root, ?PEER_MS),
                     Root;

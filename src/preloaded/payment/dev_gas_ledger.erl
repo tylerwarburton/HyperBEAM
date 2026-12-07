@@ -4819,6 +4819,28 @@ chain_peer_family() ->
     ?assertEqual(unknown, lib_gas_chain:token_root(instance(Unread), token(Unread), Unread)),
     ?assertEqual(payable, lib_gas_chain:peer_status(instance(Unread), StrangerLoc, Unread)).
 
+%% @doc Our own lane read before its lane info has loaded (a restart) shows no
+%% root. Every peer of another token is then judged unpayable, so that verdict,
+%% and the root it rests on, are kept for seconds, not `?PEER_MS': after the
+%% rc8 roll Paralith ended every cross-node chain `unpayable' for ten minutes.
+chain_peer_boot_test_() ->
+    {timeout, 120, fun chain_peer_boot/0}.
+chain_peer_boot() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    set_desk(Opts, #{}, #{}),
+    {ok, _} = lib_process_cache:write(token(Opts), 1, #{ <<"balances">> => #{} }, Opts),
+    Token = token(Opts),
+    ?assertEqual(Token, lib_gas_chain:token_root(I, Token, Opts)),
+    {_, SiblingLoc} = peer_node(new_id()),
+    ?assertEqual(unpayable, probed(Opts, SiblingLoc)),
+    Left = fun(Key) ->
+        [{_, _, Expires}] = ets:lookup(maps:get(cache, I), Key),
+        Expires - erlang:system_time(millisecond)
+    end,
+    ?assert(Left({peer, SiblingLoc}) =< ?PEER_RETRY_MS),
+    ?assert(Left({token_root, Token}) =< ?PEER_RETRY_MS).
+
 %% @doc A push to another node from a slot of no chain here (the RNG beacon
 %% answering a casino on the public node) is paid by its sender's backers,
 %% like any orphan hop, and leaves: the peer is on a lane of our root, so it
