@@ -5296,7 +5296,8 @@ chain_push_runs_on_forwarded_units_test() ->
 %% node, whatever it claims to forward: two such nodes would otherwise bounce a
 %% message between them for ever, each paying the other's hold.
 chain_unsigned_push_stays_here_test() ->
-    Opts = chain_opts(),
+    % An estimate large enough that the hold alone would pay the departure.
+    Opts = chain_opts(#{ <<"gas-chain-default-writes">> => 20 }),
     I = instance(Opts),
     Peer = ar_wallet:new(),
     set_desk(Opts, deposit(Opts, address(Peer), 10000), #{}),
