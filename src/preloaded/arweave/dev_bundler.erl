@@ -257,14 +257,16 @@ price(Size, ChunkPrice) -> (Size * ChunkPrice + ?DATA_CHUNK_SIZE - 1) div ?DATA_
 chunk_price(Opts) ->
     TTL = hb_util:int(hb_opts:get(bundler_price_ttl_ms, 600000, Opts)),
     Now = erlang:monotonic_time(millisecond),
-    case persistent_term:get({?MODULE, chunk_price}, undefined) of
+    % One price per gateway: nodes in one VM may price by different ones.
+    Key = {?MODULE, chunk_price, hb_opts:get(gateway, default, Opts)},
+    case persistent_term:get(Key, undefined) of
         {At, Price} when Now - At < TTL -> {ok, Price};
         _ ->
             case hb_ao:resolve(#{ <<"device">> => <<"arweave@2.9">> },
                     #{ <<"path">> => <<"/price">>, <<"size">> => ?DATA_CHUNK_SIZE }, Opts) of
                 {ok, P} ->
                     Price = hb_util:int(P),
-                    persistent_term:put({?MODULE, chunk_price}, {Now, Price}),
+                    persistent_term:put(Key, {Now, Price}),
                     {ok, Price};
                 Error -> {error, {price_unavailable, Error}}
             end
@@ -435,7 +437,8 @@ send_topup(Signed, Opts) ->
         ?event(bundler_short, {bundler_topup, {id, TXID}, {to, To}, {for, For},
             {amount, Amount}}),
         {ok, #{
-            <<"id">> => TXID,
+            % Not `id': that is the reply message's own.
+            <<"transfer">> => TXID,
             <<"bundler">> => bundler_name(Bundler),
             <<"from">> => From,
             <<"wallet">> => To,
@@ -541,9 +544,15 @@ transfer(To, Amount, Tags, Opts) ->
             data = <<>>,
             data_size = 0
         }, Wallet)),
-        Committed = hb_message:convert(TX, <<"structured@1.0">>, <<"tx@1.0">>, Opts),
-        {ok, _} ?= hb_ao:resolve(Arweave,
-            Committed#{ <<"path">> => <<"tx">>, <<"method">> => <<"POST">> }, Opts),
+        % Posted as the signed header itself, to the gateway deposits are
+        % read from, so the ID replied is the one mined.
+        Gateway = credit_gateway(Opts),
+        Body = hb_json:encode(ar_tx:tx_to_json_struct(TX)),
+        {ok, {{_, Status, _}, _, Reply}} ?= hb_http_gate:httpc_request(post,
+            {Gateway ++ "/tx", [], "application/json", Body},
+            [{timeout, 30000}], [{body_format, binary}], Opts),
+        true ?= (Status >= 200 andalso Status < 300) orelse
+            {error, {gateway_refused, Status, why(Reply)}},
         {ok, hb_util:human_id(TX#tx.id), hb_util:int(Reward)}
     else
         {error, Reason} -> refuse(502, <<"transfer-failed">>, why(Reason));
@@ -1671,7 +1680,8 @@ balance_test_parallel() ->
         ?assertEqual(<<"Bundler-Credit">>, Get(<<"credit-tag">>, Terms)),
         ?assertEqual(30, hb_util:int(Get(<<"fee-percent">>, Terms))),
         ?assertEqual(3, hb_util:int(Get(<<"confirmations">>, Terms))),
-        ?assertEqual(3000, hb_util:int(Get(<<"chunk-price">>, Terms))),
+        % The chunk price is cached node-wide, so another test's may be read.
+        ?assert(hb_util:int(Get(<<"chunk-price">>, Terms)) > 0),
         ?assertEqual(not_found, hb_ao:get(<<"balance">>, Terms, not_found, #{})),
         Path = <<"/~bundler@1.0/balance?address=", Address/binary>>,
         {ok, Zero} = hb_http:get(Node, Path, #{}),
@@ -1700,7 +1710,10 @@ topup_test_parallel() ->
         tx_anchor => {200, hb_util:encode(rand:bytes(32))}
     }),
     try
-        Base = maps:remove(<<"bundler-accept">>, GatewayOpts),
+        % Transfers are posted to the gateway deposits are read from.
+        Base = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"bundler-credit-gateway">> => maps:get(<<"gateway">>, GatewayOpts)
+        },
         Addr = fun(W) -> hb_util:human_id(ar_wallet:to_address(W)) end,
         BundlerWallet = ar_wallet:new(),
         BundlerNode = hb_http_server:start_node(Base#{
@@ -1754,7 +1767,7 @@ topup_test_parallel() ->
         [TXReq] = hb_mock_server:get_requests(tx, 1, ServerHandle),
         TX = ar_tx:json_struct_to_tx(hb_json:decode(maps:get(<<"body">>, TXReq))),
         ?assert(ar_tx:verify(TX)),
-        ?assertEqual(Get(<<"id">>), hb_util:human_id(TX#tx.id)),
+        ?assertEqual(Get(<<"transfer">>), hb_util:human_id(TX#tx.id)),
         ?assertEqual(ar_wallet:to_address(BundlerWallet), TX#tx.target),
         ?assertEqual(ar_wallet:to_address(NodeWallet),
             ar_wallet:to_address(TX#tx.owner, TX#tx.signature_type)),
@@ -1850,7 +1863,11 @@ turbo_test_parallel() ->
         ?assertMatch(#{ <<"addresses">> := #{ <<"arweave">> := _ } }, Info),
         ?assertEqual(hb_util:human_id(ar_wallet:to_address(Bundler)),
             maps:get(<<"arweave">>, maps:get(<<"addresses">>, Info))),
-        ?assertMatch({200, #{ <<"winc">> := <<"1000">>, <<"adjustments">> := [] }},
+        % The chunk price is cached node-wide: price by the one this node reads.
+        {200, Terms} = Call(get, <<"balance">>, [{"accept", "application/json"}], <<>>),
+        ChunkPrice = hb_util:int(maps:get(<<"chunk-price">>, Terms)),
+        Quote = integer_to_binary(price(1000, ChunkPrice)),
+        ?assertMatch({200, #{ <<"winc">> := Quote, <<"adjustments">> := [] }},
             Get(<<"turbo-price?bytes=1000">>)),
         ?assertMatch({200, #{ <<"winc">> := <<"700">>, <<"actualPaymentAmount">> := <<"1000">> }},
             Get(<<"turbo-price?winston=1000">>)),
@@ -1880,7 +1897,8 @@ turbo_test_parallel() ->
         ?assertMatch(#{ <<"id">> := ID, <<"owner">> := PayerAddr,
             <<"dataCaches">> := [], <<"fastFinalityIndexes">> := [] }, Receipt),
         Charged = binary_to_integer(maps:get(<<"winc">>, Receipt)),
-        ?assert(Charged > 1000),
+        % The whole item is charged, headers included.
+        ?assert(Charged > price(1000, ChunkPrice)),
         ?assertEqual(integer_to_binary(700000000 - Charged), Balance()),
         ?assertMatch({200, #{ <<"id">> := ID, <<"winc">> := <<"0">> }}, PostItem(Item)),
         ?assertEqual(integer_to_binary(700000000 - Charged), Balance()),
