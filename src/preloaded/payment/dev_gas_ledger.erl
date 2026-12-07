@@ -1687,11 +1687,12 @@ walk_top(#{ usage := Usage }) ->
     lists:sublist(lists:reverse(lists:keysort(2,
         [{Acc, S, W, D} || {Acc, {S, W, D}} <- maps:to_list(Totals)])), ?TOP_MAX).
 
-%% @doc `GET /~gas-ledger@1.0/prices': the table in force.
+%% @doc `GET /~gas-ledger@1.0/prices': the table in force, each token with
+%% the root its lane names (`lib_gas_chain:with_roots/3').
 prices(_Base, _Req, Opts) ->
     I = instance(Opts),
     json(#{
-        <<"prices">> => lib_gas_ledger:desk_get(I, prices_raw, null),
+        <<"prices">> => lib_gas_chain:with_roots(I, lib_gas_ledger:desk_get(I, prices_raw, null), Opts),
         <<"desk">> => lib_gas_ledger:desk_get(I, desk, null),
         <<"refreshed-at">> => lib_gas_ledger:desk_get(I, refreshed_at, null)
     }).
@@ -4695,16 +4696,26 @@ chain_backing_pays_past_the_hold_test() ->
 %% that does not take our gas ends the hop, and a write whose chains reach it
 %% is refused at the start. The node that receives a push bills the signer
 %% of the push (the sending node's float), whatever its trust in that node.
-chain_cross_node_test() ->
+%% The two nodes take PUSD on different lanes of one root, as the live nodes
+%% do, and the far one is asked over HTTP whether it takes our gas and what a
+%% chain of its process costs.
+chain_cross_node_test_() ->
+    {timeout, 120, fun chain_cross_node/0}.
+chain_cross_node() ->
     Opts = chain_opts(),
     I = instance(Opts),
     W = ar_wallet:new(),
     set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
     A = new_id(),
     Far = new_id(),
-    Loc = <<"https://peer.test:8443">>,
-    lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS),
-    lib_gas_ledger:cache_put(I, {peer_est, Loc, key(Far), <<"Go">>}, 200, ?PEER_MS),
+    PUSD = new_id(),
+    set_lane(Opts, PUSD),
+    {FarNode, Loc} = peer_node(PUSD),
+    ?assertNotEqual(token(Opts), token(FarNode)),
+    lib_gas_chain:update_estimate(instance(FarNode), real, key(Far), <<"Go">>, new_id(), 200, []),
+    ?assertEqual(payable, probed(Opts, Loc)),
+    ?assertEqual(200, asked(Opts, {peer_est, Loc, key(Far), <<"Go">>},
+        fun() -> lib_gas_chain:forward_units(I, Loc, key(Far), <<"Go">>, ?PRICE, Opts) end)),
     {{ok, _}, Root} = c_root(Opts, W, A, #{ <<"gas-limit">> => <<"300">> }),
     c_compute(Opts, A, 1, Root, 1),
     Leave =
@@ -4751,6 +4762,129 @@ chain_cross_node_test() ->
         end,
         [<<"trusted">>, <<"verified">>, <<"none">>]
     ).
+
+%% @doc A peer takes our gas when its desk takes a token of our family: a lane
+%% of the root our own lane is of, though no two nodes share a lane token
+%% (rc7 ended every crossing between the live nodes for that). A peer on
+%% another root, or whose desk takes no token, does not, and a hop to it ends
+%% with a 402 that says so. A peer with no desk is free. A table that states
+%% no roots (a build before them) is judged on its tokens alone. While our
+%% own lane cannot be read here no peer is judged: it counts as payable.
+chain_peer_family_test_() ->
+    {timeout, 120, fun chain_peer_family/0}.
+chain_peer_family() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+    PUSD = new_id(),
+    set_lane(Opts, PUSD),
+    ?assertEqual(PUSD, lib_gas_chain:token_root(I, token(Opts), Opts)),
+    % A sibling lane: payable, and its table states its root.
+    {Sibling, SiblingLoc} = peer_node(PUSD),
+    ?assertEqual(payable, probed(Opts, SiblingLoc)),
+    {ok, Res} = hb_http:get(SiblingLoc, <<"/~gas-ledger@1.0/prices">>, #{}),
+    #{ <<"prices">> := #{ <<"tokens">> := Served } } = hb_json:decode(hb_ao:get(<<"body">>, Res, #{})),
+    ?assertMatch(#{ <<"root">> := PUSD }, maps:get(token(Sibling), Served)),
+    % Another root, and a desk that takes no token: unpayable.
+    {_, StrangerLoc} = peer_node(new_id()),
+    ?assertEqual(unpayable, probed(Opts, StrangerLoc)),
+    {_, EmptyLoc} = peer_node(PUSD, #{ <<"tokens">> => #{}, <<"pay-order">> => [] }),
+    ?assertEqual(unpayable, probed(Opts, EmptyLoc)),
+    % No desk: nothing to pay.
+    NoDeskLoc = lib_gas_chain:peer_base(hb_http_server:start_node(chain_opts())),
+    ?assertEqual(free, probed(Opts, NoDeskLoc)),
+    % A table that states no roots: another token is not ours; our own
+    % token, or our root, is.
+    {_, OldLoc} = peer_node(none),
+    ?assertEqual(unpayable, probed(Opts, OldLoc)),
+    Ours = [key(token(Opts)), key(PUSD)],
+    Plain = #{ <<"symbol">> => <<"PUSD">> },
+    ?assertEqual({ok, payable}, lib_gas_chain:verdict(Ours, #{ token(Opts) => Plain })),
+    ?assertEqual({ok, payable}, lib_gas_chain:verdict(Ours, #{ PUSD => Plain })),
+    ?assertEqual({ok, unpayable}, lib_gas_chain:verdict(Ours, #{ new_id() => Plain })),
+    ?assertEqual({ok, unpayable}, lib_gas_chain:verdict(Ours, #{})),
+    ?assertEqual(error, lib_gas_chain:verdict(unknown, #{ token(Opts) => Plain })),
+    % A hop to an unpayable peer ends, visibly.
+    [A, Far] = [new_id(), new_id()],
+    {{ok, _}, Root} = c_root(Opts, W, A, #{}),
+    c_compute(Opts, A, 1, Root, 1),
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"unpayable">> }}, _},
+        c_hop(Opts, A, 1, <<"1">>, Far, #{},
+            #{ <<"remote">> => true,
+                <<"location">> => <<StrangerLoc/binary, "/", Far/binary, "~process@1.0/schedule">> })),
+    % Our own lane unread: no root, and no verdict yet.
+    Unread = chain_opts(),
+    set_desk(Unread, #{}, #{}),
+    ?assertEqual(unknown, lib_gas_chain:token_root(instance(Unread), token(Unread), Unread)),
+    ?assertEqual(payable, lib_gas_chain:peer_status(instance(Unread), StrangerLoc, Unread)).
+
+%% @doc A push to another node from a slot of no chain here (the RNG beacon
+%% answering a casino on the public node) is paid by its sender's backers,
+%% like any orphan hop, and leaves: the peer is on a lane of our root, so it
+%% is never `unpayable'. With no backer it ends `exhausted', a 402 that says
+%% so. rc7 ended every such push `unpayable' before looking for a chain.
+chain_orphan_cross_node_test_() ->
+    {timeout, 120, fun chain_orphan_cross_node/0}.
+chain_orphan_cross_node() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    [Beacon, Unbacked, Casino] = [new_id(), new_id(), new_id()],
+    Backer = ar_wallet:new(),
+    set_desk(Opts,
+        #{ address(Backer) => #{ <<"d">> => #{ token(Opts) => 1000 }, <<"g">> => #{ Beacon => [1000, 0, null, 1] } } },
+        #{}),
+    PUSD = new_id(),
+    set_lane(Opts, PUSD),
+    {FarNode, Loc} = peer_node(PUSD),
+    ?assertNotEqual(token(Opts), token(FarNode)),
+    lib_gas_chain:update_estimate(instance(FarNode), real, key(Casino), <<"Go">>, new_id(), 200, []),
+    ?assertEqual(payable, probed(Opts, Loc)),
+    ?assertEqual(200, asked(Opts, {peer_est, Loc, key(Casino), <<"Go">>},
+        fun() -> lib_gas_chain:forward_units(I, Loc, key(Casino), <<"Go">>, ?PRICE, Opts) end)),
+    Answer =
+        fun(Sender) ->
+            c_hop(Opts, Sender, 1, <<"1">>, Casino, #{},
+                #{ <<"remote">> => true,
+                    <<"location">> => <<Loc/binary, "/", Casino/binary, "~process@1.0/schedule">> })
+        end,
+    ?assertMatch({{ok, _}, _}, Answer(Beacon)),
+    ?assertEqual(200, spent(Opts, Backer)),
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _}, Answer(Unbacked)).
+
+%% Publish `Opts''s token as a lane of `Root'.
+set_lane(Opts, Root) ->
+    {ok, _} = lib_process_cache:write(token(Opts), erlang:unique_integer([positive, monotonic]),
+        #{ <<"laneinfo">> => hb_json:encode(#{ <<"root">> => Root, <<"threshold">> => 1 }) }, Opts),
+    ok.
+
+%% A peer node on HTTP whose desk takes PUSD on a token of its own: a lane of
+%% `Root', or, for `none', a token no node can read (so its table states no
+%% root, as a build before roots serves it). Returns its options and location.
+peer_node(Root) -> peer_node(Root, #{}).
+peer_node(Root, PriceOverrides) ->
+    FarOpts = chain_opts(),
+    Root == none orelse set_lane(FarOpts, Root),
+    set_desk(FarOpts, #{}, #{}, PriceOverrides),
+    {FarOpts, lib_gas_chain:peer_base(hb_http_server:start_node(FarOpts))}.
+
+%% What this node finds a peer's status to be, asked as the hook asks it.
+probed(Opts, Loc) ->
+    asked(Opts, {peer, Loc}, fun() -> lib_gas_chain:peer_status(instance(Opts), Loc, Opts) end).
+
+%% Ask a peer in the background, as the hook does, and wait for the answer.
+asked(Opts, Key, Ask) ->
+    Ask(),
+    await_answer(instance(Opts), Key, 200).
+
+await_answer(_I, Key, 0) -> {no_answer, Key};
+await_answer(I, Key, N) ->
+    case lib_gas_ledger:cache_get(I, Key) of
+        {ok, V} -> V;
+        not_found ->
+            timer:sleep(50),
+            await_answer(I, Key, N - 1)
+    end.
 
 %% @doc A spawn in a chain draws the spawn price from the hold: a launch is
 %% paid by the launcher, with no list of launchpads.

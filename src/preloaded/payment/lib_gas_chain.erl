@@ -39,6 +39,7 @@
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
 -export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7, update_estimate/8]).
 -export([stamp/4, forward_units/6, peer_base/1, peer_status/3, class_price/3, prices/1]).
+-export([token_root/3, with_roots/3, verdict/2]).
 -export([estimate_path/2]).
 -include("include/hb.hrl").
 
@@ -601,9 +602,15 @@ peer_base(Location) when is_binary(Location) ->
 peer_base(_) -> undefined.
 
 %% @doc Whether a peer node takes this node's gas: `free' (no desk: nothing
-%% to pay), `payable' (its desk takes one of our tokens), `unpayable' (its
-%% desk takes none of them). Asked of the peer in the background and
+%% to pay), `payable' (its desk takes a token of one of our families),
+%% `unpayable' (its desk takes none). Asked of the peer in the background and
 %% remembered for `?PEER_MS'; unknown counts as `payable'.
+%%
+%% A token's family is the token and the root its lane names (`token_root/3'):
+%% every node's desk takes PUSD on a lane of its own, so no two nodes share a
+%% token, but lanes of one root are one PUSD. A peer states the root of each
+%% of its tokens in the table it serves (`with_roots/3'); a peer that states
+%% none (a build before this) is judged on its tokens alone.
 peer_status(_I, undefined, _Opts) -> payable;
 peer_status(I, Loc, Opts) ->
     case lib_gas_ledger:cache_get(I, {peer, Loc}) of
@@ -642,19 +649,92 @@ nonneg_opt(Key, Default, Opts) ->
 probe_peer(I, Loc, Opts) ->
     case peer_json(Loc, <<"/~gas-ledger@1.0/prices">>, Opts) of
         {ok, #{ <<"prices">> := #{ <<"tokens">> := Tokens } }} when is_map(Tokens) ->
-            Ours =
-                case prices(I) of
-                    #{ tokens := T } -> maps:keys(T);
-                    _ -> []
-                end,
-            case [T || T <- maps:keys(Tokens), lists:member(key(T), Ours)] of
-                [] -> {ok, unpayable};
-                _ -> {ok, payable}
-            end;
+            verdict(families(I, Opts), Tokens);
         {ok, _} -> {ok, free};
         absent -> {ok, free};
         error -> error
     end.
+
+%% @doc A peer whose desk takes `Tokens' (its served table's), against our
+%% families: `payable' if any of its tokens is of one of them.
+verdict(unknown, _Tokens) -> error;
+verdict(Ours, Tokens) ->
+    Theirs = lists:append([family(T, stated_root(Info)) || {T, Info} <- maps:to_list(Tokens)]),
+    case [F || F <- Theirs, lists:member(F, Ours)] of
+        [] -> {ok, unpayable};
+        _ -> {ok, payable}
+    end.
+
+%% Our desk's families, or `unknown' while a token's state cannot be read
+%% here: no peer is judged on part of them.
+families(I, Opts) ->
+    IDs =
+        case prices(I) of
+            #{ tokens := T } -> [ID || #{ id := ID } <- maps:values(T)];
+            _ -> []
+        end,
+    Roots = [token_root(I, ID, Opts) || ID <- IDs],
+    case lists:member(unknown, Roots) of
+        true -> unknown;
+        false -> lists:usort(lists:append(lists:zipwith(fun family/2, IDs, Roots)))
+    end.
+
+%% A token's family: the token, and the root its lane names.
+family(T, Root) when is_binary(Root), Root =/= <<>> -> lists:usort([key(T), key(Root)]);
+family(T, _) -> [key(T)].
+
+stated_root(#{ <<"root">> := Root }) -> Root;
+stated_root(_) -> undefined.
+
+%% @doc The root a token's lane names (`laneinfo.root' in its published
+%% state here), or the token itself for one that publishes no lane info (a
+%% root, or a token with no lanes); `unknown' while its state cannot be read
+%% here. Kept for `?PEER_MS'.
+token_root(I, ID, Opts) ->
+    case lib_gas_ledger:cache_get(I, {token_root, ID}) of
+        {ok, Root} -> Root;
+        not_found ->
+            case catch lane_root(ID, Opts) of
+                Root when is_binary(Root) ->
+                    lib_gas_ledger:cache_put(I, {token_root, ID}, Root, ?PEER_MS),
+                    Root;
+                _ -> unknown
+            end
+    end.
+
+lane_root(ID, Opts) ->
+    NoHash = Opts#{ <<"hashpath">> => ignore },
+    {ok, _, State} =
+        case hb_process_view:held(ID) of
+            {ok, _, _} = Held -> Held;
+            not_found -> lib_process_cache:latest(ID, [], NoHash)
+        end,
+    Info =
+        case hb_cache:ensure_all_loaded(hb_maps:get(<<"laneinfo">>, State, undefined, NoHash), NoHash) of
+            B when is_binary(B) -> catch hb_json:decode(B);
+            M when is_map(M) -> hb_cache:ensure_all_loaded(M, NoHash);
+            _ -> #{}
+        end,
+    case Info of
+        #{ <<"root">> := Root } when is_binary(Root), Root =/= <<>> -> Root;
+        _ -> ID
+    end.
+
+%% @doc The desk's price table as this node serves it (`/prices'): each token
+%% with the root its lane names, for a peer to find our families by.
+with_roots(I, Raw = #{ <<"tokens">> := Tokens }, Opts) when is_map(Tokens) ->
+    Raw#{
+        <<"tokens">> =>
+            maps:map(
+                fun(ID, T) ->
+                    case token_root(I, ID, Opts) of
+                        Root when is_binary(Root), is_map(T) -> T#{ <<"root">> => Root };
+                        _ -> T
+                    end
+                end,
+                Tokens)
+    };
+with_roots(_I, Raw, _Opts) -> Raw.
 
 %% The peer's estimate for a write of `Action' to `P': what such a chain costs
 %% there, its own forwards included. The starter pays all of what is
