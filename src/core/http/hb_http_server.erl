@@ -699,6 +699,14 @@ listener_protocol_options(ServerID, NodeMsg) ->
         max_concurrent_streams =>
             hb_opts:get(max_concurrent_streams, 100, NodeMsg),
         idle_timeout => hb_opts:get(idle_timeout, 300000, NodeMsg),
+        % How long an HTTP/1.1 connection with no request in flight is kept
+        % open for the next one. Cowboy's own default closes it after 5 s,
+        % while clients pool a socket for up to 180 s: a write sent on a
+        % socket the node is closing fails with "other side closed", and the
+        % client cannot tell whether it was scheduled (an ambiguous write;
+        % behind nginx, a 502). The node keeps it longer than any client
+        % pool, so the client is always the side that closes.
+        request_timeout => hb_opts:get(http_request_timeout, 300000, NodeMsg),
         proxy_header => hb_opts:get(http_proxy_protocol, false, NodeMsg),
         % `httpsig@1.0' sends a header for each key of a message whose value
         % is at most 4096 bytes. Percent-encoding can triple the length of
@@ -2546,6 +2554,16 @@ proxy_protocol_options_test() ->
     Challenge = challenge_node(#{}, test, Opts),
     ?assertEqual(false,
         maps:get(proxy_header, listener_protocol_options(test, Challenge))).
+
+%% @doc A keep-alive connection outlives every client pool's idle time (the
+%% Paralith client keeps a socket up to 180 s), and the node may set it.
+http1_keepalive_outlives_client_pools_test() ->
+    Default = maps:get(request_timeout, listener_protocol_options(test, #{})),
+    ?assert(Default > 180000),
+    ?assertEqual(Default, maps:get(idle_timeout, listener_protocol_options(test, #{}))),
+    ?assertEqual(600000,
+        maps:get(request_timeout,
+            listener_protocol_options(test, #{ <<"http-request-timeout">> => 600000 }))).
 
 %% @doc An HTTP/2 listener bounds the concurrent streams of one connection and
 %% lets the node lower or raise the bound.
