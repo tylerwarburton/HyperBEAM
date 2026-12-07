@@ -2,9 +2,9 @@
 #define HB_LOGGING_H
 
 #include "hb_core.h"
-// Enable debug logging by default if not defined
-#define HB_DEBUG 0
+// Debug logging is off unless the build defines HB_DEBUG.
 #ifndef HB_DEBUG
+#define HB_DEBUG 0
 #endif
 
 
