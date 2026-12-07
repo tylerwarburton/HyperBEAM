@@ -3895,7 +3895,19 @@ withdrawal_signature_base_test() ->
 -define(TEST_TOKEN, "0x2222222222222222222222222222222222222222").
 -define(TEST_TO, <<"0x3333333333333333333333333333333333333333">>).
 
-fake_pusd(Me, Opts) ->
+fake_pusd(Me, Opts) -> fake_pusd(Me, Opts, <<"lua-patch@1.0">>).
+
+%% A `lua@5.3a' PUSD is a counter of what it was sent, enough to compute.
+fake_pusd(Me, Opts, Device = <<"lua@5.3a">>) ->
+    spawn_pusd(Me, Opts, Device, <<
+        "function compute(base, req)\n"
+        "  local body = req.body or req\n"
+        "  base.count = (base.count or 0) + 1\n"
+        "  base.last = tostring(body.action or '')\n"
+        "  return base\n"
+        "end\n"
+    >>);
+fake_pusd(Me, Opts, Device) ->
     Info = hb_json:encode(#{
         <<"epoch">> => 2, <<"namespace">> => 0,
         <<"attestors">> => [#{ <<"ao">> => Me }],
@@ -3944,11 +3956,14 @@ fake_pusd(Me, Opts) ->
         "    { path = '/votes', value = Votes } }, results = {} }\n"
         "end\n"
     >>,
+    spawn_pusd(Me, Opts, Device, Script).
+
+spawn_pusd(Me, Opts, Device, Script) ->
     Process = hb_message:commit(#{
         <<"device">> => <<"process@1.0">>,
         <<"type">> => <<"Process">>,
         <<"scheduler-device">> => <<"scheduler@1.0">>,
-        <<"execution-device">> => <<"lua-patch@1.0">>,
+        <<"execution-device">> => Device,
         <<"module">> => #{ <<"content-type">> => <<"application/lua">>, <<"body">> => Script },
         <<"authority">> => [Me],
         <<"scheduler-location">> => Me
@@ -4175,11 +4190,13 @@ schedule_as(Wallet, Tags, Pusd, Opts) ->
 %% first (identity for an honest node), and an attestor that reads it as its
 %% `scheduler-url'. PUSD holds one pending Base withdrawal: 5 to TEST_TO.
 replica_setup(Name, MakeHostile) ->
+    replica_setup(Name, MakeHostile, <<"lua-patch@1.0">>).
+replica_setup(Name, MakeHostile, Device) ->
     hb:init(),
     Opts = ao_test_opts(),
     Hostile = MakeHostile(hb_opts:get(<<"priv-wallet">>, none, Opts)),
     Me = hb_util:human_id(ar_wallet:to_address(hb_opts:get(<<"priv-wallet">>, none, Opts))),
-    Pusd = fake_pusd(Me, Opts),
+    Pusd = fake_pusd(Me, Opts, Device),
     Hook = fun(_, HookReq = #{ <<"request">> := Req, <<"body">> := Body }, _) ->
         Path = hb_util:bin(hb_maps:get(<<"path">>, Req, <<>>, #{})),
         {ok, HookReq#{ <<"body">> => Hostile(Path, Body) }}
@@ -4520,11 +4537,12 @@ unreadable_cursor_starts_over_test_() ->
 %% that computed it. The prod root's replicas computed its two Attestor-Approve
 %% slots on a build that refused them, and kept that result across the
 %% upgrade that fixed it: no node ever saw the approvals, so none authored the
-%% Attestor-Apply. A cursor another build wrote drops the computed store, and
-%% only it: the assignments it verified are kept, so the replica recomputes
-%% from them and fetches nothing again (an upgrade used to replay every root
-%% slot from the network, for hours). A cursor from before the two stores
-%% drops both and replays; this build's own keeps everything.
+%% Attestor-Apply. A cursor written under another compute key (code that
+%% computes PUSD otherwise, `lib_bridge_replica:compute_key/1') drops the
+%% computed store, and only it: the assignments it verified are kept, so the
+%% replica recomputes from them and fetches nothing again (an upgrade used to
+%% replay every root slot from the network, for hours). A cursor from before
+%% the two stores drops both and replays; this code's own keeps everything.
 replica_of_another_build_recomputes_test_() ->
     {timeout, 120, fun() ->
         St = #{ cfg := Cfg, opts := Opts } = replica_setup(<<"build">>, fun honest/1),
@@ -4538,7 +4556,7 @@ replica_of_another_build_recomputes_test_() ->
         Verified = Store(Base),
         Computed = Store(<<Base/binary, ".computed">>),
         {ok, Bin} = file:read_file(Cursor),
-        Written = #{ <<"build">> := _, <<"slot">> := Head, <<"computed">> := Head } =
+        Written = #{ <<"compute">> := _, <<"slot">> := Head, <<"computed">> := Head } =
             hb_json:decode(Bin),
         Cached = fun(S) ->
             {ok, Id} = hb_cache:write(#{ <<"computed">> => hb_util:encode(crypto:strong_rand_bytes(8)) }, S),
@@ -4547,11 +4565,11 @@ replica_of_another_build_recomputes_test_() ->
         Kept = Cached(Computed),
         ?assertMatch(#{ member := true, last_error := null }, pass(St)),
         ?assertMatch({ok, _}, hb_cache:read(Kept, Computed)),
-        % Another build: the computed store goes, the verified slots stay,
+        % Another compute key: the computed store goes, the verified slots stay,
         % and the replica stands at its slot with nothing computed yet.
         Stale = Cached(Computed),
         Assignment = Cached(Verified),
-        ok = file:write_file(Cursor, hb_json:encode(Written#{ <<"build">> => <<"another@1">> })),
+        ok = file:write_file(Cursor, hb_json:encode(Written#{ <<"compute">> => <<"another">> })),
         R = lib_bridge_replica:load(Pusd, maps:get(<<"scheduler-url">>, Cfg), Opts, Dir),
         ?assertMatch(#{ slot := Head, computed := -1 }, R),
         ?assertEqual({error, not_found}, hb_cache:read(Stale, Computed)),
@@ -4569,7 +4587,7 @@ replica_of_another_build_recomputes_test_() ->
     end}.
 
 %% A ~200-slot root, the size of prod's on 2026-11-16, caught up from nothing
-%% and recomputed after a build change, each in seconds: no slice replays
+%% and recomputed after a compute change, each in seconds: no slice replays
 %% the slots before it (`process-snapshot-target'), and the recompute reads
 %% the assignments it kept.
 replica_catches_up_in_seconds_test_() ->
@@ -4594,13 +4612,52 @@ replica_catches_up_in_seconds_test_() ->
         Cursor = <<Dir/binary, "/", Pusd/binary, ".cursor.json">>,
         {ok, Bin} = file:read_file(Cursor),
         ok = file:write_file(Cursor,
-            hb_json:encode((hb_json:decode(Bin))#{ <<"build">> => <<"another@1">> })),
+            hb_json:encode((hb_json:decode(Bin))#{ <<"compute">> => <<"another">> })),
         {Recomputed, #{ slot := Head, stopped := null }} = Timed(),
         ?debugFmt("~p slots: caught up in ~p ms, recomputed in ~p ms",
             [Head, Fresh, Recomputed]),
         ?assert(Fresh < 30000),
         ?assert(Recomputed < 15000)
     end}.
+
+%% The compute key covers what computes PUSD (`lib_bridge_replica'): every
+%% module of HyperBEAM or the Lua VM that runs while a replica recomputes a
+%% PUSD of each Lua device, from nothing and from its snapshot, is listed in
+%% `?COMPUTE_MODULES' or set aside, for a reason, in `?OFF_COMPUTE_MODULES'.
+%% A module put on that path and not listed would let an upgrade that changes
+%% it keep states the old code computed.
+compute_path_is_listed_test_() ->
+    {timeout, 300, fun() ->
+        lists:foreach(fun compute_path_is_listed/1, [<<"lua-patch@1.0">>, <<"lua@5.3a">>])
+    end}.
+
+compute_path_is_listed(Device) ->
+    #{ cfg := Cfg, opts := Opts } =
+        replica_setup(<<"path-", (hb_util:bin(erlang:unique_integer([positive])))/binary>>,
+            fun honest/1, Device),
+    Pusd = maps:get(<<"pusd">>, Cfg),
+    Url = maps:get(<<"scheduler-url">>, Cfg),
+    Dir = maps:get(<<"replica-dir">>, Cfg),
+    schedule_as(ar_wallet:new(), #{ <<"action">> => <<"Ping">> }, Pusd, Opts),
+    % Verified, and computed once, so every module the computation needs is
+    % loaded; then the computed store dropped, as a compute change does.
+    {ok, _, _, #{ slot := Head, stopped := null }} =
+        lib_bridge_replica:view(Pusd, Url, #{ opts => Opts, dir => Dir }),
+    ?assert(Head >= 2),
+    Cursor = <<Dir/binary, "/", Pusd/binary, ".cursor.json">>,
+    Drop = fun() ->
+        {ok, Bin} = file:read_file(Cursor),
+        ok = file:write_file(Cursor,
+            hb_json:encode((hb_json:decode(Bin))#{ <<"compute">> => <<"another">> })),
+        #{ computed := -1, slot := Head } = lib_bridge_replica:load(Pusd, Url, Opts, Dir)
+    end,
+    % From nothing to slot 1, then from that snapshot to the head, then the
+    % head as it is read back.
+    Run = lib_bridge_replica:compute_path(Drop, [1, Head, Head]),
+    Listed = [ M || {_, M} <- lib_bridge_replica:compute_modules(Opts)
+        ++ lib_bridge_replica:off_compute_modules(Opts) ],
+    ?assert(lists:member(hb_ao, Run)),
+    ?assertEqual({Device, []}, {Device, Run -- Listed}).
 
 %% A root view that is not at the root's head is endorsed for nobody, and this
 %% member publishes nothing from it.

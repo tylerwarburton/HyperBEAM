@@ -40,19 +40,26 @@
 %%% read is not the head: the replica of the root sat at slot 7 for twenty
 %%% minutes with `stopped: null' while its node held 207 slots (2026-11-16).
 %%%
-%%% Two stores, kept beside a cursor (slot, chain, last assignment, build):
-%%% `<pusd>' holds what was verified (the process, its module, each accepted
-%%% assignment), which no build changes, and which the cold tier ships and
-%%% trims to its hot window like the node's own schedule; `<pusd>.computed' holds the newest
-%%% computed states, the work of the build that computed it: the head and
-%%% the newest snapshots, pruned every `?PRUNE_SLOTS' slots (`prune/1'),
-%%% since the attestor acts on the head alone and any other slot is
-%%% recomputed from what was verified. A cursor another
-%%% build wrote drops only the computed store, and the replica recomputes from
-%%% the assignments it keeps, a slice at a time, so a node upgrade that changes
-%%% a result is never hidden behind a result the old code cached, and never
-%%% fetches or verifies the schedule again. A cursor that cannot be read, or
-%%% from before the two stores, drops both and starts over from slot 0.
+%%% Two stores, kept beside a cursor (slot, chain, last assignment, compute
+%%% key): `<pusd>' holds what was verified (the process, its module, each
+%%% accepted assignment), which no code change touches, and which the cold
+%%% tier ships and trims to its hot window like the node's own schedule;
+%%% `<pusd>.computed' holds the newest computed states, the work of the code
+%%% that computed them: the head and the newest snapshots, pruned every
+%%% `?PRUNE_SLOTS' slots (`prune/1'), since the attestor acts on the head
+%%% alone and any other slot is recomputed from what was verified.
+%%%
+%%% The compute key (`compute_key/1') names that code: the object code of
+%%% every module PUSD's computation runs (`?COMPUTE_MODULES'). A cursor
+%%% written under another key drops only the computed store, and the replica
+%%% recomputes from the assignments it keeps, a slice at a time, so a change
+%%% to the code that computes PUSD is never hidden behind a result the old
+%%% code cached, and never fetches or verifies the schedule again. An upgrade
+%%% that changes no such module keeps the computed store: keyed on the build,
+%%% rc7 -> rc8 (the attestor and gas, none of it PUSD's computation) had every
+%%% attestor recompute 7,017 slots and endorse nothing for 1.5 h (2026-12-07).
+%%% A cursor that cannot be read, or from before the two stores, drops both
+%%% and starts over from slot 0.
 -module(lib_bridge_replica).
 -export([view/3]).
 %% For `dev_scheduler_follower', which follows any process this way.
@@ -60,6 +67,10 @@
 %% For `dev_bridge_attestor', which reads a ledger's spawn before it endorses
 %% that ledger's registration.
 -export([spawned/3, schedulers/2]).
+-export([compute_key/1, compute_modules/1]).
+-ifdef(TEST).
+-export([compute/2, compute_path/2, off_compute_modules/1]).
+-endif.
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -82,9 +93,59 @@
 -define(PRUNE_SLOTS, 100).
 %% Confirmations below which this node's Arweave index is not believed.
 -define(MIN_DEPTH, 2).
+%% Every module PUSD's computation runs: AO-Core's and the Lua VM's by name;
+%% a device package's by device, `root' for the device's own module and any
+%% other as the packager names it (`lib_' or the root's `dev_<name>_' taken
+%% off). `compute_path_is_listed_test_' (`dev_bridge_attestor') computes a
+%% PUSD of each Lua device, traces what runs, and fails on a module of
+%% HyperBEAM or the Lua VM missing here and from `?OFF_COMPUTE_MODULES'.
+-define(COMPUTE_MODULES, [
+    % AO-Core: resolution, messages and their IDs, options, the stores the
+    % replica computes in and the process state's rows and snapshots.
+    ar_tx, ar_wallet, hb_ao, hb_cache, hb_cache_control, hb_committer,
+    hb_crypto, hb_device, hb_device_load, hb_device_name, hb_escape, hb_event,
+    hb_format, hb_hashpath, hb_hook, hb_link, hb_luerl_gc, hb_maps, hb_message,
+    hb_msg_trace, hb_name, hb_opts, hb_path, hb_persistent, hb_phase_timer,
+    hb_private, hb_process_view, hb_prometheus, hb_singleton,
+    hb_singleton_lexer, hb_singleton_parser, hb_slot_log, hb_state_patch,
+    hb_store, hb_store_budget, hb_store_cold, hb_store_lmdb, hb_store_pstate,
+    hb_store_retention, hb_store_utils, hb_store_volatile,
+    hb_structured_fields, hb_types, hb_uri, hb_util, hb_util_string,
+    % The Lua VM.
+    luerl, luerl_anno, luerl_comp, luerl_comp_cg, luerl_comp_env,
+    luerl_comp_lint, luerl_comp_normalise, luerl_comp_peep, luerl_comp_vars,
+    luerl_emul, luerl_heap, luerl_lib, luerl_lib_basic, luerl_lib_bit32,
+    luerl_lib_debug, luerl_lib_io, luerl_lib_math, luerl_lib_os,
+    luerl_lib_package, luerl_lib_string, luerl_lib_table, luerl_lib_utf8,
+    luerl_parse, luerl_scan,
+    % Devices. The replica's own options pin result-affecting settings
+    % (`execution_opts/3'), so it is on the path; the attestor is not.
+    {<<"bridge-attestor@1.0">>, [bridge_replica]},
+    {<<"process@1.0">>, [root, process, process_cache, worker]},
+    {<<"scheduler@1.0">>, [root, cache, process]},
+    {<<"lua@5.3a">>, [root, lib, require]},
+    {<<"lua-patch@1.0">>, [root, patch_exec]},
+    {<<"message@1.0">>, [root]},
+    {<<"structured@1.0">>, [root]},
+    {<<"httpsig@1.0">>, [root, arweave_common, conv, siginfo]},
+    {<<"hmac@1.0">>, [root]}
+]).
+%% What runs while PUSD computes and computes none of it, so a change to it
+%% keeps the computed store:
+%%   - `lib_gas_chain' (in `process@1.0'): told of each computed slot after
+%%     its state is made (`dev_process'), its reply unused, and for the
+%%     replica (`process-delivery' false) it returns before reading anything.
+%%   - `match@1.0' and `query@1.0': the node's default `cache-write' hook
+%%     (`hb_opts'), which indexes each row written by its recipient. It
+%%     writes an index; it reads and changes nothing PUSD computes from.
+-define(OFF_COMPUTE_MODULES, [
+    {<<"process@1.0">>, [gas_chain]},
+    {<<"match@1.0">>, [root]},
+    {<<"query@1.0">>, [root, arweave]}
+]).
 
 %% @doc `{ok, State, Opts, Info}' with PUSD's state at the last slot this
-%% build computed, the options to read it with, and `#{slot, head, stopped}';
+%% code computed, the options to read it with, and `#{slot, head, stopped}';
 %% or `{not_yet, Why}' when no slot has been computed yet. `stopped' is null
 %% only when `slot' is the schedule's `head'.
 %%
@@ -127,7 +188,7 @@ catch_up(R, Slice, Deadline) ->
         {done, R1} -> R1
     end.
 
-%% One slice: recompute what this build has not computed of what is verified;
+%% One slice: recompute what this code has not computed of what is verified;
 %% else verify up to `Slice' more assignments and compute them. `more' when
 %% there may be more to do.
 slice(R = #{ computed := Computed, slot := Slot }, Slice) when Computed < Slot ->
@@ -141,7 +202,7 @@ slice(R, Slice) ->
         {R1, _} -> {done, R1}
     end.
 
-%% Compute `Slot' and record it, durably, as this build's. Below a snapshot
+%% Compute `Slot' and record it, durably, as this code's. Below a snapshot
 %% restored from the cold tier nothing is computed: the slots are verified,
 %% and computing resumes from the snapshot.
 computed(R = #{ snapshot := Snap }, Slot) when Snap >= Slot ->
@@ -309,9 +370,9 @@ prune(#{ opts := ROpts, pusd := Pusd }) ->
 load(Pusd, Url, NodeOpts, Dir) ->
     load(Pusd, Url, NodeOpts, Dir, drop).
 
-%% @doc `load/4', saying what becomes of states another build computed:
-%% `drop' them and recompute (the attestor), or `keep' them. What was
-%% verified is never dropped for a build change either way.
+%% @doc `load/4', saying what becomes of states that other code computed
+%% (another compute key): `drop' them and recompute (the attestor), or
+%% `keep' them. What was verified is never dropped for that either way.
 %% `dev_scheduler_follower' keeps them: the outbox entries it indexed from
 %% that store are kept in the node's own store across builds and believed as
 %% they are, so a recompute re-derives nothing the index acts on. It only
@@ -322,14 +383,14 @@ load(Pusd, Url, NodeOpts, Dir, OnOtherBuild) ->
     Verified = lmdb(Base),
     Computed = lmdb(<<Base/binary, ".computed">>),
     Cursor = <<Base/binary, ".cursor.json">>,
-    Build = build(NodeOpts),
+    Key = compute_key(NodeOpts),
     ok = filelib:ensure_dir(binary_to_list(<<Base/binary, "/">>)),
     ok = filelib:ensure_dir(binary_to_list(<<Base/binary, ".computed/">>)),
-    ComputedTo = same_build(Cursor, Build, Verified, Computed, OnOtherBuild),
+    ComputedTo = same_compute(Cursor, Key, Verified, Computed, OnOtherBuild),
     ok = hb_store:start([Verified, Computed]),
     % What was verified follows the node's own schedule rules: shipped to the
     % cold tier and gone locally below the hot window once its copy is proven
-    % (`hb_store_cold'). An old slot, for a recompute after a new build, is
+    % (`hb_store_cold'). An old slot, for a recompute after a compute change, is
     % read back from the share.
     ok = hb_store_cold:register_source(Verified),
     % Nothing computed here: start from this build's newest replica snapshot
@@ -340,7 +401,7 @@ load(Pusd, Url, NodeOpts, Dir, OnOtherBuild) ->
     end,
     ROpts = execution_opts(NodeOpts, Verified, Computed),
     R = #{ pusd => Pusd, url => Url, opts => ROpts, http => NodeOpts,
-        verified => Verified, cursor => Cursor, build => Build,
+        verified => Verified, cursor => Cursor, compute => Key,
         proc => undefined, schedulers => [], scheduler_device => <<"scheduler@1.0">>,
         slot => -1, chain => Pusd, last => none, computed => -1, head => undefined,
         stopped => null, snapshot => newest_snapshot(Computed, Pusd) },
@@ -357,35 +418,126 @@ newest_snapshot(Computed, Pusd) ->
         _ -> -1
     end.
 
-%% This node's build: its source commit and when it was built.
-build(Opts) ->
-    {ok, B} = hb_ao:resolve(#{ <<"device">> => <<"meta@1.0">> }, #{ <<"path">> => <<"build">> }, Opts),
-    <<(hb_util:bin(hb_maps:get(<<"source">>, B, <<"unknown">>, Opts)))/binary, "@",
-        (hb_util:bin(hb_maps:get(<<"build-time">>, B, 0, Opts)))/binary>>.
+%% @doc The compute key of this node: a hash of `?LAYOUT' and the object code
+%% of every module in `?COMPUTE_MODULES', as loaded here. A module of AO-Core
+%% or the Lua VM is its `module_info(md5)'. A packaged device's module is
+%% named for its package, whose hash covers every file in it (`hb_packager'),
+%% so its `module_info(md5)' changes with any of them: `process@1.0' carries
+%% the gas libraries, `scheduler@1.0' the uploader. It is its object code
+%% with that hash taken out (`packaged_code/3'). Computed once per set of
+%% loaded modules.
+compute_key(Opts) ->
+    Modules = compute_modules(Opts),
+    Memo = {?MODULE, compute_key, Modules},
+    case persistent_term:get(Memo, undefined) of
+        undefined ->
+            Key = hb_util:encode(crypto:hash(sha256, term_to_binary([?LAYOUT |
+                [ {Name, code(Mod, Opts)} || {Name, Mod} <- lists:sort(Modules) ]]))),
+            persistent_term:put(Memo, Key),
+            Key;
+        Key -> Key
+    end.
 
-%% The last slot this build computed (-1: none), before the stores are opened.
-%% A cursor of this layout that another build wrote drops the computed store
-%% and keeps what was verified; the cursor then names this build, so a halt
-%% after that recomputes from what the computed store holds. Any other cursor
-%% drops both stores, then the cursor, so a halt between drops again.
-%% `keep' drops nothing: the computed store is used as it stands, and a store
-%% from before the two stores stays readable beneath it as the verified one.
-same_build(Cursor, _Build, _Verified, _Computed, keep) ->
+%% @doc `?COMPUTE_MODULES' as `{Name, Module}': the name it is listed by,
+%% and the module loaded here (`{unresolved, Device}' for a device this node
+%% cannot load, which then computes nothing either).
+compute_modules(Opts) -> resolve_modules(?COMPUTE_MODULES, Opts).
+
+resolve_modules(List, Opts) ->
+    lists:flatmap(
+        fun({Device, Parts}) ->
+                Root = case hb_device_load:reference(Device, Opts) of
+                    {ok, Mod} when is_atom(Mod) -> Mod;
+                    _ -> {unresolved, Device}
+                end,
+                [ {{Device, Part}, packaged_module(Root, Part)} || Part <- Parts ];
+           (Mod) -> [{Mod, Mod}]
+        end,
+        List).
+
+packaged_module(Root = {unresolved, _}, _) -> Root;
+packaged_module(Root, root) -> Root;
+packaged_module(Root, Part) ->
+    binary_to_atom(<<(atom_to_binary(Root))/binary, "__", (atom_to_binary(Part))/binary>>).
+
+code(Root = {unresolved, _}, _Opts) -> Root;
+code(Mod, Opts) ->
+    case code:ensure_loaded(Mod) of
+        {module, Mod} ->
+            case hb_device_name:parts(Mod) of
+                not_generated -> Mod:module_info(md5);
+                Parts -> packaged_code(Mod, element(2, Parts), Opts)
+            end;
+        _ -> missing
+    end.
+
+%% A packaged module's object code without its package's hash: its atoms,
+%% code, strings, imports, exports, funs and literals (uncompressed), every
+%% occurrence of the hash (in its own name, its package's names and their
+%% literals) removed, and each fun's `OldUniq' left out, a hash the compiler
+%% derives that can carry those names. Read from the archive the preloaded
+%% store holds; a module loaded from anywhere else is its `module_info(md5)',
+%% which a change to any file of its package changes.
+packaged_code(Mod, Hash, Opts) ->
+    case archived_beam(Mod, Opts) of
+        {ok, Beam} -> beam_code(Beam, Hash);
+        _ -> Mod:module_info(md5)
+    end.
+
+beam_code(Beam, Hash) ->
+    {ok, {_, Chunks}} = beam_lib:chunks(Beam,
+        ["AtU8", "Code", "StrT", "ImpT", "ExpT", "FunT", "LitT"], [allow_missing_chunks]),
+    crypto:hash(sha256, [ [Id, binary:replace(neutral(Id, Bin), Hash, <<>>, [global])]
+        || {Id, Bin} <- Chunks, is_binary(Bin) ]).
+
+neutral("LitT", <<0:32, Literals/binary>>) -> Literals;
+neutral("LitT", <<_:32, Compressed/binary>>) -> zlib:uncompress(Compressed);
+neutral("FunT", <<N:32, Funs/binary>>) ->
+    <<N:32, << <<Fun:20/binary>> || <<Fun:20/binary, _OldUniq:32>> <= Funs >>/binary>>;
+neutral(_, Bin) -> Bin.
+
+%% The BEAM of a packaged module, from the implementation archive the
+%% preloaded store holds for its package.
+archived_beam(Mod, Opts) ->
+    Root = atom_to_binary(hb_device_name:root(Mod)),
+    PreOpts = Opts#{ <<"store">> => hb_device_load:store(Opts), <<"cache-read-mode">> => raw },
+    try
+        {ok, IDs} = hb_cache:match(#{ <<"module-name">> => Root }, PreOpts),
+        hd([ {ok, Beam}
+            || ID <- IDs,
+               {ok, Impl} <- [hb_cache:read(ID, PreOpts)],
+               hb_maps:get(<<"module-name">>, Impl, undefined, PreOpts) =:= Root,
+               {ok, Modules, _} <- [hb_device_archive:contents(
+                   hb_maps:get(<<"body">>, Impl, undefined, PreOpts))],
+               {M, _, Beam} <- Modules, M =:= Mod ])
+    catch _:_ -> not_found
+    end.
+
+%% The last slot this code computed (-1: none), before the stores are opened.
+%% A cursor of this layout written under another compute key drops the
+%% computed store and keeps what was verified; the cursor then names this
+%% key, so a halt after that recomputes from what the computed store holds.
+%% A cursor with no compute key (one a build-keyed node wrote) is another
+%% key. Any other cursor drops both stores, then the cursor, so a halt
+%% between drops again. `keep' drops nothing: the computed store is used as
+%% it stands, and a store from before the two stores stays readable beneath
+%% it as the verified one.
+same_compute(Cursor, _Key, _Verified, _Computed, keep) ->
     case catch hb_json:decode(element(2, {ok, _} = file:read_file(Cursor))) of
         C = #{ <<"layout">> := ?LAYOUT } -> hb_util:int(maps:get(<<"computed">>, C, -1));
         _ -> -1
     end;
-same_build(Cursor, Build, Verified, Computed, drop) ->
+same_compute(Cursor, Key, Verified, Computed, drop) ->
     case file:read_file(Cursor) of
         {error, enoent} -> -1;
         {ok, Bin} ->
             case catch hb_json:decode(Bin) of
-                C = #{ <<"layout">> := ?LAYOUT, <<"build">> := Build } ->
+                C = #{ <<"layout">> := ?LAYOUT, <<"compute">> := Key } ->
                     hb_util:int(maps:get(<<"computed">>, C, -1));
                 C = #{ <<"layout">> := ?LAYOUT } ->
                     ok = hb_store:reset([Computed]),
-                    ok = write_durably(Cursor,
-                        hb_json:encode(C#{ <<"build">> => Build, <<"computed">> => -1 })),
+                    ok = write_durably(Cursor, hb_json:encode((maps:remove(<<"build">>, C))#{
+                        <<"compute">> => Key, <<"computed">> => -1 })),
                     -1;
                 _ -> drop(Cursor, [Verified, Computed])
             end;
@@ -398,12 +550,12 @@ drop(Cursor, Stores) ->
     -1.
 
 %% @doc Run `Fun' at low priority, and put the caller's priority back. A
-%% replica's catch-up recomputes a ledger's history on its own (a new build
-%% drops the computed store, `same_build/5'): on Paralith a lane replica
-%% recomputing PUSD L1 from slot ~10,000 toward ~45,500 after a roll was a
-%% fifth of the node's execution CPU and competed slot for slot with the
-%% live ones (round trip p95 1.93 -> 2.56 s, push 0.47 -> 2.76 s). At low
-%% priority it takes what the live slots leave.
+%% replica's catch-up recomputes a ledger's history on its own (a change to
+%% the code that computes it drops the computed store, `same_compute/5'): on
+%% Paralith a lane replica recomputing PUSD L1 from slot ~10,000 toward
+%% ~45,500 after a roll was a fifth of the node's execution CPU and competed
+%% slot for slot with the live ones (round trip p95 1.93 -> 2.56 s, push
+%% 0.47 -> 2.76 s). At low priority it takes what the live slots leave.
 at_low_priority(Fun) ->
     Prev = process_flag(priority, low),
     try Fun()
@@ -1021,7 +1173,64 @@ other_build_kept_only_when_asked() ->
     Layout2(),
     _ = load(Pusd, Unreachable, #{}, Dir),
     ?assertNotEqual({ok, <<"computed">>}, Read(Computed)),
+    ?assertEqual({ok, <<"verified">>}, Read(Store)),
+    % Another build, the same code computing PUSD: `drop' keeps it all. Code
+    % that computes PUSD otherwise, whatever build: the computed store goes.
+    Keyed = fun(Key) ->
+        ok = file:write_file(<<Base/binary, ".cursor.json">>,
+            hb_json:encode(#{ <<"layout">> => ?LAYOUT, <<"slot">> => 3, <<"computed">> => 3,
+                <<"build">> => <<"another@0">>, <<"compute">> => Key }))
+    end,
+    Mark(Computed, <<"computed">>),
+    Keyed(compute_key(#{})),
+    _ = load(Pusd, Unreachable, #{}, Dir),
+    ?assertEqual({ok, <<"computed">>}, Read(Computed)),
+    Keyed(hb_util:encode(crypto:strong_rand_bytes(32))),
+    _ = load(Pusd, Unreachable, #{}, Dir),
+    ?assertNotEqual({ok, <<"computed">>}, Read(Computed)),
     ?assertEqual({ok, <<"verified">>}, Read(Store)).
+
+%% The compute key is the code of `?COMPUTE_MODULES', every one of them
+%% loaded here, and a packaged module's is read from its archive without the
+%% package's hash: its `module_info(md5)' changes with any file of the
+%% package, and `process@1.0' carries the gas libraries.
+compute_key_is_the_code_test() ->
+    hb:init(),
+    Modules = compute_modules(#{}),
+    ?assertEqual([], [ M || {_, M} <- Modules, not is_atom(M) orelse not erlang:module_loaded(M) ]),
+    Key = compute_key(#{}),
+    ?assertEqual(Key, compute_key(#{})),
+    % The archive's BEAM is the one loaded, and its code is what the key
+    % holds, not the package-named `module_info(md5)'.
+    {_, Process} = lists:keyfind({<<"process@1.0">>, root}, 1, Modules),
+    {ok, Beam} = archived_beam(Process, #{}),
+    ?assertEqual({ok, {Process, Process:module_info(md5)}}, beam_lib:md5(Beam)),
+    ?assertNotEqual(Process:module_info(md5), code(Process, #{})).
+
+%% One source under two package hashes is one code, though its name, its
+%% package's names, its literals and its funs all carry the hash; another
+%% source is another code.
+package_hash_is_not_the_code_test() ->
+    Compile = fun(Hash, Body) ->
+        Mod = <<"_hb_device_t_1_0_", Hash/binary>>,
+        Src = <<"-module('", Mod/binary, "').\n-export([f/0]).\n"
+            "f() -> {[{'", Mod/binary, "', '", Mod/binary, "__lib'}], fun() -> ",
+            Body/binary, " end, '", Mod/binary, "__lib':g()}.\n">>,
+        {ok, Tokens, _} = erl_scan:string(binary_to_list(Src)),
+        Forms = [ F || Form <- split_forms(Tokens, []), {ok, F} <- [erl_parse:parse_form(Form)] ],
+        {ok, _, Beam} = compile:forms(Forms, [binary]),
+        Beam
+    end,
+    A = binary:copy(<<"a">>, 52),
+    B = binary:copy(<<"b">>, 52),
+    One = Compile(A, <<"1">>),
+    ?assertNotEqual(beam_lib:md5(One), beam_lib:md5(Compile(B, <<"1">>))),
+    ?assertEqual(beam_code(One, A), beam_code(Compile(B, <<"1">>), B)),
+    ?assertNotEqual(beam_code(One, A), beam_code(Compile(B, <<"2">>), B)).
+
+split_forms([], []) -> [];
+split_forms([Dot = {dot, _} | Rest], Form) -> [lists:reverse([Dot | Form]) | split_forms(Rest, [])];
+split_forms([Token | Rest], Form) -> split_forms(Rest, [Token | Form]).
 
 %% A slot that crashes a check is refused with the same scrubbed text as a
 %% failed pass: the public status never shows a call's arguments.
@@ -1135,7 +1344,7 @@ unsigned_slots_count_through_the_chain_test_() ->
         Pusd = hb_util:human_id(crypto:strong_rand_bytes(32)),
         R0 = #{ pusd => Pusd, url => URL, http => #{}, verified => Verified,
             opts => execution_opts(#{}, Verified, Computed), cursor => Cursor,
-            build => <<"test">>, proc => #{ <<"type">> => <<"Process">> },
+            compute => <<"test">>, proc => #{ <<"type">> => <<"Process">> },
             schedulers => [hb_committer:uri(hb_util:human_id(ar_wallet:to_address(Sched)))],
             scheduler_device => <<"scheduler@1.0">>, slot => 0, chain => Pusd,
             last => none, computed => 0, head => undefined, stopped => null },
@@ -1249,7 +1458,7 @@ need(Value, _) -> Value.
 accept(Kept, Id, R = #{ pusd := Pusd, slot := Slot, chain := Chain, proc := Proc, opts := ROpts,
         scheduler_device := SchedulerDevice, http := Opts, verified := Verified }) ->
     % Kept where the scheduler cache keeps a slot, so PUSD computes from it:
-    % with what was verified, which no build changes.
+    % with what was verified, which no code change touches.
     VOpts = ROpts#{ <<"store">> => [Verified] },
     % One row with its message, as the scheduler keeps it (`hb_cache').
     {ok, _} = hb_cache:write(Kept, VOpts#{ <<"cache-pack">> => true }),
@@ -1269,9 +1478,9 @@ next_chain(#{ proc := Proc, http := Opts }, Chain, Id) ->
     hb_path:hashpath(Chain, Id, hb_path:hashpath_alg(Proc, Opts), Opts).
 
 write_cursor(#{ cursor := File, slot := Slot, chain := Chain, last := Last,
-        build := Build, computed := Computed }) ->
+        compute := Key, computed := Computed }) ->
     write_durably(File, hb_json:encode(#{ <<"layout">> => ?LAYOUT, <<"slot">> => Slot,
-        <<"chain">> => Chain, <<"last">> => Last, <<"build">> => Build,
+        <<"chain">> => Chain, <<"last">> => Last, <<"compute">> => Key,
         <<"computed">> => Computed })).
 
 %% The cursor reaches the disk before it replaces the old one.
@@ -1296,3 +1505,57 @@ schedulers(Proc, Opts) ->
         _ -> []
     end,
     [hb_committer:uri(string:trim(S)) || S <- List].
+
+-ifdef(TEST).
+%% @doc For `dev_bridge_attestor:compute_path_is_listed_test_': the modules of
+%% HyperBEAM and the Lua VM that run while a replica computes `Slots' in turn
+%% from nothing (`Drop()' gives it with its computed store dropped), in its
+%% process and any it spawns, with any module loaded meanwhile. Every
+%% function of every loaded module is call-counted for the window.
+%%
+%% The process computes once untraced first, as an attestor's long-lived loop
+%% has, so the servers and memos a first computation starts are not counted
+%% as the computation's (a scheduler server's uploader ticks, metrics). The
+%% replica runs no worker (`execution_opts/3'): traced in every process
+%% instead, the same computation ran no other module of these, only whatever
+%% else the node was doing.
+compute_path(Drop, Slots) ->
+    Before = [ M || {M, _} <- code:all_loaded() ],
+    Caller = self(),
+    Worker = spawn(fun() ->
+        Warm = Drop(),
+        [ {ok, _} = compute(Warm, Slot) || Slot <- Slots ],
+        R = Drop(),
+        Caller ! {self(), ready},
+        receive go -> Caller ! {self(), catch [ {ok, _} = compute(R, Slot) || Slot <- Slots ]} end,
+        receive stop -> ok end
+    end),
+    receive {Worker, ready} -> ok end,
+    erlang:trace_pattern({'_', '_', '_'}, true, [call_count]),
+    erlang:trace(Worker, true, [call, set_on_spawn]),
+    Worker ! go,
+    receive {Worker, Done} -> ok end,
+    erlang:trace(Worker, false, [call, set_on_spawn]),
+    Worker ! stop,
+    [_ | _] = Done,
+    Run = [ M || {M, _} <- code:all_loaded(), ours(M),
+        called(M) =/= [] orelse not lists:member(M, Before) ],
+    erlang:trace_pattern({'_', '_', '_'}, false, [call_count]),
+    lists:usort(Run).
+
+%% `?OFF_COMPUTE_MODULES' as `compute_modules/1' gives `?COMPUTE_MODULES'.
+off_compute_modules(Opts) -> resolve_modules(?OFF_COMPUTE_MODULES, Opts).
+
+%% The functions of `M' that ran, but `module_info': reading a module's
+%% attributes or exports runs none of its code.
+called(M) ->
+    [ {F, A, N} || {F, A} <- M:module_info(functions), F =/= module_info,
+        {call_count, N} <- [erlang:trace_info({M, F, A}, call_count)],
+        is_integer(N), N > 0 ].
+
+%% HyperBEAM's (AO-Core, or a packaged device) or the Lua VM's.
+ours(M) ->
+    hb_device_name:is_generated(M)
+        orelse lists:prefix("luerl", atom_to_list(M))
+        orelse application:get_application(M) =:= {ok, hb}.
+-endif.
