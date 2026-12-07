@@ -474,6 +474,11 @@ indirect_call_i32_args_test() ->
     {ok, WASM, _Imports, _Exports} = start(Module),
     ?assertMatch({ok, [7], _}, call(WASM, "run", [10, 3], fun stub/3, #{})),
     ?assertMatch({ok, [-5], _}, call(WASM, "run", [3, 8], fun stub/3, #{})),
+    % A value beyond 32 bits is refused rather than truncated.
+    ?assertMatch(
+        {error, _, _},
+        call(WASM, "run", [1 bsl 40, 3], fun stub/3, #{})
+    ),
     stop(WASM).
 
 %% @doc The same call with 64-bit arguments and a 64-bit result.
@@ -498,6 +503,25 @@ indirect_call_i64_args_test() ->
     {ok, WASM, _Imports, _Exports} = start(Module),
     ?assertMatch({ok, [7], _}, call(WASM, "run", [10, 3], fun stub/3, #{})),
     ?assertMatch({ok, [-5], _}, call(WASM, "run", [3, 8], fun stub/3, #{})),
+    % Integers beyond 32 bits are passed and returned whole.
+    ?assertMatch(
+        {ok, [16#100000000], _},
+        call(WASM, "run", [16#300000005, 16#200000005], fun stub/3, #{})
+    ),
+    ?assertMatch(
+        {ok, [-16#100000000], _},
+        call(WASM, "run", [0, 16#100000000], fun stub/3, #{})
+    ),
+    ?assertMatch(
+        {ok, [-16#7FFFFFFFFFFFFFFF], _},
+        call(WASM, "run", [-(1 bsl 63), -1], fun stub/3, #{})
+    ),
+    % One beyond 64 bits is refused, and the instance goes on working.
+    ?assertMatch(
+        {error, _, _},
+        call(WASM, "run", [1 bsl 70, 0], fun stub/3, #{})
+    ),
+    ?assertMatch({ok, [7], _}, call(WASM, "run", [10, 3], fun stub/3, #{})),
     stop(WASM).
 
 %% @doc An `invoke_*' import with only a function index still calls the

@@ -70,6 +70,9 @@ int erl_term_to_wasm_val(wasm_val_t* val, ei_term* term) {
                     && term->ei_type != ERL_INTEGER_EXT) {
                 return -1;
             }
+            if(term->value.i_val < INT32_MIN || term->value.i_val > INT32_MAX) {
+                return -1;
+            }
             val->of.i32 = (int) term->value.i_val;
             break;
         case WASM_I64:
@@ -112,6 +115,21 @@ int erl_terms_to_wasm_vals(wasm_val_vec_t* vals, ei_term* terms) {
     return 0;
 }
 
+// An integer beyond 32 bits arrives as a bignum, which `ei_decode_ei_term'
+// does not decode. One that fits in a signed 64 bits becomes an integer
+// term; a larger one is skipped and keeps its bignum type, which no
+// parameter accepts.
+static void decode_big_integer(const char* buff, int* index, ei_term* term) {
+    long long value;
+    if(ei_decode_longlong(buff, index, &value) == 0) {
+        term->ei_type = ERL_INTEGER_EXT;
+        term->value.i_val = (long) value;
+    } else {
+        term->ei_type = ERL_SMALL_BIG_EXT;
+        ei_skip_term(buff, index);
+    }
+}
+
 ei_term* decode_list(char* buff, int* index) {
     int arity, type;
 
@@ -128,7 +146,13 @@ ei_term* decode_list(char* buff, int* index) {
         ei_decode_list_header(buff, index, &arity);
         //DRV_DEBUG("Decoded list header. Arity: %d", arity);
         for(int i = 0; i < arity; i++) {
-            ei_decode_ei_term(buff, index, &res[i]);
+            int term_type, term_size;
+            ei_get_type(buff, index, &term_type, &term_size);
+            if(term_type == ERL_SMALL_BIG_EXT || term_type == ERL_LARGE_BIG_EXT) {
+                decode_big_integer(buff, index, &res[i]);
+            } else {
+                ei_decode_ei_term(buff, index, &res[i]);
+            }
             DRV_DEBUG("Decoded term (assuming int) %d: %d", i, res[i].value.i_val);
         }
     }
