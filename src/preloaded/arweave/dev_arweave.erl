@@ -805,11 +805,19 @@ price(Base, Request, Opts) ->
             not_found,
             Opts
         ),
+    % A `target' prices a transfer to that address, with the network's fee
+    % for a wallet that has never held AR.
+    Target =
+        case hb_maps:get(<<"target">>, Request, <<>>, Opts) of
+            <<>> -> <<>>;
+            T -> <<"/", (hb_util:bin(T))/binary>>
+        end,
     case Size of
         not_found ->
             {error, not_found};
         _ ->
-            request(<<"GET">>, <<"/price/", (hb_util:bin(Size))/binary>>, Opts)
+            request(<<"GET">>,
+                <<"/price/", (hb_util:bin(Size))/binary, Target/binary>>, Opts)
     end.
 
 -spec tx_anchor(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
