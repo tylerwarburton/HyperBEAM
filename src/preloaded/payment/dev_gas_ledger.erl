@@ -52,6 +52,15 @@
 %% The most `accounts-<n>' buckets a desk may name (it publishes 64).
 -define(DESK_BUCKETS_MAX, 4096).
 -define(PEER_RETRY_MS, 30000).
+%% Signed controls: a `POST' its handler authorises by the signature on the
+%% message itself, which never covers the path it is posted to -- a peer's
+%% location record (`known'), the operator's location and gas controls. Each
+%% is priced as a write and charged to that signer (`price_request/3').
+-define(CONTROLS, [
+    [<<"~location@1.0">>, <<"known">>],
+    [<<"~location@1.0">>, <<"node">>],
+    [<<"~gas-ledger@1.0">>, <<"topup">>]
+]).
 
 device_info(_) ->
     #{
@@ -138,7 +147,7 @@ do_balance(Req, Opts) ->
                 {false, _} -> {ok, own_balance(Ctx)};
                 {true, _} when Price == 0 -> {ok, true};
                 {true, #{ account := undefined }} ->
-                    refused(I, Mode, unsigned),
+                    refused(I, Mode, no_payer(Quote)),
                     admission(Mode, 0);
                 {true, _} ->
                     case available(Ctx, Price) of
@@ -1691,6 +1700,12 @@ price_request(I, Request, Opts) ->
     Quote0 = classify(Request, Opts),
     case {Prices, Quote0} of
         {undefined, _} -> {0, Quote0#{ special => no_prices }};
+        {_, #{ control := true, class := Class, target := Target }} ->
+            % Its signer's own commitment authorises it, whatever path it was
+            % posted to: that signer pays, as for a write. No single signer,
+            % no payer, and the request is refused (`no_payer/1').
+            {class_price(Prices, Class, Target),
+                Quote0#{ payers => signature_payers(Request, Opts), special => none }};
         {_, #{ class := Class }} when Class == <<"write">>; Class == <<"spawn">> ->
             {0, Quote0#{ special => assignment }};
         _ ->
@@ -1776,9 +1791,26 @@ classify(Request, Opts) when is_map(Request) ->
             T when is_binary(T), T =/= <<>> -> key(T);
             _ -> key(BaseID)
         end,
-    #{ class => Class, target => Target, msg => Msg };
+    case Method == <<"POST">> andalso control(hb_maps:get(<<"path">>, Request, <<"/">>, Opts)) of
+        true -> #{ class => <<"write">>, target => <<>>, msg => Request, control => true };
+        false -> #{ class => Class, target => Target, msg => Msg }
+    end;
 classify(_, _) ->
     #{ class => <<"read">>, target => <<>>, msg => #{} }.
+
+%% @doc Whether a path is a signed control's (`?CONTROLS'): its first two
+%% segments, without a query, compared without case.
+control(Path) ->
+    case [string:lowercase(S) || S <- read_segments(Path)] of
+        [Device, Key | _] -> lists:member([Device, Key], ?CONTROLS);
+        _ -> false
+    end.
+
+%% @doc Why an admission has no account: a signed control without exactly one
+%% verified private-key signer on the message itself (`no_signer'), or any
+%% other request without one whose signature covers its path (`unsigned').
+no_payer(#{ control := true }) -> no_signer;
+no_payer(_) -> unsigned.
 
 %% @doc The process ID at the head of a path, and the keys after it, without
 %% their parameters or devices.
@@ -1816,20 +1848,20 @@ count_special(_, _) -> ok.
 payers(Request, Opts) when is_map(Request) ->
     case hb_private:get(<<"p4-payers">>, Request, not_found, Opts) of
         Payers when is_list(Payers) -> Payers;
-        _ ->
-            case maps:get(<<"commitments">>, Request, undefined) of
-                Comms when is_map(Comms), map_size(Comms) > 0 ->
-                    Signed = only_signatures(Request),
-                    [
-                        S
-                    ||
-                        S <- hb_message:signers(Signed, Opts),
-                        verifies(Signed, S, Opts)
-                    ];
-                _ -> []
-            end
+        _ -> signature_payers(Request, Opts)
     end;
 payers(_, _) -> [].
+
+%% @doc The verified private-key signers of the message itself, whatever keys
+%% their commitments cover: a signed control's payer (`?CONTROLS').
+signature_payers(Request, Opts) when is_map(Request) ->
+    case maps:get(<<"commitments">>, Request, undefined) of
+        Comms when is_map(Comms), map_size(Comms) > 0 ->
+            Signed = only_signatures(Request),
+            [S || S <- hb_message:signers(Signed, Opts), verifies(Signed, S, Opts)];
+        _ -> []
+    end;
+signature_payers(_, _) -> [].
 
 verifies(Msg, Signer, Opts) ->
     try hb_message:verify(Msg, [Signer], Opts) =:= true
@@ -3450,6 +3482,72 @@ classes_test() ->
     ?assertEqual(75, spent(Opts, Broke)),
     {ok, true} = write(write_req(Broke, new_id()), Opts),
     ?assertEqual(75 + ?PRICE, spent(Opts, Broke)).
+
+%% @doc A signed control -- a peer's location record, the operator's location
+%% and gas controls -- is signed over its own keys, never the path it is posted
+%% to. It is priced as a write and charged to that signer: never refused as
+%% unsigned, never free. Without exactly one verified signer it is refused
+%% (`no_signer'). The same signed message at any other path still has no payer.
+signed_control_charged_to_signer_test() ->
+    Opts = test_opts(#{}),
+    Peer = ar_wallet:new(),
+    Other = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(Peer), 10 * ?PRICE), #{}),
+    Record =
+        fun(Wallets) ->
+            lists:foldl(
+                fun(W, M) -> hb_message:commit(M, #{ <<"priv-wallet">> => W }) end,
+                #{ <<"type">> => <<"location">>, <<"url">> => <<"https://peer.example">>,
+                    <<"nonce">> => 1, <<"time-to-live">> => 1000 },
+                Wallets)
+        end,
+    % As p4 hands it on: posted at `Path', and no signer covered that path.
+    At =
+        fun(Msg, Path) ->
+            hb_private:set(Msg#{ <<"path">> => Path, <<"method">> => <<"POST">> },
+                <<"p4-payers">>, [], Opts)
+        end,
+    Charge =
+        fun(Req) ->
+            charge(#{}, #{ <<"path">> => <<"charge">>, <<"quantity">> => ?PRICE,
+                <<"request">> => Req, <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Opts)
+        end,
+    Estimate = fun(Req) -> estimate(#{}, #{ <<"request">> => Req }, Opts) end,
+    Controls = [<<"/~location@1.0/known">>, <<"/~location@1.0/node?x=1">>, <<"/~gas-ledger@1.0/topup">>],
+    [
+        begin
+            Req = At(Record([Peer]), Path),
+            ?assertEqual({ok, ?PRICE}, Estimate(Req)),
+            ?assertMatch({ok, B} when B >= ?PRICE, admit(Req, Opts)),
+            ?assertEqual({ok, true}, Charge(Req))
+        end
+    ||
+        Path <- Controls
+    ],
+    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    % No signer, or two: no payer, refused as such; nobody is charged.
+    Unsigned = At(#{ <<"type">> => <<"location">> }, <<"/~location@1.0/known">>),
+    Two = At(Record([Peer, Other]), <<"/~location@1.0/known">>),
+    [
+        begin
+            {_, Quote} = price_request(instance(Opts), Req, Opts),
+            ?assertEqual(no_signer, no_payer(Quote)),
+            ?assertEqual({ok, 0}, admit(Req, Opts)),
+            ?assertMatch({error, #{ <<"status">> := 400 }}, Charge(Req))
+        end
+    ||
+        Req <- [Unsigned, Two]
+    ],
+    % The same record at any other path is a read its signer did not sign.
+    Elsewhere = At(Record([Peer]), <<"/x~process@1.0/compute">>),
+    ?assertEqual({ok, 1}, Estimate(Elsewhere)),
+    ?assertEqual({ok, 0}, admit(Elsewhere, Opts)),
+    {_, ElsewhereQuote} = price_request(instance(Opts), Elsewhere, Opts),
+    ?assertEqual(unsigned, no_payer(ElsewhereQuote)),
+    % An unsigned GET of the node's own location stays a free read.
+    ?assertEqual({ok, 0}, Estimate(#{ <<"path">> => <<"/~location@1.0/node">>, <<"method">> => <<"GET">> })),
+    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    ?assertEqual(0, spent(Opts, Other)).
 
 %% @doc A read that did not succeed is priced 0.
 failed_read_costs_nothing_test() ->
