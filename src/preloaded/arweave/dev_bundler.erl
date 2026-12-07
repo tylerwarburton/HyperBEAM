@@ -70,6 +70,7 @@
 -device_libraries([lib_meta, lib_process]).
 -export([device_info/1, tx/3, item/3, spend/3, queue_local/2, item_state/2, ensure_server/1]).
 -export([balance/3, topup/3]).
+-export([turbo_tx/3, turbo_account/3, turbo_price/3, turbo_info/3]).
 -export([price/2, credit/4, credits/3]).
 -export([get_state/0, get_state/1]).
 
@@ -84,6 +85,8 @@
 -define(DEFAULT_MAX_ITEMS, 1000).
 %% The tag on a transfer to the bundler wallet that names the address credited.
 -define(CREDIT_TAG, <<"Bundler-Credit">>).
+%% Turbo's tag for the same, which its SDK's top-up sets.
+-define(TURBO_CREDIT_TAG, <<"Turbo-Credit-Destination-Address">>).
 %% The signed type of an operator's top-up request.
 -define(TOPUP_TYPE, <<"bundler-topup">>).
 %% A `scheduler-upload-url' entry naming this node's own bundler.
@@ -94,7 +97,8 @@
 %% @doc Export `tx', `item', `spend', `balance' and `topup' as keys; the
 %% server functions are not keys.
 device_info(_) ->
-    #{ exports => [<<"tx">>, <<"item">>, <<"spend">>, <<"balance">>, <<"topup">>] }.
+    #{ exports => [<<"tx">>, <<"item">>, <<"spend">>, <<"balance">>, <<"topup">>,
+        <<"turbo-tx">>, <<"turbo-account">>, <<"turbo-price">>, <<"turbo-info">>] }.
 
 %% @doc An alias for `item/3'.
 -spec tx(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
@@ -203,7 +207,9 @@ admit(Item, Req, Opts) ->
         true ->
             {ok, #{
                 <<"id">> => ItemID,
-                <<"timestamp">> => erlang:system_time(millisecond)
+                <<"timestamp">> => erlang:system_time(millisecond),
+                <<"price">> => 0,
+                <<"held">> => true
             }};
         false ->
             % Size the item for its bundle before it is written anywhere, so
@@ -212,7 +218,8 @@ admit(Item, Req, Opts) ->
             BundledSize = bundled_item_size(Item, Opts),
             Signer = signer(Item, Opts),
             case charge(Signer, BundledSize, Opts) of
-                ok -> queue_verified(Item, ItemID, BundledSize, Req, Opts);
+                {ok, Price} ->
+                    queue_verified(Item, ItemID, BundledSize, Price, Req, Opts);
                 {unpaid, Balance, Price} -> unpaid(Signer, Balance, Price, Opts);
                 {error, Reason} ->
                     {error, #{
@@ -271,9 +278,14 @@ chunk_price(Opts) ->
 %% is not the bundler server, so a post never waits behind a dispatch.
 charge(Signer, Size, Opts) ->
     case anyone(Opts) orelse chunk_price(Opts) of
-        true -> ok;
+        true -> {ok, 0};
         {error, Reason} -> {error, Reason};
-        {ok, ChunkPrice} -> ledger(Opts, {charge, Signer, Size, price(Size, ChunkPrice)})
+        {ok, ChunkPrice} ->
+            Price = price(Size, ChunkPrice),
+            case ledger(Opts, {charge, Signer, Size, Price}) of
+                ok -> {ok, Price};
+                Other -> Other
+            end
     end.
 
 ledger(Opts, Op) ->
@@ -539,8 +551,146 @@ transfer(To, Amount, Tags, Opts) ->
     end.
 
 
-%% @doc Cache a verified item and queue it for its bundle.
-queue_verified(Item, ItemID, BundledSize, Req, Opts) ->
+%%% Turbo-compatible keys. Turbo's SDK and the tools built on it call
+%%% `/v1/...' paths, which a node's proxy maps onto these keys
+%%% (docs/bundler-operators.md): `turbo-tx' for `POST /v1/tx/<token>' (the
+%%% item as `application/ans104'), `turbo-account' for
+%%% `/v1/account/balance/arweave' (GET a balance, POST a deposit's `tx_id'),
+%%% `turbo-price' for `/v1/price/bytes/<n>' and `/v1/price/arweave/<winston>',
+%%% and `turbo-info' for `/v1/info'. A reply is a JSON body, as Turbo's are:
+%%% its keys are camelCase, which a message's keys would not keep. Here a
+%%% winc is a winston of balance: Turbo's credits are its own unit.
+
+-define(TURBO_VERSION, <<"0.2.0">>).
+
+json(Map) -> json(200, Map).
+json(Status, Map) ->
+    {ok, #{ <<"status">> => Status, <<"content-type">> => <<"application/json">>,
+        <<"body">> => hb_json:encode(Map) }}.
+
+%% @doc Take an item as `item' does, and answer with Turbo's receipt. An item
+%% the bundler already holds is answered with a receipt charging nothing.
+turbo_tx(Base, Req, Opts) ->
+    case item(Base, Req, Opts) of
+        {ok, #{ <<"id">> := ID } = Taken} ->
+            json(#{
+                <<"id">> => ID,
+                <<"owner">> => signer(Req, Opts),
+                <<"winc">> => integer_to_binary(maps:get(<<"price">>, Taken, 0)),
+                <<"timestamp">> => maps:get(<<"timestamp">>, Taken),
+                <<"version">> => ?TURBO_VERSION,
+                <<"dataCaches">> => [],
+                <<"fastFinalityIndexes">> => []
+            });
+        Error -> Error
+    end.
+
+%% @doc GET: an address's balance in Turbo's shape (`address'). POST: credit
+%% a deposit now, by its `tx_id', rather than at the next poll: 202 while it
+%% is not mined deep enough, then 200, once, however often it is posted. A
+%% deposit credits who it always does (`deposits/1'), whoever posts it.
+turbo_account(_Base, Req, Opts) ->
+    ensure_server(Opts),
+    case hb_maps:get(<<"method">>, Req, <<"GET">>, Opts) of
+        <<"POST">> -> turbo_fund(fund_tx_id(Req, Opts), Opts);
+        _ ->
+            case hb_maps:get(<<"address">>, Req, not_found, Opts) of
+                Address when is_binary(Address), byte_size(Address) == 43 ->
+                    W = integer_to_binary(dev_bundler_cache:balance(Address, Opts)),
+                    json(#{ <<"winc">> => W, <<"controlledWinc">> => W,
+                        <<"effectiveBalance">> => W, <<"givenApprovals">> => [],
+                        <<"receivedApprovals">> => [] });
+                _ -> refuse(400, <<"invalid-address">>, <<"`address' is an Arweave address.">>)
+            end
+    end.
+
+fund_tx_id(Req, Opts) ->
+    case hb_maps:get(<<"tx_id">>, Req, not_found, Opts) of
+        not_found ->
+            try hb_json:decode(hb_maps:get(<<"body">>, Req, <<>>, Opts)) of
+                #{ <<"tx_id">> := ID } -> ID;
+                _ -> none
+            catch _:_ -> none
+            end;
+        ID -> ID
+    end.
+
+turbo_fund(TXID, Opts) ->
+    case is_binary(TXID) andalso hb_util:is_human_id(TXID) of
+        false -> refuse(400, <<"invalid-tx-id">>, <<"Transaction ID is invalid!">>);
+        true ->
+            Gateway = credit_gateway(Opts),
+            try
+                Height = gateway_height(Gateway, Opts),
+                Edges = transfers(Gateway, wallet_address(Opts), [TXID], null, Opts),
+                Found = lists:usort([ D || D = {ID, _, _, _} <- deposits(Edges), ID =:= TXID ]),
+                Deep = [ D || D = {_, _, _, BH} <- Found, is_integer(BH),
+                    Height - BH + 1 >= credit_confirmations(Opts) ],
+                case {Deep, Found} of
+                    {[], []} ->
+                        refuse(404, <<"not-found">>, <<"Transaction ID not found!">>);
+                    {[], [D | _]} ->
+                        json(202, #{ <<"message">> => <<"Transaction pending">>,
+                            <<"pendingTransaction">> => fund_record(D, Opts) });
+                    {[D = {ID, Address, W, _} | _], _} ->
+                        case credit(ID, Address, net(W, fee_percent(Opts)), Opts) of
+                            R when R =:= ok; R =:= already ->
+                                json(#{ <<"message">> => <<"Transaction credited">>,
+                                    <<"creditedTransaction">> => fund_record(D, Opts) });
+                            Error -> refuse(503, <<"credit-failed">>, why(Error))
+                        end
+                end
+            catch Class:Reason ->
+                refuse(503, <<"gateway-unreadable">>, why({Class, Reason}))
+            end
+    end.
+
+fund_record({ID, Address, W, BH}, Opts) ->
+    Record = #{
+        <<"transactionId">> => ID,
+        <<"transactionQuantity">> => integer_to_binary(W),
+        <<"tokenType">> => <<"arweave">>,
+        <<"destinationAddress">> => Address,
+        <<"destinationAddressType">> => <<"arweave">>,
+        <<"winstonCreditAmount">> => integer_to_binary(net(W, fee_percent(Opts)))
+    },
+    case BH of
+        pending -> Record;
+        _ -> Record#{ <<"blockHeight">> => BH }
+    end.
+
+%% @doc The price of `bytes' bytes, or what a deposit of `winston' credits
+%% after the fee, in Turbo's shape.
+turbo_price(_Base, Req, Opts) ->
+    case {hb_util:safe_int(hb_maps:get(<<"bytes">>, Req, none, Opts)),
+          hb_util:safe_int(hb_maps:get(<<"winston">>, Req, none, Opts))} of
+        {{ok, Bytes}, _} when Bytes >= 0 ->
+            case anyone(Opts) orelse chunk_price(Opts) of
+                true -> json(#{ <<"winc">> => <<"0">>, <<"adjustments">> => [] });
+                {ok, ChunkPrice} ->
+                    json(#{ <<"winc">> => integer_to_binary(price(Bytes, ChunkPrice)),
+                        <<"adjustments">> => [] });
+                {error, Reason} -> refuse(503, <<"price-unavailable">>, why(Reason))
+            end;
+        {_, {ok, W}} when W >= 0 ->
+            json(#{ <<"winc">> => integer_to_binary(net(W, fee_percent(Opts))),
+                <<"fees">> => [], <<"actualPaymentAmount">> => integer_to_binary(W) });
+        _ -> refuse(400, <<"invalid-amount">>, <<"Give `bytes' or `winston'.">>)
+    end.
+
+%% @doc Where deposits go, in Turbo's shape: its SDK sends a top-up to
+%% `addresses.arweave' and posts the transfer to `gateway'.
+turbo_info(_Base, _Req, Opts) ->
+    json(#{
+        <<"version">> => ?TURBO_VERSION,
+        <<"addresses">> => #{ <<"arweave">> => wallet_address(Opts) },
+        <<"gateway">> => hb_util:bin(credit_gateway(Opts)),
+        <<"freeUploadLimitBytes">> => 0
+    }).
+
+%% @doc Cache a verified item and queue it for its bundle. The reply names the
+%% winston its signer was charged (`price').
+queue_verified(Item, ItemID, BundledSize, Price, Req, Opts) ->
     ServerPID = ensure_server(Opts),
     case cache_item(Item, Opts) of
         ok ->
@@ -548,7 +698,8 @@ queue_verified(Item, ItemID, BundledSize, Req, Opts) ->
             Metering:consume(<<"arweave-bytes">>, BundledSize, Opts),
             Response = #{
                 <<"id">> => ItemID,
-                <<"timestamp">> => erlang:system_time(millisecond)
+                <<"timestamp">> => erlang:system_time(millisecond),
+                <<"price">> => Price
             },
             enqueue_item(ServerPID, Item, BundledSize, Response, Req, Opts);
         {error, Reason} ->
@@ -760,16 +911,22 @@ credit_loop(Every, Opts) ->
     credit_loop(Every, Opts).
 
 credit_transfers(Opts) ->
-    Gateway = hb_util:list(hb_opts:get(bundler_credit_gateway, <<"https://arweave.net">>, Opts)),
+    Gateway = credit_gateway(Opts),
     Depth = credit_confirmations(Opts),
-    {ok, {{_, 200, _}, _, H}} = hb_http_gate:httpc_request(get,
-        {Gateway ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}], Opts),
-    Height = binary_to_integer(string:trim(H)),
+    Height = gateway_height(Gateway, Opts),
     Fee = fee_percent(Opts),
     Credits = credits(transfers(Gateway, wallet_address(Opts), null, Opts), Height, Depth),
     Done = [ R || {ID, Signer, W} <- Credits, R <- [credit(ID, Signer, net(W, Fee), Opts)], R =:= ok ],
     Done =/= [] andalso ?event(bundler_short, {bundler_credited, length(Done)}),
     ok.
+
+credit_gateway(Opts) ->
+    hb_util:list(hb_opts:get(bundler_credit_gateway, <<"https://arweave.net">>, Opts)).
+
+gateway_height(Gateway, Opts) ->
+    {ok, {{_, 200, _}, _, H}} = hb_http_gate:httpc_request(get,
+        {Gateway ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}], Opts),
+    binary_to_integer(string:trim(H)).
 
 %% How deep a transfer is mined before it credits (default 3).
 credit_confirmations(Opts) ->
@@ -786,15 +943,17 @@ fee_percent(Opts) ->
 %% rounded down.
 net(Winston, Fee) -> Winston * (100 - Fee) div 100.
 
-%% Every transfer to the wallet: a gateway filters tags only by name and value,
-%% so the tag is matched here (`credits/3').
--define(CREDITS_QUERY, <<"query($r:[String!],$a:String){transactions(recipients:$r,"
-    "first:100,after:$a){pageInfo{hasNextPage} "
-    "edges{cursor node{id quantity{winston} tags{name value} block{height} bundledIn{id}}}}}">>).
+%% Every transfer to the wallet (or the ones of `$i'): a gateway filters tags
+%% only by name and value, so the tag is matched here (`credits/3').
+-define(CREDITS_QUERY, <<"query($r:[String!],$i:[ID!],$a:String){transactions(recipients:$r,"
+    "ids:$i,first:100,after:$a){pageInfo{hasNextPage} "
+    "edges{cursor node{id owner{address} quantity{winston} tags{name value} "
+    "block{height} bundledIn{id}}}}}">>).
 
-transfers(Gateway, Wallet, After, Opts) ->
+transfers(Gateway, Wallet, After, Opts) -> transfers(Gateway, Wallet, null, After, Opts).
+transfers(Gateway, Wallet, IDs, After, Opts) ->
     Body = hb_json:encode(#{ <<"query">> => ?CREDITS_QUERY,
-        <<"variables">> => #{ <<"r">> => [Wallet], <<"a">> => After } }),
+        <<"variables">> => #{ <<"r">> => [Wallet], <<"i">> => IDs, <<"a">> => After } }),
     {ok, {{_, 200, _}, _, Response}} = hb_http_gate:httpc_request(post,
         {Gateway ++ "/graphql", [], "application/json", Body},
         [{timeout, 15000}], [{body_format, binary}], Opts),
@@ -802,23 +961,58 @@ transfers(Gateway, Wallet, After, Opts) ->
         <<"pageInfo">> := #{ <<"hasNextPage">> := More } } } } = hb_json:decode(Response),
     case {More, Edges} of
         {true, [_ | _]} ->
-            Edges ++ transfers(Gateway, Wallet, maps:get(<<"cursor">>, lists:last(Edges)), Opts);
+            Edges ++ transfers(Gateway, Wallet, IDs,
+                maps:get(<<"cursor">>, lists:last(Edges)), Opts);
         _ -> Edges
     end.
 
-%% @doc The credits in a list of GraphQL edges, as `{TXID, Signer, Winston}':
+%% @doc The credits in a list of GraphQL edges, as `{TXID, Address, Winston}':
 %% L1 transfers only (a bundled item moves no AR), of a positive quantity,
-%% mined at least `Depth' deep, tagged with one signer address.
+%% mined at least `Depth' deep (`deposits/1').
 credits(Edges, Height, Depth) ->
-    lists:usort([ {ID, Signer, binary_to_integer(W)}
+    lists:usort([ {ID, Address, W}
+    || {ID, Address, W, BH} <- deposits(Edges),
+       is_integer(BH), Height - BH + 1 >= Depth ]).
+
+%% @doc Every deposit in a list of GraphQL edges, mined or not, as `{TXID,
+%% Address, Winston, BlockHeight | pending}': an L1 transfer of a positive
+%% quantity. Every deposit credits someone: the address its credit tag names
+%% (`Bundler-Credit', or Turbo's `Turbo-Credit-Destination-Address'), if it
+%% names exactly one valid address, else its sender, who paid it. A transfer
+%% is never left to the operator for want of a tag.
+deposits(Edges) ->
+    [ {ID, Address, W, case Node of
+            #{ <<"block">> := #{ <<"height">> := BH } } when is_integer(BH) -> BH;
+            _ -> pending
+        end}
     || #{ <<"node">> := Node } <- Edges,
-       #{ <<"id">> := ID, <<"quantity">> := #{ <<"winston">> := W },
-          <<"block">> := #{ <<"height">> := BH }, <<"tags">> := Tags } <- [Node],
+       #{ <<"id">> := ID, <<"quantity">> := #{ <<"winston">> := WBin } } <- [Node],
        maps:get(<<"bundledIn">>, Node, null) =:= null,
-       is_integer(BH), Height - BH + 1 >= Depth,
-       is_binary(W), (catch binary_to_integer(W)) > 0,
-       [Signer] <- [[ V || #{ <<"name">> := ?CREDIT_TAG, <<"value">> := V } <- Tags ]],
-       ?IS_ID(Signer) ]).
+       {ok, W} <- [hb_util:safe_int(WBin)], W > 0,
+       Address <- [deposit_address(Node)],
+       Address =/= none ].
+
+deposit_address(Node) ->
+    Named = [ V || #{ <<"name">> := N, <<"value">> := V } <- maps:get(<<"tags">>, Node, []),
+        lists:member(N, [?CREDIT_TAG, ?TURBO_CREDIT_TAG]) ],
+    Sender = case Node of
+        #{ <<"owner">> := #{ <<"address">> := A } } -> A;
+        _ -> none
+    end,
+    case Named of
+        [Address] ->
+            case hb_util:is_human_id(Address) of
+                true -> Address;
+                false -> valid_or_none(Sender)
+            end;
+        _ -> valid_or_none(Sender)
+    end.
+
+valid_or_none(Address) ->
+    case is_binary(Address) andalso hb_util:is_human_id(Address) of
+        true -> Address;
+        false -> none
+    end.
 
 
 %% @doc Drop the records of bundles seeded more than
@@ -1362,12 +1556,15 @@ price_test() ->
     ?assertEqual(1500, price(?DATA_CHUNK_SIZE div 2, 3000)),
     ?assertEqual(6000, price(2 * ?DATA_CHUNK_SIZE, 3000)).
 
-%% @doc Only mined L1 transfers of a positive amount, deep enough, tagged
-%% with one signer address, are credits.
+%% @doc Only mined L1 transfers of a positive amount, deep enough, are
+%% credits. Each credits the one address its tag names, else its sender.
 credits_test() ->
     S = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    T = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Sender = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Edge = fun(ID, W, H, Bundled, Tags) ->
         #{ <<"node">> => #{ <<"id">> => ID, <<"quantity">> => #{ <<"winston">> => W },
+            <<"owner">> => #{ <<"address">> => Sender },
             <<"block">> => case H of none -> null; _ -> #{ <<"height">> => H } end,
             <<"bundledIn">> => Bundled, <<"tags">> => Tags } }
     end,
@@ -1381,10 +1578,22 @@ credits_test() ->
         Edge(<<"unmined">>, <<"1000">>, none, null, Tag),
         Edge(<<"item">>, <<"1000">>, 90, #{ <<"id">> => <<"b">> }, Tag),
         Edge(<<"zero">>, <<"0">>, 90, null, Tag),
-        Edge(<<"badtag">>, <<"1000">>, 90, null, [#{ <<"name">> => <<"Bundler-Credit">>, <<"value">> => <<"x">> }]),
-        Edge(<<"twotags">>, <<"1000">>, 90, null, Tag ++ Tag)
+        Edge(<<"nonint">>, <<"1e3">>, 90, null, Tag),
+        % Turbo's SDK names the address with its own tag.
+        Edge(<<"turbo">>, <<"500">>, 90, null,
+            [#{ <<"name">> => <<"Turbo-Credit-Destination-Address">>, <<"value">> => T }]),
+        % A transfer with no usable tag credits the wallet that sent it.
+        Edge(<<"untagged">>, <<"300">>, 90, null, [#{ <<"name">> => <<"App-Name">>, <<"value">> => <<"x">> }]),
+        Edge(<<"badtag">>, <<"200">>, 90, null, [#{ <<"name">> => <<"Bundler-Credit">>, <<"value">> => <<"x">> }]),
+        Edge(<<"twotags">>, <<"100">>, 90, null, Tag ++ [#{ <<"name">> => <<"Bundler-Credit">>, <<"value">> => T }])
     ],
-    ?assertEqual([{<<"ok">>, S, 1000}], credits(Edges, 100, 3)).
+    ?assertEqual(lists:sort([
+        {<<"ok">>, S, 1000}, {<<"turbo">>, T, 500}, {<<"untagged">>, Sender, 300},
+        {<<"badtag">>, Sender, 200}, {<<"twotags">>, Sender, 100}
+    ]), credits(Edges, 100, 3)),
+    % With no sender to fall back on, a transfer without a usable tag credits nobody.
+    NoOwner = [ #{ <<"node">> => maps:remove(<<"owner">>, N) } || #{ <<"node">> := N } <- Edges ],
+    ?assertEqual([{<<"ok">>, S, 1000}, {<<"turbo">>, T, 500}], credits(NoOwner, 100, 3)).
 
 %% @doc `queue_local' takes items from inside the node: it must never be a key a
 %% request can reach. Only `tx' and `item' are.
@@ -1563,6 +1772,121 @@ topup_test_parallel() ->
         ?assertEqual([{<<"Bundler-Credit">>, Addr(Stranger)}], TX2#tx.tags),
         ok
     after
+        stop_test_servers(ServerHandle)
+    end.
+
+%% @doc The Turbo-shaped keys, over HTTP as Turbo's SDK meets them through a
+%% proxy: info names the deposit wallet; a price is quoted per byte and per
+%% deposit; an unfunded item is 402; a deposit posted by its ID is 202 until
+%% mined deep enough, then credited once, to its sender when untagged; then
+%% an item is taken with a receipt, and taken again for nothing.
+turbo_test_parallel() ->
+    {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        % A chunk at 262144 winston: a byte costs one.
+        price => {200, integer_to_binary(?DATA_CHUNK_SIZE)},
+        tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+    }),
+    Payer = ar_wallet:new(),
+    PayerAddr = hb_util:human_id(ar_wallet:to_address(Payer)),
+    Deposit = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Looks = atomics:new(1, []),
+    % The deposit is unmined at the first look by ID, mined after; the
+    % background poll (no IDs) sees nothing, so only the claim credits it.
+    GraphQL = fun(#{ <<"body">> := Body }) ->
+        Edges =
+            case hb_json:decode(Body) of
+                #{ <<"variables">> := #{ <<"i">> := [Deposit] } } ->
+                    Block = case atomics:add_get(Looks, 1, 1) of
+                        1 -> null;
+                        _ -> #{ <<"height">> => 90 }
+                    end,
+                    [#{ <<"cursor">> => <<"c">>, <<"node">> => #{
+                        <<"id">> => Deposit,
+                        <<"owner">> => #{ <<"address">> => PayerAddr },
+                        <<"quantity">> => #{ <<"winston">> => <<"1000000000">> },
+                        <<"tags">> => [], <<"block">> => Block, <<"bundledIn">> => null } }];
+                _ -> []
+            end,
+        {200, #{ <<"content-type">> => <<"application/json">> },
+            hb_json:encode(#{ <<"data">> => #{ <<"transactions">> => #{
+                <<"edges">> => Edges, <<"pageInfo">> => #{ <<"hasNextPage">> => false } } } })}
+    end,
+    {ok, ChainURL, ChainHandle} = hb_mock_server:start([
+        {"/height", height, {200, <<"100">>}},
+        {"/graphql", graphql, GraphQL}
+    ]),
+    try
+        Bundler = ar_wallet:new(),
+        Node = hb_http_server:start_node((maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"priv-wallet">> => Bundler,
+            <<"store">> => hb_test_utils:test_store(),
+            <<"bundler-fee-percent">> => 30,
+            <<"bundler-credit-gateway">> => ChainURL
+        }),
+        Call = fun(Method, Path, Headers, Body) ->
+            URL = hb_util:list(<<Node/binary, "~bundler@1.0/", Path/binary>>),
+            Request = case Method of
+                get -> {URL, Headers};
+                post -> {URL, Headers, proplists:get_value("content-type", Headers), Body}
+            end,
+            {ok, {{_, Status, _}, RespHeaders, RespBody}} =
+                httpc:request(Method, Request, [{timeout, 30000}], [{body_format, binary}]),
+            JSON = case proplists:get_value("content-type", RespHeaders) of
+                "application/json" ++ _ -> hb_json:decode(RespBody);
+                _ -> RespBody
+            end,
+            {Status, JSON}
+        end,
+        Get = fun(Path) -> Call(get, Path, [], <<>>) end,
+        PostItem = fun(Item) ->
+            Call(post, <<"turbo-tx">>, [{"content-type", "application/ans104"}],
+                ar_bundles:serialize(Item))
+        end,
+        Claim = fun(ID) ->
+            Call(post, <<"turbo-account">>, [{"content-type", "application/json"}],
+                hb_json:encode(#{ <<"tx_id">> => ID }))
+        end,
+        {200, Info} = Get(<<"turbo-info">>),
+        ?assertMatch(#{ <<"addresses">> := #{ <<"arweave">> := _ } }, Info),
+        ?assertEqual(hb_util:human_id(ar_wallet:to_address(Bundler)),
+            maps:get(<<"arweave">>, maps:get(<<"addresses">>, Info))),
+        ?assertMatch({200, #{ <<"winc">> := <<"1000">>, <<"adjustments">> := [] }},
+            Get(<<"turbo-price?bytes=1000">>)),
+        ?assertMatch({200, #{ <<"winc">> := <<"700">>, <<"actualPaymentAmount">> := <<"1000">> }},
+            Get(<<"turbo-price?winston=1000">>)),
+        Balance = fun() ->
+            {200, B} = Get(<<"turbo-account?address=", PayerAddr/binary>>),
+            maps:get(<<"winc">>, B)
+        end,
+        ?assertEqual(<<"0">>, Balance()),
+        Item = new_data_item(1, 1000, Payer),
+        ?assertMatch({402, _}, PostItem(Item)),
+        ?assertMatch({404, _}, Claim(hb_util:human_id(crypto:strong_rand_bytes(32)))),
+        ?assertMatch({400, _}, Claim(<<"nope">>)),
+        ?assertMatch({202, #{ <<"pendingTransaction">> := #{ <<"transactionId">> := Deposit } }},
+            Claim(Deposit)),
+        ?assertEqual(<<"0">>, Balance()),
+        {200, Credited} = Claim(Deposit),
+        ?assertMatch(#{ <<"creditedTransaction">> := #{
+            <<"destinationAddress">> := PayerAddr,
+            <<"winstonCreditAmount">> := <<"700000000">>,
+            <<"blockHeight">> := 90 } }, Credited),
+        ?assertEqual(<<"700000000">>, Balance()),
+        % Posted again, it credits nothing more.
+        ?assertMatch({200, _}, Claim(Deposit)),
+        ?assertEqual(<<"700000000">>, Balance()),
+        {200, Receipt} = PostItem(Item),
+        ID = hb_util:human_id(Item#tx.id),
+        ?assertMatch(#{ <<"id">> := ID, <<"owner">> := PayerAddr,
+            <<"dataCaches">> := [], <<"fastFinalityIndexes">> := [] }, Receipt),
+        Charged = binary_to_integer(maps:get(<<"winc">>, Receipt)),
+        ?assert(Charged > 1000),
+        ?assertEqual(integer_to_binary(700000000 - Charged), Balance()),
+        ?assertMatch({200, #{ <<"id">> := ID, <<"winc">> := <<"0">> }}, PostItem(Item)),
+        ?assertEqual(integer_to_binary(700000000 - Charged), Balance()),
+        ok
+    after
+        hb_mock_server:stop(ChainHandle),
         stop_test_servers(ServerHandle)
     end.
 
