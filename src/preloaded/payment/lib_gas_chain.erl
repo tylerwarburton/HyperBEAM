@@ -62,9 +62,10 @@
 %% soon a question that got none is asked again.
 -define(PEER_MS, 600000).
 -define(PEER_RETRY_MS, 30000).
-%% A peer's estimate is kept a minute: it moves as the peer learns what the
-%% chains forwarded to it cost.
--define(PEER_EST_MS, 60000).
+%% A peer's estimate moves as the peer learns what the chains forwarded to it
+%% cost: it is asked again every `?PEER_RETRY_MS' while chains cross, and the
+%% last answer is used meanwhile, for up to a day after the last one.
+-define(PEER_EST_MS, 86400000).
 -define(BP, 10000).
 %% The key a push carries the units its sender forwarded with it under.
 -define(FORWARD, <<"gas-forward">>).
@@ -572,12 +573,15 @@ forward_units(I, Loc, P, Action, Price, Opts) ->
         free -> 0;
         _ ->
             Key = {peer_est, Loc, P, Action},
+            % The last answer stands while a fresh one is asked for in the
+            % background (at most once per `?PEER_RETRY_MS'): a chain that
+            % crosses now and then is priced by what the peer last said,
+            % not by the default every time its answer has aged.
+            ask_peer(I, Key, fun() -> peer_estimate(Loc, P, Action, Opts) end),
             case lib_gas_ledger:cache_get(I, Key) of
                 {ok, N} when is_integer(N), N > 0 -> max(Price, N);
                 {ok, _} -> Price;
-                not_found ->
-                    ask_peer(I, Key, fun() -> peer_estimate(Loc, P, Action, Opts) end),
-                    max(Price, Price * nonneg_opt(gas_chain_default_writes, 20, Opts))
+                not_found -> max(Price, Price * nonneg_opt(gas_chain_default_writes, 20, Opts))
             end
     end.
 
