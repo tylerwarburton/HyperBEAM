@@ -963,8 +963,8 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
             % to us by it, as its deposits here already pay (`/chains' peers).
             Result == ok andalso Reserved andalso is_integer(Forwarded) andalso
                 lib_gas_ledger:add(I, {L, <<"rcvpeer">>, Account}, Forwarded),
-            new_chain(C, {Display, Account}, Limit - Price, Price, Estimate,
-                Result == ok andalso Reserved, true),
+            new_chain(C#{ forwarded => Forwarded }, {Display, Account}, Limit - Price, Price,
+                Estimate, Result == ok andalso Reserved, true),
             {ok, Req}
     end.
 
@@ -1003,17 +1003,17 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
         end,
     case Parent of
         {capped, _} -> chain_end(C, undefined, Units, exhausted);
-        {ok, CId, {FromP, FromSlot}} ->
-            Outcome =
-                case draw(C, CId, Units) of
-                    over -> back(C, CId, From, Units);
-                    capped -> ended;
-                    _ -> ok
-                end,
-            % An entry assigned (or left) is one fewer of its slot's; an
-            % ended one is finished by the deliverer (`entry_done').
-            Outcome == ok andalso lib_gas_chain:slot_entry(I, L, key(FromP), FromSlot),
-            finish_hop(C, CId, Units, Outcome);
+        {ok, CId, _} when Remote ->
+            case lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined) of
+                #{ <<"unsigned">> := true } ->
+                    % Units cross a node only as a starter signed them: a
+                    % chain that arrived with none cannot send any on. Two
+                    % nodes that sign none would otherwise bounce a message
+                    % between them for ever, each paying the other's hold.
+                    chain_end(C, CId, Units, unsigned_forward);
+                _ -> hop_on(C, Parent, From, Units)
+            end;
+        {ok, _, _} -> hop_on(C, Parent, From, Units);
         not_found ->
             % A slot that is of no chain this node knows (computed before
             % chains, or after its chain was released): no payer, so its
@@ -1025,6 +1025,20 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
                 ended -> finish_hop(C, undefined, Units, ended)
             end
     end.
+
+%% A hop of a chain this node holds: from its hold, past it from its payer,
+%% else from the sender's backers, else the chain ends.
+hop_on(C = #{ i := I, l := L }, {ok, CId, {FromP, FromSlot}}, From, Units) ->
+    Outcome =
+        case draw(C, CId, Units) of
+            over -> back(C, CId, From, Units);
+            capped -> ended;
+            _ -> ok
+        end,
+    % An entry assigned (or left) is one fewer of its slot's; an ended one is
+    % finished by the deliverer (`entry_done').
+    Outcome == ok andalso lib_gas_chain:slot_entry(I, L, key(FromP), FromSlot),
+    finish_hop(C, CId, Units, Outcome).
 
 finish_hop(C = #{ req := Req }, CId, Units, ok) ->
     hop_allowed(C, CId, Units),
@@ -1263,6 +1277,11 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
             <<"class">> => Class,
             % A push another node forwarded units with: nothing past them pays.
             <<"capped">> => Root andalso push(C),
+            % A push whose sender signed no units forwarded (a node that
+            % does not, an older build): it may run here on its hold, but
+            % nothing it sends may leave this node (`chain_hop/1').
+            <<"unsigned">> => Root andalso push(C) andalso
+                not is_integer(maps:get(forwarded, C, undefined)),
             <<"started">> => now_ms(),
             <<"ended">> => null,
             <<"ended-at">> => null
@@ -5271,6 +5290,28 @@ chain_push_runs_on_forwarded_units_test() ->
     % Less than the write costs here: refused, for good.
     ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
         c_root(Opts, Peer, new_id(), Push(#{ <<"gas-forward">> => <<"10">> }))).
+
+%% @doc A push that arrived with no signed units (from a node that signs none,
+%% an older build) runs here on its hold, but nothing it sends may leave this
+%% node, whatever it claims to forward: two such nodes would otherwise bounce a
+%% message between them for ever, each paying the other's hold.
+chain_unsigned_push_stays_here_test() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    Peer = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(Peer), 10000), #{}),
+    [X, Far] = [new_id(), new_id()],
+    Loc = <<"https://peer.test:8443">>,
+    lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS),
+    Push = #{ <<"from-process">> => new_id(), <<"from-slot">> => <<"1">>, <<"from-outbox-key">> => <<"1">> },
+    {{ok, _}, Root} = c_root(Opts, Peer, X, Push),
+    c_compute(Opts, X, 1, Root, 2),
+    ?assertMatch({{ok, _}, _}, c_hop(Opts, X, 1, <<"1">>, X, #{}, #{})),
+    ?assertMatch({{error, #{ <<"status">> := 402 }}, _},
+        c_hop(Opts, X, 1, <<"2">>, Far, #{ <<"gas-forward">> => <<"100">> },
+            #{ <<"remote">> => true, <<"location">> => <<Loc/binary, "/", Far/binary, "~process@1.0/schedule">> })),
+    ?assertMatch(#{ <<"peers">> := #{ <<"forwarded">> := F } } when map_size(F) == 0, chains_json(Opts)),
+    ?assertEqual(2 * ?PRICE, spent(Opts, Peer)).
 
 %% @doc Rollback-safe: every row a chain run writes to the store holds only
 %% atoms the build before chains already wrote. An older build reads rows back
