@@ -53,8 +53,16 @@ device_info(Base) ->
                         catch error:_ -> Norm
                         end
                     end,
-                BaseKeys = lists:map(KeyForm, maps:keys(Msg)),
-                case lists:member(KeyForm(Key), BaseKeys) of
+                % A key that the base holds as given is found directly. Only
+                % a key in another form is compared against every key of the
+                % base, each in its normal form.
+                InBase =
+                    is_map_key(Key, Msg) orelse
+                        lists:member(
+                            KeyForm(Key),
+                            lists:map(KeyForm, maps:keys(Msg))
+                        ),
+                case InBase of
                     true -> hb_ao:raw(<<"message@1.0">>, Key, Msg, Req, Opts);
                     false -> compute(Key, Msg, Req, Opts)
                 end
