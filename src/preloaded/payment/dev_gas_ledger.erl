@@ -54,12 +54,25 @@
 -define(PEER_RETRY_MS, 30000).
 %% Signed controls: a `POST' its handler authorises by the signature on the
 %% message itself, which never covers the path it is posted to -- a peer's
-%% location record (`known'), the operator's location and gas controls. Each
-%% is priced as a write and charged to that signer (`price_request/3').
+%% location record (`known'), the operator's controls, a hosted wallet's
+%% controllers. Each is priced as a write, charged to that signer
+%% (`price_request/3'), and admitted once per signed message
+%% (`claim_control/5').
 -define(CONTROLS, [
     [<<"~location@1.0">>, <<"known">>],
     [<<"~location@1.0">>, <<"node">>],
-    [<<"~gas-ledger@1.0">>, <<"topup">>]
+    [<<"~gas-ledger@1.0">>, <<"topup">>],
+    [<<"~cache@1.0">>, <<"write">>],
+    [<<"~local-name@1.0">>, <<"register">>],
+    [<<"~router@1.0">>, <<"routes">>],
+    [<<"~tunnel@1.0">>, <<"connect">>],
+    [<<"~tunnel@1.0">>, <<"register">>],
+    [<<"~tls@1.0">>, <<"challenge">>],
+    [<<"~secret@1.0">>, <<"generate">>],
+    [<<"~secret@1.0">>, <<"import">>],
+    [<<"~secret@1.0">>, <<"commit">>],
+    [<<"~secret@1.0">>, <<"export">>],
+    [<<"~secret@1.0">>, <<"sync">>]
 ]).
 
 device_info(_) ->
@@ -106,7 +119,10 @@ price(_Base, Req, Opts) ->
                         {Price, Quote} = price_request(I, request_of(Req, Opts), Opts),
                         count_special(I, Quote),
                         {ok, Price};
-                    _ -> {ok, 0}
+                    _ ->
+                        % A signed control that did not apply may be sent again.
+                        release_control(request_of(Req, Opts), Opts),
+                        {ok, 0}
                 end
         end
     end).
@@ -148,11 +164,31 @@ do_balance(Req, Opts) ->
                 {true, _} when Price == 0 -> {ok, true};
                 {true, #{ account := undefined }} ->
                     refused(I, Mode, no_payer(Quote)),
-                    admission(Mode, 0);
+                    case {Mode, Quote} of
+                        {enforce, #{ control := true }} ->
+                            {error, #{
+                                <<"status">> => 422,
+                                <<"body">> =>
+                                    <<"A signed control needs exactly one private-key "
+                                        "signer on the message itself.">>
+                            }};
+                        _ -> admission(Mode, 0)
+                    end;
                 {true, _} ->
                     case available(Ctx, Price) of
-                        {ok, own} -> admission(Mode, own_balance(Ctx));
-                        {ok, _Kind} -> {ok, true};
+                        {ok, Kind} ->
+                            case claim_control(I, Mode, Quote, Request, Opts) of
+                                ok when Kind == own -> admission(Mode, own_balance(Ctx));
+                                ok -> {ok, true};
+                                applied ->
+                                    refused(I, Mode, control_replay),
+                                    {error, #{
+                                        <<"status">> => 409,
+                                        <<"body">> =>
+                                            <<"This signed control was already applied. "
+                                                "Sign it again to repeat it.">>
+                                    }}
+                            end;
                         {refused, Reason} ->
                             refused(I, Mode, Reason),
                             admission(Mode, own_balance(Ctx))
@@ -1805,6 +1841,30 @@ control(Path) ->
         [Device, Key | _] -> lists:member([Device, Key], ?CONTROLS);
         _ -> false
     end.
+
+%% @doc A signed control is admitted once per signed message: its ID is
+%% claimed, in a durable row, when its signer is found able to pay, so a replay
+%% -- at the same route or another -- is refused (409) before its handler
+%% runs and before it is charged, and costs nothing. A control whose result
+%% was not a success releases its claim (`price/3'), to be sent again. Only in
+%% `enforce': `shadow' never refuses.
+claim_control(I, enforce, #{ control := true }, Request, Opts) ->
+    case lib_gas_ledger:insert_new(I, {control_key(Request, Opts), now_ms()}) of
+        true -> ok;
+        false -> applied
+    end;
+claim_control(_, _, _, _, _) -> ok.
+
+release_control(Request, Opts) when is_map(Request) ->
+    case mode(Opts) == enforce andalso
+            maps:get(control, classify(Request, Opts), false) of
+        true -> lib_gas_ledger:delete(instance(Opts), control_key(Request, Opts));
+        false -> ok
+    end;
+release_control(_, _) -> ok.
+
+control_key(Request, Opts) ->
+    {<<"control">>, hb_message:id(only_signatures(Request), signed, Opts)}.
 
 %% @doc Why an admission has no account: a signed control without exactly one
 %% verified private-key signer on the message itself (`no_signer'), or any
@@ -3483,70 +3543,89 @@ classes_test() ->
     {ok, true} = write(write_req(Broke, new_id()), Opts),
     ?assertEqual(75 + ?PRICE, spent(Opts, Broke)).
 
-%% @doc A signed control -- a peer's location record, the operator's location
-%% and gas controls -- is signed over its own keys, never the path it is posted
-%% to. It is priced as a write and charged to that signer: never refused as
-%% unsigned, never free. Without exactly one verified signer it is refused
-%% (`no_signer'). The same signed message at any other path still has no payer.
+%% @doc A signed control is signed over its own keys, never the path it is
+%% posted to: a peer's location record (`/~location@1.0/known'), an operator's
+%% control (`/~cache@1.0/write'). Under enforce it is priced as a write and
+%% charged to that signer, never refused as unsigned and never free. It is
+%% admitted once: a replay, at its route or another, is refused (409) and
+%% costs nothing; one whose result failed may be sent again. Without exactly
+%% one verified signer it is refused (422, `no_signer'). The same signed
+%% message at any other path still has no payer.
 signed_control_charged_to_signer_test() ->
-    Opts = test_opts(#{}),
+    Opts = test_opts(#{ <<"gas-mode">> => <<"enforce">> }),
+    Operator = maps:get(<<"priv-wallet">>, Opts),
     Peer = ar_wallet:new(),
     Other = ar_wallet:new(),
-    set_desk(Opts, deposit(Opts, address(Peer), 10 * ?PRICE), #{}),
-    Record =
-        fun(Wallets) ->
-            lists:foldl(
-                fun(W, M) -> hb_message:commit(M, #{ <<"priv-wallet">> => W }) end,
-                #{ <<"type">> => <<"location">>, <<"url">> => <<"https://peer.example">>,
-                    <<"nonce">> => 1, <<"time-to-live">> => 1000 },
-                Wallets)
+    set_desk(Opts,
+        maps:merge(deposit(Opts, address(Peer), 10 * ?PRICE),
+            deposit(Opts, address(Operator), 10 * ?PRICE)), #{}),
+    Signed =
+        fun(Fields, Wallets) ->
+            lists:foldl(fun(W, M) -> hb_message:commit(M, #{ <<"priv-wallet">> => W }) end,
+                Fields, Wallets)
         end,
+    Record = #{ <<"type">> => <<"location">>, <<"url">> => <<"https://peer.example">>,
+        <<"nonce">> => 1, <<"time-to-live">> => 1000 },
+    Write = #{ <<"type">> => <<"cache-write">>, <<"body">> => <<"x">> },
     % As p4 hands it on: posted at `Path', and no signer covered that path.
     At =
         fun(Msg, Path) ->
             hb_private:set(Msg#{ <<"path">> => Path, <<"method">> => <<"POST">> },
                 <<"p4-payers">>, [], Opts)
         end,
+    Estimate = fun(Req) -> estimate(#{}, #{ <<"request">> => Req }, Opts) end,
     Charge =
         fun(Req) ->
             charge(#{}, #{ <<"path">> => <<"charge">>, <<"quantity">> => ?PRICE,
                 <<"request">> => Req, <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Opts)
         end,
-    Estimate = fun(Req) -> estimate(#{}, #{ <<"request">> => Req }, Opts) end,
-    Controls = [<<"/~location@1.0/known">>, <<"/~location@1.0/node?x=1">>, <<"/~gas-ledger@1.0/topup">>],
+    Respond = fun(Req, Status) -> price(#{}, #{ <<"request">> => Req, <<"status">> => Status }, Opts) end,
+    Known = At(Signed(Record, [Peer]), <<"/~location@1.0/known">>),
+    Control = At(Signed(Write, [Operator]), <<"/~cache@1.0/write">>),
     [
         begin
-            Req = At(Record([Peer]), Path),
             ?assertEqual({ok, ?PRICE}, Estimate(Req)),
-            ?assertMatch({ok, B} when B >= ?PRICE, admit(Req, Opts)),
-            ?assertEqual({ok, true}, Charge(Req))
+            ?assertEqual({ok, 10 * ?PRICE}, admit(Req, Opts)),
+            ?assertEqual({ok, ?PRICE}, Respond(Req, 200)),
+            ?assertEqual({ok, true}, Charge(Req)),
+            % The same signed message again, here or at another control: 409.
+            ?assertMatch({error, #{ <<"status">> := 409 }}, admit(Req, Opts)),
+            ?assertMatch({error, #{ <<"status">> := 409 }},
+                admit(Req#{ <<"path">> => <<"/~gas-ledger@1.0/topup">> }, Opts))
         end
     ||
-        Path <- Controls
+        Req <- [Known, Control]
     ],
-    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    ?assertEqual(?PRICE, spent(Opts, Peer)),
+    ?assertEqual(?PRICE, spent(Opts, Operator)),
+    % A control that failed is not charged, and may be sent again.
+    Failing = At(Signed(Record#{ <<"nonce">> => 2 }, [Peer]), <<"/~location@1.0/known">>),
+    ?assertEqual({ok, 9 * ?PRICE}, admit(Failing, Opts)),
+    ?assertEqual({ok, 0}, Respond(Failing, 400)),
+    ?assertEqual({ok, 9 * ?PRICE}, admit(Failing, Opts)),
+    ?assertEqual(?PRICE, spent(Opts, Peer)),
     % No signer, or two: no payer, refused as such; nobody is charged.
-    Unsigned = At(#{ <<"type">> => <<"location">> }, <<"/~location@1.0/known">>),
-    Two = At(Record([Peer, Other]), <<"/~location@1.0/known">>),
     [
         begin
             {_, Quote} = price_request(instance(Opts), Req, Opts),
             ?assertEqual(no_signer, no_payer(Quote)),
-            ?assertEqual({ok, 0}, admit(Req, Opts)),
+            ?assertMatch({error, #{ <<"status">> := 422 }}, admit(Req, Opts)),
             ?assertMatch({error, #{ <<"status">> := 400 }}, Charge(Req))
         end
     ||
-        Req <- [Unsigned, Two]
+        Req <- [At(Record, <<"/~location@1.0/known">>),
+            At(Signed(Record#{ <<"nonce">> => 3 }, [Peer, Other]), <<"/~location@1.0/known">>)]
     ],
     % The same record at any other path is a read its signer did not sign.
-    Elsewhere = At(Record([Peer]), <<"/x~process@1.0/compute">>),
+    Elsewhere = At(Signed(Record#{ <<"nonce">> => 4 }, [Peer]), <<"/x~process@1.0/compute">>),
     ?assertEqual({ok, 1}, Estimate(Elsewhere)),
     ?assertEqual({ok, 0}, admit(Elsewhere, Opts)),
     {_, ElsewhereQuote} = price_request(instance(Opts), Elsewhere, Opts),
     ?assertEqual(unsigned, no_payer(ElsewhereQuote)),
     % An unsigned GET of the node's own location stays a free read.
     ?assertEqual({ok, 0}, Estimate(#{ <<"path">> => <<"/~location@1.0/node">>, <<"method">> => <<"GET">> })),
-    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    ?assertEqual(?PRICE, spent(Opts, Peer)),
+    ?assertEqual(?PRICE, spent(Opts, Operator)),
     ?assertEqual(0, spent(Opts, Other)).
 
 %% @doc A read that did not succeed is priced 0.

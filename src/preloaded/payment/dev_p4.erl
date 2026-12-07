@@ -171,6 +171,12 @@ admit_priced(Price, Signers, Request, Raw, Messages, LedgerMsg, LedgerDevice, No
                 <<"price">> => Price,
                 <<"balance">> => Balance
             }};
+        {error, Refusal = #{ <<"status">> := Status }}
+                when is_integer(Status), Status >= 400, Status < 500 ->
+            % The ledger refuses the request for a reason it states, such as a
+            % replayed signed control: the caller is told that reason.
+            ?event(payment, {p4_pre_ledger_refusal, Refusal}),
+            {error, Refusal};
         {error, Error} ->
             % The ledger device is unable to process the request, so we don't
             % proceed.
