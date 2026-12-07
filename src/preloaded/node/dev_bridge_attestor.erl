@@ -383,70 +383,117 @@ endorse(Message, St) ->
 %% locally verified state before adding this node's signature. Execution at
 %% the root rechecks balances and all action-specific constraints in canonical
 %% order. A lane release may certify a rejection receipt when escrow is empty.
+%%
+%% Every check is named (`check/2'), and a refusal says which one refused:
+%% "not eligible" alone left an author unable to tell a stale sequence from
+%% a wrong signer.
 root_certificate_approval(Message, View, St = #{cfg := Cfg, opts := Opts, me := Me}) ->
     try
         Root = maps:get(<<"pusd">>, Cfg),
-        Root = maps:get(<<"target">>, Message),
-        <<"pusd-root/v1">> = maps:get(<<"certificate-version">>, Message),
-        Author = maps:get(<<"author">>, Message),
-        true = valid_root_address(Author),
+        check(<<"target is not this root">>, fun() -> Root = maps:get(<<"target">>, Message) end),
+        check(<<"certificate-version">>, fun() ->
+            <<"pusd-root/v1">> = maps:get(<<"certificate-version">>, Message) end),
+        Author = check(<<"author is not an address">>, fun() ->
+            A = maps:get(<<"author">>, Message),
+            true = valid_root_address(A),
+            A
+        end),
         Info = key(<<"bridgeinfo">>, View),
-        Members = maps:get(<<"attestors">>, Info),
-        Addresses = [maps:get(<<"ao">>, M) || M <- Members],
-        true = length(Addresses) =:= length(lists:usort(Addresses)),
-        true = lists:member(Me, Addresses),
-        Epoch = integer_to_binary(hb_util:int(maps:get(<<"epoch">>, Info))),
-        Epoch = maps:get(<<"attestor-epoch">>, Message),
-        Payload = hb_private:reset(hb_message:uncommitted(Message)),
-        true = maps:fold(fun(K, V, Acc) ->
-            Acc andalso is_binary(K) andalso is_binary(V) andalso
-                re:run(K, <<"^[a-z][a-z0-9-]*$">>, [{capture, none}]) =:= match
-        end, true, Payload),
+        {Members, Addresses} = check(<<"attestor set">>, fun() ->
+            Ms = maps:get(<<"attestors">>, Info),
+            As = [maps:get(<<"ao">>, M) || M <- Ms],
+            true = length(As) =:= length(lists:usort(As)),
+            {Ms, As}
+        end),
+        check(<<"this node is not in the attestor set">>, fun() ->
+            true = lists:member(Me, Addresses) end),
+        check(<<"attestor-epoch">>, fun() ->
+            Epoch = integer_to_binary(hb_util:int(maps:get(<<"epoch">>, Info))),
+            Epoch = maps:get(<<"attestor-epoch">>, Message)
+        end),
+        Payload = check(<<"field names">>, fun() ->
+            P = hb_private:reset(hb_message:uncommitted(Message)),
+            true = maps:fold(fun(K, V, Acc) ->
+                Acc andalso is_binary(K) andalso is_binary(V) andalso
+                    re:run(K, <<"^[a-z][a-z0-9-]*$">>, [{capture, none}]) =:= match
+            end, true, P),
+            P
+        end),
         AuthorURI = hb_committer:uri(Author, Opts),
         Commitments = hb_maps:get(<<"commitments">>, Message, #{}, Opts),
         Codecs = [<<"httpsig@1.0">>, <<"ans104@1.0">>, <<"tx@1.0">>],
-        true = lists:all(fun(C) ->
-            lists:member(maps:get(<<"commitment-device">>, C, undefined), Codecs)
-        end, maps:values(Commitments)),
+        check(<<"commitment device">>, fun() ->
+            true = lists:all(fun(C) ->
+                lists:member(maps:get(<<"commitment-device">>, C, undefined), Codecs)
+            end, maps:values(Commitments))
+        end),
         AuthorIDs = [ID || {ID, Commitment} <- maps:to_list(Commitments),
             maps:get(<<"committer">>, Commitment, undefined) =:= AuthorURI,
             lists:member(maps:get(<<"type">>, Commitment, undefined), ?AUTHOR_SIGNATURES),
             lists:member(maps:get(<<"commitment-device">>, Commitment, undefined),
                 [<<"httpsig@1.0">>, <<"ans104@1.0">>, <<"tx@1.0">>])],
-        true = AuthorIDs =/= [],
-        true = hb_message:verify(Message, all, Opts),
-        true = hb_message:verify(Message, #{<<"ids">> => AuthorIDs}, Opts),
-        Covered = hb_message:committed(Message,
-            #{<<"ids">> => AuthorIDs}, Opts),
-        true = lists:all(fun(K) -> lists:member(K, Covered) end, maps:keys(Payload)),
-        Action = maps:get(<<"action">>, Payload),
-        By = root_action_author(Action),
+        check(<<"no signature by the author">>, fun() -> true = AuthorIDs =/= [] end),
+        check(<<"signatures do not verify">>, fun() ->
+            true = hb_message:verify(Message, all, Opts),
+            true = hb_message:verify(Message, #{<<"ids">> => AuthorIDs}, Opts)
+        end),
+        check(<<"author signature does not cover every field">>, fun() ->
+            Covered = hb_message:committed(Message, #{<<"ids">> => AuthorIDs}, Opts),
+            true = lists:all(fun(K) -> lists:member(K, Covered) end, maps:keys(Payload))
+        end),
+        {Action, By} = check(<<"action has no certificate path">>, fun() ->
+            A = maps:get(<<"action">>, Payload),
+            {A, root_action_author(A)}
+        end),
         Account = root_certificate_actor(By, Author, Payload, Info, Addresses),
         % A holder, lane or registrant runs at its account's next sequence; a
         % committee action is keyed by the record it decides and carries none.
-        true = case By of
-            member -> not maps:is_key(<<"root-sequence">>, Payload);
-            _ ->
-                Sequence = root_positive_integer(maps:get(<<"root-sequence">>, Payload)),
-                Previous = maps:get(Account, root_intents(View), #{}),
-                Sequence =:= hb_util:int(maps:get(<<"sequence">>, Previous, 0)) + 1
-        end,
+        check(<<"root-sequence">>, fun() ->
+            true = case By of
+                member -> not maps:is_key(<<"root-sequence">>, Payload);
+                _ ->
+                    Sequence = root_positive_integer(maps:get(<<"root-sequence">>, Payload)),
+                    Previous = maps:get(Account, root_intents(View), #{}),
+                    Sequence =:= hb_util:int(maps:get(<<"sequence">>, Previous, 0)) + 1
+            end
+        end),
         % A holder spends what it holds; a lane release is escrow the root
         % checks; a lane's peers and a registration are what THIS member can
         % read for itself; a committee action is what THIS member saw itself.
-        true = case By of
-            holder -> root_amount(Action, Payload) =< root_balance(Account, View);
-            lane -> lane_evidence(Action, Payload, Info);
-            registrant -> registration_evidence(Payload, Info, St);
-            member -> committee_evidence(Action, Payload, Info, View, St)
-        end,
+        check(root_evidence_check(By), fun() ->
+            true = case By of
+                holder -> root_amount(Action, Payload) =< root_balance(Account, View);
+                lane -> lane_evidence(Action, Payload, Info);
+                registrant -> registration_evidence(Payload, Info, St);
+                member -> committee_evidence(Action, Payload, Info, View, St)
+            end
+        end),
         % The endorsement is this member's BLS signature over the root
         % domain, and nothing else: the node's AO wallet signs no payload a
         % caller chose.
-        Proof = #{} = root_inline_proof(Message, AuthorIDs, Members, St),
+        Proof = check(<<"bls endorsement">>, fun() ->
+            #{} = root_inline_proof(Message, AuthorIDs, Members, St) end),
         {ok, Proof}
-    catch _:_ -> {error, <<"Root operation is not eligible for endorsement">>}
+    catch
+        throw:{refused, Check} ->
+            {error, <<"Root operation is not eligible for endorsement: ", Check/binary>>};
+        _:_ -> {error, <<"Root operation is not eligible for endorsement">>}
     end.
+
+%% @doc One named check of an endorsement: `Fun''s value, or a refusal naming
+%% the check when it crashes (a failed match is how each check says no). A
+%% refusal from a check nested inside is kept: it names the narrower one.
+check(Name, Fun) ->
+    try Fun()
+    catch
+        throw:{refused, _} = Refused -> throw(Refused);
+        _:_ -> throw({refused, Name})
+    end.
+
+root_evidence_check(holder) -> <<"amount exceeds the author's balance">>;
+root_evidence_check(lane) -> <<"lane evidence">>;
+root_evidence_check(registrant) -> <<"registration evidence">>;
+root_evidence_check(member) -> <<"committee evidence">>.
 
 %% @doc The aggregate balances map is a checkpoint in patch-mode PUSD. A
 %% touched account's scalar is the current value, including an explicit zero.
@@ -592,28 +639,37 @@ root_action_author(<<"Attestor-Apply">>) -> member.
 %% runs under. A root actor is the wallet whose signature authored the
 %% operation, and only that: an operation carrying `from-*' stamps is never
 %% endorsed (pusd.lua refuses it too).
-root_certificate_actor(lane, Author, Payload, Info, _Members) ->
-    [] = root_delivery_stamps(Payload),
-    Lane = maps:get(<<"ledger">>, Payload),
-    Ledger = maps:get(Lane, maps:get(<<"ledgers">>, Info)),
-    Author = lane_authority(Ledger),
+%% Each check is named (`check/2').
+root_certificate_actor(By, Author, Payload, Info, Members) ->
+    check(<<"from-* delivery stamps">>, fun() -> [] = root_delivery_stamps(Payload) end),
+    root_actor(By, Author, Payload, Info, Members).
+
+root_actor(lane, Author, Payload, Info, _Members) ->
+    {Lane, Ledger} = check(<<"ledger is not registered">>, fun() ->
+        L = maps:get(<<"ledger">>, Payload),
+        {L, maps:get(L, maps:get(<<"ledgers">>, Info))}
+    end),
+    check(<<"author is not the lane authority">>, fun() -> Author = lane_authority(Ledger) end),
     % pusd.lua ledgerLive: disabled and retired lanes take no certificate.
-    true = lists:member(maps:get(<<"status">>, Ledger), [<<"active">>, <<"draining">>]),
+    check(<<"lane is not live">>, fun() ->
+        true = lists:member(maps:get(<<"status">>, Ledger), [<<"active">>, <<"draining">>])
+    end),
     Lane;
 %% A registration runs under the ledger it registers, signed by the authority
 %% it names, else the scheduler it names (pusd.lua rootAccount, by = "registrant").
-root_certificate_actor(registrant, Author, Payload, _Info, _Members) ->
-    [] = root_delivery_stamps(Payload),
-    Ledger = root_field(<<"ledger">>, Payload),
-    true = valid_root_address(Ledger),
-    Author = payload_authority(Payload),
+root_actor(registrant, Author, Payload, _Info, _Members) ->
+    Ledger = check(<<"ledger is not an address">>, fun() ->
+        L = root_field(<<"ledger">>, Payload),
+        true = valid_root_address(L),
+        L
+    end),
+    check(<<"author is not the registration's authority">>, fun() ->
+        Author = payload_authority(Payload) end),
     Ledger;
-root_certificate_actor(member, Author, Payload, _Info, Members) ->
-    [] = root_delivery_stamps(Payload),
-    true = lists:member(Author, Members),
+root_actor(member, Author, _Payload, _Info, Members) ->
+    check(<<"author is not a committee member">>, fun() -> true = lists:member(Author, Members) end),
     Author;
-root_certificate_actor(holder, Author, Payload, _Info, _Members) ->
-    [] = root_delivery_stamps(Payload),
+root_actor(holder, Author, _Payload, _Info, _Members) ->
     Author.
 
 %% @doc One operation field by its normalised name (case, `-' and `_' do not
@@ -808,14 +864,18 @@ root_certificate_approval_test() ->
     {ok, Endorsed} = root_certificate_approval(Signed, View, St),
     ?assertEqual([<<"intent-id">>, <<"signature">>, <<"signer">>],
         lists:sort(maps:keys(Endorsed))),
+    % A refusal names the check that refused.
+    Refused = fun(Check) ->
+        {error, <<"Root operation is not eligible for endorsement: ", Check/binary>>}
+    end,
     % No inline encoding without an ANS-104 item; no stamped root actor.
-    ?assertMatch({error, _}, root_certificate_approval(
+    ?assertEqual(Refused(<<"bls endorsement">>), root_certificate_approval(
         hb_message:commit(Payload, #{<<"priv-wallet">> => AuthorWallet}), View, St)),
-    ?assertMatch({error, _}, root_certificate_approval(
+    ?assertEqual(Refused(<<"from-* delivery stamps">>), root_certificate_approval(
         Sign(Payload#{<<"from-process">> => Lane, <<"from-slot">> => <<"1">>}, AuthorWallet),
         View, St)),
     BalanceKey = hb_util:lowercase_key(<<"balance-", Author/binary>>),
-    ?assertMatch({error, _}, root_certificate_approval(Signed,
+    ?assertEqual(Refused(<<"amount exceeds the author's balance">>), root_certificate_approval(Signed,
         {State#{BalanceKey => <<"0">>}, Opts}, St)),
     FreshCredit = State#{<<"balances">> => <<"{}">>, BalanceKey => <<"100">>},
     ?assertMatch({ok, _}, root_certificate_approval(Signed, {FreshCredit, Opts}, St)),
@@ -832,15 +892,16 @@ root_certificate_approval_test() ->
         Signed#{<<"quantity">> => <<"90">>}, View, St)),
     ?assertMatch({error, _}, root_certificate_approval(
         Sign(Payload#{<<"quantity">> => <<"101">>}, AuthorWallet), View, St)),
-    ?assertMatch({error, _}, root_certificate_approval(
+    ?assertEqual(Refused(<<"attestor-epoch">>), root_certificate_approval(
         Sign(Payload#{<<"attestor-epoch">> => <<"6">>}, AuthorWallet), View, St)),
-    ?assertMatch({error, _}, root_certificate_approval(
+    ?assertEqual(Refused(<<"root-sequence">>), root_certificate_approval(
         Sign(Payload#{<<"root-sequence">> => <<"2">>}, AuthorWallet), View, St)),
-    ?assertMatch({error, _}, root_certificate_approval(
+    ?assertEqual(Refused(<<"no signature by the author">>), root_certificate_approval(
         Sign(Payload, LaneWallet), View, St)),
     Foreign = {State#{<<"bridgeinfo">> => hb_json:encode(
         Info#{<<"attestors">> => [#{<<"ao">> => Author}]})}, Opts},
-    ?assertMatch({error, _}, root_certificate_approval(Signed, Foreign, St)),
+    ?assertEqual(Refused(<<"this node is not in the attestor set">>),
+        root_certificate_approval(Signed, Foreign, St)),
     Release = (maps:without([<<"quantity">>, <<"recipient">>], Payload))#{
         <<"action">> => <<"Ledger-Release">>, <<"author">> => LaneAuthority,
         <<"ledger">> => Lane, <<"moves">> => <<"3:", Me/binary, ":500,9:", Author/binary, ":1">>},
@@ -852,8 +913,14 @@ root_certificate_approval_test() ->
         <<"9:", Me/binary, ":5,3:", Author/binary, ":1">>,
         <<"3:", Me/binary, ":05">>, <<"3:", Me/binary, ":0">>, <<"03:", Me/binary, ":5">>,
         <<"3:short:5">>, <<"3:", Me/binary, ":5,">>, <<"3:", Me/binary>>]),
-    ?assertMatch({error, _}, root_certificate_approval(
+    ?assertEqual(Refused(<<"author is not the lane authority">>), root_certificate_approval(
         Sign(Release#{<<"author">> => Author}, AuthorWallet), View, St)),
+    ?assertEqual(Refused(<<"ledger is not registered">>), root_certificate_approval(
+        Sign(Release#{<<"ledger">> => Author}, LaneWallet), View, St)),
+    Retired = {State#{<<"bridgeinfo">> => hb_json:encode(Info#{<<"ledgers">> => #{Lane =>
+        #{<<"scheduler">> => LaneAuthority, <<"status">> => <<"retired">>}}})}, Opts},
+    ?assertEqual(Refused(<<"lane is not live">>),
+        root_certificate_approval(Sign(Release, LaneWallet), Retired, St)),
     InlineView = View,
     InlineSt = St,
     WalletItem = hb_message:commit(Payload, #{<<"priv-wallet">> => AuthorWallet}, <<"ans104@1.0">>),
@@ -866,8 +933,12 @@ root_certificate_approval_test() ->
     _ = Secret,
     % A node whose own key is not the one the set registered endorses nothing:
     % after a rotation it cannot sign for a key it no longer holds.
-    ?assertMatch({error, _}, root_certificate_approval(WalletItem, InlineView,
-        InlineSt#{keys => #{bls => blst_nif:keygen(<<43:256>>)}})).
+    ?assertEqual(Refused(<<"bls endorsement">>), root_certificate_approval(WalletItem, InlineView,
+        InlineSt#{keys => #{bls => blst_nif:keygen(<<43:256>>)}})),
+    % Still a 400-class refusal, and only ever a refusal: a request that is not
+    % even a message is refused, never endorsed.
+    ?assertMatch({error, <<"Root operation is not eligible for endorsement", _/binary>>},
+        root_certificate_approval(#{}, View, St)).
 
 %% @doc A committee certificate is endorsed only on this member's own evidence,
 %% authored by a member, spelled as the authoring node emits it. Each action:
@@ -2235,8 +2306,9 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
     Root = maps:get(<<"pusd">>, Cfg),
     Allowed = fast_ledgers(maps:get(<<"ledgers">>, Info, #{}),
         maps:get(<<"fast-ledgers">>, Cfg, #{})),
-    St1 = dispatch_move_plans(
-        move_receipt_plans(Root, MoveReceipts, Allowed),
+    MovePlans = move_receipt_plans(Root, MoveReceipts, Allowed),
+    St1 = dispatch_move_plans(MovePlans,
+        lanes_seen(MovePlans, Allowed, Cfg, maps:get(opts, St)),
         St#{ fast_ledgers => Allowed }
     ),
     maps:fold(
@@ -2267,8 +2339,11 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                                                     once(RetryKey, Acc, fun() -> send(Tags, Acc) end) end)
                                             end;
                                        ({lane, RetryKey, Tags}, Acc) ->
+                                        % Planned from the replica: it is
+                                        % the evidence, at the replica's slot.
+                                        Seen = #{ slot => maps:get(slot, Replica, unknown) },
                                         guard(RetryKey, Acc, fun() ->
-                                            once(RetryKey, Acc, fun() ->
+                                            once_lane(RetryKey, Tags, Seen, Acc, fun() ->
                                                 send_lane(Ledger, Node, Tags, Acc)
                                             end)
                                         end)
@@ -2302,7 +2377,7 @@ own_lane_plans(Root, Ledger, Node, Registry, MoveReceipts, Epoch, Committee, All
                     dispatch_move_plans(
                         move_root_plans(Epoch, Ledger, Moves, MoveReceipts, Allowed)
                         ++ root_release_plans(Root, Ledger, Registry, Moves, MoveReceipts,
-                            Epoch, Committee, maps:get(root_intents, St, #{}), Me), St);
+                            Epoch, Committee, maps:get(root_intents, St, #{}), Me), #{}, St);
                 _ -> St
             end
     end.
@@ -2375,28 +2450,140 @@ fast_ledgers(Registered, Configured) ->
         Registered
     ).
 
-dispatch_move_plans(Plans, St = #{ cfg := Cfg }) ->
+dispatch_move_plans(Plans, Seen, St = #{ cfg := Cfg }) ->
     Configured = maps:get(fast_ledgers, St, #{}),
     lists:foldl(
         fun({root, RetryKey, Tags = #{<<"action">> := <<"Ledger-Release">>}}, Acc) ->
             start_root_publication(RetryKey, Tags, Acc);
         ({root, RetryKey, Tags = #{<<"action">> := <<"Ledger-Move-Root">>}}, Acc) ->
             committee_plan(RetryKey, Tags, Acc);
-        ({Target, RetryKey, Tags}, Acc) ->
+        ({root, RetryKey, Tags}, Acc) ->
             guard(RetryKey, Acc, fun() ->
-                once(RetryKey, Acc, fun() ->
-                    case Target of
-                        root -> send(Tags, Acc);
-                        {lane, Ledger} ->
-                            Spec = maps:get(Ledger, Configured),
-                            send_lane(Ledger, fast_ledger_node(Spec, Cfg), Tags, Acc)
-                    end
+                once(RetryKey, Acc, fun() -> send(Tags, Acc) end)
+            end);
+        ({{lane, Ledger}, RetryKey, Tags}, Acc) ->
+            guard(RetryKey, Acc, fun() ->
+                once_lane(RetryKey, Tags, maps:get(Ledger, Seen), Acc, fun() ->
+                    Spec = maps:get(Ledger, Configured),
+                    send_lane(Ledger, fast_ledger_node(Spec, Cfg), Tags, Acc)
                 end)
             end)
         end,
         St,
         Plans
     ).
+
+%% @doc What each lane the plans message shows, as its own node publishes it
+%% (`lane_seen/3').
+lanes_seen(Plans, Allowed, Cfg, Opts) ->
+    maps:from_list([{Ledger, lane_seen(fast_ledger_node(maps:get(Ledger, Allowed), Cfg),
+            Ledger, Opts)}
+        || Ledger <- lists:usort([L || {{lane, L}, _, _} <- Plans])]).
+
+%% @doc A lane as its node publishes it: the slot it has computed, read FIRST,
+%% then its info and moves, which are therefore at least that new. A part that
+%% cannot be read is `unknown'. Read as a hint, like `lane_hint/3': all it can
+%% do is hold back a message to that same lane, so a node that lies about its
+%% lane only delays that lane.
+lane_seen(Node, Ledger, Opts) ->
+    Slot = lane_published(Node, Ledger, <<"at-slot">>, Opts),
+    Info = lane_published(Node, Ledger, <<"laneinfo">>, Opts),
+    Moves = lane_published(Node, Ledger, <<"lanemoves">>, Opts),
+    #{ slot => case Slot of N when is_integer(N), N >= 0 -> N; _ -> unknown end,
+       info => case Info of I when is_map(I) -> I; _ -> unknown end,
+       moves => case Moves of L when is_list(L) -> L; _ -> unknown end }.
+
+%% One published key of a lane, decoded; `unknown' when it cannot be read (an
+%% HTML landing page at 200 does not decode).
+lane_published(Node, Ledger, Key, Opts) ->
+    try
+        {ok, Res} = hb_http:get(Node, #{
+            <<"path">> => <<"/", Ledger/binary, "~process@1.0/now/", Key/binary>>,
+            <<"accept">> => <<"application/json">> }, Opts),
+        published_value(case Res of
+            #{ <<"body">> := B } -> B;
+            B -> B
+        end)
+    catch _:_ -> unknown
+    end.
+
+%% A published key is JSON, which a node may serve as JSON text.
+published_value(B) when is_binary(B) -> published_value(hb_json:decode(B));
+published_value(V) -> V.
+
+%% @doc Does the lane visibly show this leg applied? A move result is applied
+%% once the source no longer shows the move pending (pusd.lua never trims a
+%% pending move, so a readable lane without the row has finished it); a move
+%% credit once the destination's `moveCredit' watermark covers its credit id.
+%% Nothing else, and nothing on a lane that cannot be read, is shown applied.
+leg_applied(#{ <<"action">> := <<"Ledger-Move-Result">>, <<"moveid">> := Id },
+        #{ moves := Moves }) when is_list(Moves) ->
+    not lists:any(fun(M) ->
+        is_map(M) andalso maps:get(<<"id">>, M, undefined) =:= Id
+            andalso maps:get(<<"status">>, M, undefined) =:= <<"pending">>
+    end, Moves);
+leg_applied(#{ <<"action">> := <<"Ledger-Move-Credit">>, <<"creditid">> := Id },
+        #{ info := Info }) when is_map(Info) ->
+    watermark_has(maps:get(<<"moveCredit">>, Info, #{}), Id);
+leg_applied(_Tags, _Seen) -> false.
+
+%% An exact integer id under a `{floor, above}' watermark. An inexact floor or
+%% id proves nothing.
+watermark_has(#{ <<"floor">> := Floor } = Mark, Id) when is_integer(Floor) ->
+    try binary_to_integer(Id) of
+        N -> N =< Floor orelse lists:member(N, maps:get(<<"above">>, Mark, []))
+    catch _:_ -> false
+    end;
+watermark_has(_, _) -> false.
+
+%% @doc The one rule for a message to a lane: it is due when the lane does not
+%% show its leg applied and either no copy of it was ever scheduled, or the
+%% lane has computed past the slot the last copy was (`Seen''s slot, read
+%% before the evidence that it is still unapplied). Until then that copy is
+%% still queued, and another only lengthens the queue: a lane 15,000 slots
+%% behind (L1, 2026-12-07) showed settled moves as pending, every pass re-sent
+%% their receipts, and each copy put it a slot further behind.
+lane_due(Key, Tags, Seen, LaneSent) ->
+    not leg_applied(Tags, Seen) andalso
+        case maps:find(Key, LaneSent) of
+            error -> true;
+            {ok, Last} ->
+                case maps:get(slot, Seen, unknown) of
+                    Computed when is_integer(Computed) -> Computed > Last;
+                    _ -> false
+                end
+        end.
+
+%% Send a lane message when `lane_due/4' says so, and remember the slot the
+%% lane's scheduler gave it. A send that fails keeps the last copy's slot, and
+%% a reply that names no slot records none: either is due again next pass.
+%% Held in memory, as `sent' is: a restart re-sends each unapplied leg once.
+once_lane(Key, Tags, Seen, St0, Fun) ->
+    St = case leg_applied(Tags, Seen) of
+        true -> St0;
+        false -> planned(Key, St0)
+    end,
+    LaneSent = maps:get(lane_sent, St, #{}),
+    case lane_due(Key, Tags, Seen, LaneSent) of
+        false -> St;
+        true ->
+            case Fun() of
+                {ok, Res} ->
+                    St#{ lane_sent => case scheduled_slot(Res) of
+                        none -> maps:remove(Key, LaneSent);
+                        Slot -> LaneSent#{ Key => Slot }
+                    end };
+                Other -> error({send_failed, Other})
+            end
+    end.
+
+%% The slot a scheduler's reply assigned, or `none'.
+scheduled_slot(Res) ->
+    try hb_util:int(maps:get(<<"slot">>, Res)) of
+        Slot when Slot >= 0 -> Slot;
+        _ -> none
+    catch _:_ -> none
+    end.
 
 %% One withdrawal or proposal PUSD published that this node cannot sign (a
 %% malformed address, a chain it does not run) is skipped and shown in
@@ -2417,8 +2604,8 @@ item_id(_) -> <<"?">>.
 %% (for root certificates) the journals it keeps.
 planned(Key, St) -> St#{ planned => [Key | maps:get(planned, St, [])] }.
 
-%% Send at most once per RESEND_MS per key: PUSD is idempotent, but every
-%% message is a slot.
+%% Send a root message at most once per RESEND_MS per key: PUSD is
+%% idempotent, but every message is a slot. A lane message: `once_lane/5'.
 once(Key, St0 = #{ sent := Sent }, Fun) ->
     St = planned(Key, St0),
     Now = os:system_time(millisecond),
@@ -2630,7 +2817,8 @@ follow(Succ, Info, View, St = #{ cfg := Cfg }) ->
             Cfg2 = Cfg#{ <<"pusd">> => Succ },
             save_follow(Cfg2),
             ?event(bridge, {followed, {from, Here}, {to, Succ}}),
-            St#{ cfg := Cfg2, deposits := #{}, releases := #{}, sent := #{}, namespace := 0,
+            St#{ cfg := Cfg2, deposits := #{}, releases := #{}, sent := #{}, lane_sent => #{},
+                namespace := 0,
                 last_pass := os:system_time(millisecond), last_error := null };
         {false, Why} ->
             St2 = attest(Info, View, St),
@@ -3298,6 +3486,92 @@ fast_ledger_move_plans_test() ->
     ?assertEqual(<<"cap">>, maps:get(<<"error">>, Rejection)),
     ?assertEqual([], move_receipt_plans(Root, [Receipt], maps:remove(Source, Allowed))),
     ?assertEqual([], move_receipt_plans(<<"other-root">>, [Receipt], Allowed)).
+
+%% @doc A message to a lane is sent again only once the lane has computed past
+%% the slot its last copy was scheduled at, and only while the lane shows its
+%% leg unapplied. 2026-12-07: L1 ran 15,000 slots behind its own schedule,
+%% still showed settled moves pending, and every pass of three relayers and
+%% three nodes re-sent their receipts, each copy another slot on L1.
+lane_resend_after_compute_test() ->
+    Result = #{ <<"action">> => <<"Ledger-Move-Result">>, <<"moveid">> => <<"2852">> },
+    Credit = #{ <<"action">> => <<"Ledger-Move-Credit">>, <<"creditid">> => <<"1841">> },
+    Pending = [#{ <<"id">> => <<"2852">>, <<"status">> => <<"pending">> }],
+    Seen = fun(Slot) -> #{ slot => Slot, info => #{ <<"moveCredit">> =>
+        #{ <<"floor">> => 1840, <<"above">> => [] } }, moves => Pending } end,
+    K = <<"ledger-move-result:L1:2852:accepted">>,
+    % Never scheduled: due, however far behind the lane is.
+    ?assert(lane_due(K, Result, Seen(2887000), #{})),
+    ?assert(lane_due(K, Result, Seen(unknown), #{})),
+    Sent = #{ K => 2900313 },
+    [?assertNot(lane_due(K, Result, Seen(S), Sent), Why) || {S, Why} <- [
+        {2887000, "13,000 slots behind its copy"}, {2900312, "one short"},
+        {2900313, "computed AT the copy is not past it"},
+        {unknown, "an unreadable at-slot proves nothing"}]],
+    ?assert(lane_due(K, Result, Seen(2900314), Sent), "past it and still pending"),
+    % Past it and visibly applied: never due.
+    Done = (Seen(2900314))#{ moves => [] },
+    ?assertNot(lane_due(K, Result, Done, Sent), "a readable lane without the row finished it"),
+    ?assertNot(lane_due(K, Result,
+        Done#{ moves => [#{ <<"id">> => <<"2852">>, <<"status">> => <<"accepted">> }] }, Sent)),
+    ?assertNot(lane_due(K, Result, Done, #{}), "nor is a first copy of an applied leg"),
+    % An unreadable lane: the same rule on its at-slot and the recorded slot.
+    Blind = fun(Slot) -> #{ slot => Slot, info => unknown, moves => unknown } end,
+    ?assertNot(lane_due(K, Result, Blind(2900313), Sent)),
+    ?assertNot(lane_due(K, Result, Blind(unknown), Sent)),
+    ?assert(lane_due(K, Result, Blind(2900314), Sent)),
+    % The destination's moveCredit watermark shows a credit applied.
+    CK = <<"ledger-move-credit:L2:1841">>,
+    ?assert(lane_due(CK, Credit, Seen(10), #{})),
+    Covered = fun(Mark) -> (Seen(10))#{ info => #{ <<"moveCredit">> => Mark } } end,
+    ?assertNot(lane_due(CK, Credit, Covered(#{ <<"floor">> => 1841 }), #{})),
+    ?assertNot(lane_due(CK, Credit, Covered(#{ <<"floor">> => 0, <<"above">> => [1841] }), #{})),
+    ?assert(lane_due(CK, Credit, Covered(#{ <<"floor">> => 1841.0 }), #{}),
+        "an inexact watermark proves nothing"),
+    % A replica-planned lane message carries only its slot: the slot rule alone.
+    Replica = #{ <<"action">> => <<"Ledger-Credit">> },
+    ?assertNot(lane_due(<<"lane-credit:L1:3">>, Replica, #{ slot => 5 }, #{ <<"lane-credit:L1:3">> => 5 })),
+    ?assert(lane_due(<<"lane-credit:L1:3">>, Replica, #{ slot => 6 }, #{ <<"lane-credit:L1:3">> => 5 })).
+
+%% @doc `once_lane/5' records the slot the scheduler assigned and waits on it;
+%% a send that never got a slot is due again at once.
+once_lane_test() ->
+    Tags = #{ <<"action">> => <<"Ledger-Move-Result">>, <<"moveid">> => <<"2852">> },
+    K = <<"ledger-move-result:L1:2852:accepted">>,
+    Seen = fun(Slot) -> #{ slot => Slot, info => #{},
+        moves => [#{ <<"id">> => <<"2852">>, <<"status">> => <<"pending">> }] } end,
+    Count = counters:new(1, []),
+    Reply = fun(R) -> fun() -> counters:add(Count, 1, 1), R end end,
+    St0 = #{},
+    St1 = once_lane(K, Tags, Seen(2887000), St0, Reply({ok, #{ <<"slot">> => <<"2900313">> }})),
+    ?assertEqual(#{ K => 2900313 }, maps:get(lane_sent, St1)),
+    ?assertEqual([K], maps:get(planned, St1)),
+    St2 = lists:foldl(fun(S, Acc) ->
+        once_lane(K, Tags, Seen(S), Acc, Reply({ok, #{ <<"slot">> => 1 }}))
+    end, St1, [2890000, 2900000, 2900313]),
+    ?assertEqual(1, counters:get(Count, 1), "held while the lane has not computed past it"),
+    ?assertEqual(#{ K => 2900313 }, maps:get(lane_sent, St2)),
+    % A failed send raises (the pass's guard records it) and keeps the record.
+    ?assertError({send_failed, _},
+        once_lane(K, Tags, Seen(2900314), St2, Reply({error, #{ <<"status">> => 502 }}))),
+    % A reply naming no slot records none, so the next pass sends again.
+    St3 = once_lane(K, Tags, Seen(2900314), St2, Reply({ok, #{}})),
+    ?assertEqual(#{}, maps:get(lane_sent, St3)),
+    St4 = once_lane(K, Tags, Seen(2900314), St3, Reply({ok, #{ <<"slot">> => 2900400 }})),
+    ?assertEqual(#{ K => 2900400 }, maps:get(lane_sent, St4)),
+    ?assertEqual(4, counters:get(Count, 1)),
+    % An applied leg is neither sent nor this pass's work.
+    St5 = once_lane(K, Tags, (Seen(2900401))#{ moves => [] }, #{}, Reply({ok, #{}})),
+    ?assertEqual(#{}, St5),
+    ?assertEqual(4, counters:get(Count, 1)).
+
+%% A published key arrives as a value or as JSON text, at any depth of text.
+published_value_test() ->
+    ?assertEqual(2887656, published_value(2887656)),
+    ?assertEqual(2887656, published_value(<<"2887656">>)),
+    ?assertEqual([#{ <<"id">> => <<"7">> }], published_value(<<"[{\"id\":\"7\"}]">>)),
+    ?assertEqual(#{ <<"floor">> => 2 },
+        published_value(hb_json:encode(hb_json:encode(#{ <<"floor">> => 2 })))),
+    ?assertException(_, _, published_value(<<"<!doctype html><html></html>">>)).
 
 %% @doc A lane is replicated only for a root decision that needs its
 %% evidence: a ready deposit into it, or a pending exit or move it publishes.
