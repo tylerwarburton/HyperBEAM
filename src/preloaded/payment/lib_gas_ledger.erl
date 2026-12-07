@@ -56,9 +56,6 @@
 -define(USAGE_HOURS, 25).
 %% The most rows written to the store in one batch.
 -define(FLUSH_BATCH, 5000).
-%% The ledgers a key may begin with (`dev_gas_ledger': `real' in enforce,
-%% `shadow' otherwise, and `<<"chain">>' for gas chains in shadow).
--define(LEDGERS, [real, shadow, <<"chain">>]).
 
 %%% Instances
 
@@ -563,7 +560,7 @@ prune_usage(#{ usage := Usage, cache := Cache, rows := Rows }) ->
     [
         ets:select_delete(Rows, [Spec])
     ||
-        L <- ?LEDGERS,
+        L <- ledgers(Rows),
         Spec <- [
             {{{L, freeq, '_', '_', '$1'}, '_'}, [{'<', '$1', Minute - 1}], [true]},
             {{{L, poolhour, '$1', '_'}, '_'}, [{'<', '$1', Oldest}], [true]},
@@ -573,6 +570,26 @@ prune_usage(#{ usage := Usage, cache := Cache, rows := Rows }) ->
         ]
     ],
     ok.
+
+%% The ledgers the rows begin with, read from the ordered table itself: one
+%% lookup per ledger and key size, never a walk of the rows. Keys of one size
+%% and ledger are contiguous (tuples order by size, then element by element),
+%% and a kind is an atom or a printable binary, both below `<<255>>', so
+%% `{L, <<255>>, 0, ...}' of a key's size lies past every key of that block.
+%% A key that is not shaped so is stepped past one at a time.
+ledgers(Rows) -> ledgers(Rows, ets:first(Rows), #{}).
+
+ledgers(_Rows, '$end_of_table', Seen) -> maps:keys(Seen);
+ledgers(Rows, Key, Seen) when is_tuple(Key), tuple_size(Key) >= 2 ->
+    L = element(1, Key),
+    Past = list_to_tuple([L, <<255>> | lists:duplicate(tuple_size(Key) - 2, 0)]),
+    Next =
+        case ets:next(Rows, Past) of
+            N when N =/= '$end_of_table', N =< Key -> ets:next(Rows, Key);
+            N -> N
+        end,
+    ledgers(Rows, Next, Seen#{ L => true });
+ledgers(Rows, Key, Seen) -> ledgers(Rows, ets:next(Rows, Key), Seen).
 
 %%% Cache
 
@@ -668,6 +685,28 @@ prune_reads_only_its_rows_test() ->
     ?assertEqual([], [K || K <- Old, ets:member(Rows, K)]),
     ?assertEqual(Fresh, [K || K <- Fresh, ets:member(Rows, K)]),
     ?assertEqual(300004 - length(Old), ets:info(Rows, size)),
+    ?assertMatch(N when N < 1000000, Us).
+
+%% @doc The prune finds every ledger the rows begin with, a ledger no code
+%% names included, among keys of every size and 300,000 rows of another
+%% ledger, without reading those rows.
+prune_finds_a_ledger_never_named_test() ->
+    Table = fun() -> ets:new(gas_ledger_test, [set, public]) end,
+    I = #{ rows => new_rows(), usage => Table(), cache => Table() },
+    Rows = maps:get(rows, I),
+    ets:insert(Rows, [{{real, <<"cslot">>, <<"p">>, N}, #{}} || N <- lists:seq(1, 300000)]),
+    Minute = erlang:system_time(second) div 60,
+    Day = erlang:system_time(second) div 86400,
+    Novel = <<"never-named">>,
+    Old = [{Novel, freeq, <<"t">>, <<"w">>, Minute - 5}, {Novel, ipday, <<"ip">>, Day - 3},
+        {zzz, v6day, <<"p">>, Day - 3}],
+    Fresh = [{Novel, ipday, <<"ip">>, Day}, {Novel, crecent_n}, {Novel, <<255, 1>>, 0, 0}],
+    ets:insert(Rows, [{K, 1} || K <- Old ++ Fresh] ++ [{not_a_tuple, 1}, {{solo}, 1}]),
+    ?assertEqual(lists:sort([real, zzz, Novel]), lists:sort(ledgers(Rows))),
+    {Us, _} = timer:tc(fun() -> [ledgers(Rows) || _ <- lists:seq(1, 1000)] end),
+    prune_usage(I),
+    ?assertEqual([], [K || K <- Old, ets:member(Rows, K)]),
+    ?assertEqual(Fresh, [K || K <- Fresh, ets:member(Rows, K)]),
     ?assertMatch(N when N < 1000000, Us).
 
 %% @doc A flush whose write fails keeps its rows dirty, and the next flush
