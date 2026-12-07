@@ -60,8 +60,16 @@
 %%% A bundle's records (each item's row, the bundle's status and times) are
 %%% dropped `bundler-retention-seconds' (default 7 days) after it seeded, so
 %%% a restart does not list every item ever taken. The cached copies stay.
+%%%
+%%% `balance' gives one address's balance with the terms it is funded on (the
+%%% wallet, the tag, the fee, the depth, the price), so a sender learns how to
+%%% pay from the bundler itself. `topup' is the sender's side: its node pays a
+%%% bundler from the node's own wallet, on a request only the operator can
+%%% make.
 -module(dev_bundler).
+-device_libraries([lib_meta, lib_process]).
 -export([device_info/1, tx/3, item/3, spend/3, queue_local/2, item_state/2, ensure_server/1]).
+-export([balance/3, topup/3]).
 -export([price/2, credit/4, credits/3]).
 -export([get_state/0, get_state/1]).
 
@@ -74,11 +82,19 @@
 -define(DEFAULT_MAX_IDLE_TIME, 300_000). % 5 minutes.
 -define(DEFAULT_BUNDLER_MAX_DISPATCH_TIMEOUT, 30_000). % 30 seconds.
 -define(DEFAULT_MAX_ITEMS, 1000).
+%% The tag on a transfer to the bundler wallet that names the address credited.
+-define(CREDIT_TAG, <<"Bundler-Credit">>).
+%% The signed type of an operator's top-up request.
+-define(TOPUP_TYPE, <<"bundler-topup">>).
+%% A `scheduler-upload-url' entry naming this node's own bundler.
+-define(SELF_BUNDLER, <<"~bundler@1.0">>).
 
 %%% Public interface.
 
-%% @doc Export `tx', `item' and `spend' as keys; the server functions are not keys.
-device_info(_) -> #{ exports => [<<"tx">>, <<"item">>, <<"spend">>] }.
+%% @doc Export `tx', `item', `spend', `balance' and `topup' as keys; the
+%% server functions are not keys.
+device_info(_) ->
+    #{ exports => [<<"tx">>, <<"item">>, <<"spend">>, <<"balance">>, <<"topup">>] }.
 
 %% @doc An alias for `item/3'.
 -spec tx(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
@@ -321,6 +337,207 @@ spend(_Base, Req, Opts) ->
             <<"owed">> => lists:sum(maps:values(Balances)),
             <<"signers">> => hb_json:encode(Rows) }}.
 
+%% @doc One address's balance in winston (`address'), with the terms a
+%% balance is funded on: the wallet a credit goes to, the tag that names the
+%% address, the fee a deposit pays, how deep a transfer is mined before it
+%% counts, and the price of a 256 KiB chunk. Read-only, and open: balances
+%% are public on `spend' too. Without `address', the terms alone.
+balance(_Base, Req, Opts) ->
+    ensure_server(Opts),
+    Terms = terms(Opts),
+    case hb_maps:get(<<"address">>, Req, not_found, Opts) of
+        not_found -> {ok, Terms};
+        Address when is_binary(Address), byte_size(Address) == 43 ->
+            {ok, Terms#{ <<"address">> => Address,
+                <<"balance">> => dev_bundler_cache:balance(Address, Opts) }};
+        _ ->
+            {error, #{ <<"status">> => 400, <<"error">> => <<"invalid-address">>,
+                <<"details">> => <<"`address' is a 43-character Arweave address.">> }}
+    end.
+
+terms(Opts) ->
+    Terms = #{
+        <<"wallet">> => wallet_address(Opts),
+        <<"credit-tag">> => ?CREDIT_TAG,
+        <<"fee-percent">> => fee_percent(Opts),
+        <<"confirmations">> => credit_confirmations(Opts)
+    },
+    case anyone(Opts) orelse chunk_price(Opts) of
+        {ok, ChunkPrice} -> Terms#{ <<"chunk-price">> => ChunkPrice };
+        _ -> Terms
+    end.
+
+%% @doc Fund a balance on a bundler from this node's own wallet: an Arweave
+%% transfer to the bundler's wallet tagged `Bundler-Credit: <for>'. It moves
+%% the node's AR, so only the operator may ask, in a request it signed:
+%% `type: bundler-topup', `amount' (winston), `from' (the address of the
+%% wallet that pays, which must be this node's, so a copy sent to another
+%% node of the same operator moves nothing) and `created' (a time later than
+%% the last top-up's, so a copy sent again moves nothing). Every value is
+%% read from the signed keys alone. Optional: `bundler' (the URL of the node
+%% that bundles; by default the first shared bundler in
+%% `scheduler-upload-url'), `wallet' (the bundler wallet expected: a bundler
+%% that names another is refused) and `for' (the address credited; by default
+%% this node's, which signs its archive items). The bundler's own `balance'
+%% names its wallet and fee; the reply says what was sent and what it will
+%% credit once mined.
+topup(_Base, Req, Opts) ->
+    case lib_meta:is_authorized(?TOPUP_TYPE, operator, Req, Opts) of
+        {error, _} ->
+            {error, #{ <<"status">> => 403, <<"error">> => <<"not-operator">>,
+                <<"details">> => <<"A top-up spends the node's AR: only a request "
+                    "the operator signed, of type bundler-topup, is taken.">> }};
+        {ok, Signed} ->
+            case hb_util:safe_int(hb_maps:get(<<"created">>, Signed, none, Opts)) of
+                {ok, _} ->
+                    lib_meta:ratcheted_apply(<<"~bundler@1.0/topup">>, <<"operator">>,
+                        Signed, fun() -> send_topup(Signed, Opts) end, Opts);
+                {error, _} ->
+                    refuse(400, <<"no-created">>,
+                        <<"A top-up must sign `created', a time later than the last one's.">>)
+            end
+    end.
+
+send_topup(Signed, Opts) ->
+    NodeOpts = hb_http_server:with_node_committer(Opts),
+    From = hb_util:human_id(ar_wallet:to_address(
+        hb_opts:get(priv_wallet, no_viable_wallet, NodeOpts))),
+    For = hb_maps:get(<<"for">>, Signed, From, Opts),
+    maybe
+        {ok, Amount} ?= positive_int(hb_maps:get(<<"amount">>, Signed, none, Opts)),
+        true ?= hb_maps:get(<<"from">>, Signed, none, Opts) =:= From orelse
+            refuse(409, <<"wrong-wallet">>,
+                <<"`from' must be this node's wallet, ", From/binary, ".">>),
+        true ?= hb_util:is_human_id(For) orelse
+            refuse(400, <<"invalid-address">>, <<"`for' is an Arweave address.">>),
+        {ok, Bundler} ?= topup_bundler(Signed, Opts),
+        {ok, Terms} ?= bundler_terms(Bundler, Opts),
+        #{ <<"wallet">> := To, <<"fee-percent">> := Fee } = Terms,
+        true ?= hb_maps:get(<<"wallet">>, Signed, To, Opts) =:= To orelse
+            refuse(409, <<"wrong-bundler-wallet">>,
+                <<"The bundler names the wallet ", To/binary, ", not the one signed.">>),
+        true ?= To =/= From orelse
+            refuse(409, <<"same-wallet">>,
+                <<"The bundler's wallet is this node's: fund it from another wallet.">>),
+        {ok, TXID, Reward} ?= transfer(To, Amount, [{?CREDIT_TAG, For}], NodeOpts),
+        ?event(bundler_short, {bundler_topup, {id, TXID}, {to, To}, {for, For},
+            {amount, Amount}}),
+        {ok, #{
+            <<"id">> => TXID,
+            <<"bundler">> => bundler_name(Bundler),
+            <<"from">> => From,
+            <<"wallet">> => To,
+            <<"for">> => For,
+            <<"amount">> => Amount,
+            <<"reward">> => Reward,
+            <<"fee-percent">> => Fee,
+            <<"credits">> => net(Amount, Fee),
+            <<"confirmations">> => maps:get(<<"confirmations">>, Terms, 3)
+        }}
+    end.
+
+%% A term as text for a reply, at most 1 KiB.
+why(Term) when is_binary(Term) -> binary:part(Term, 0, min(1024, byte_size(Term)));
+why(Term) -> why(iolist_to_binary(io_lib:format("~0tp", [Term]))).
+
+refuse(Status, Error, Details) ->
+    {error, #{ <<"status">> => Status, <<"error">> => Error, <<"details">> => Details }}.
+
+positive_int(Value) ->
+    case hb_util:safe_int(Value) of
+        {ok, N} when N > 0 -> {ok, N};
+        _ -> refuse(400, <<"invalid-amount">>, <<"`amount' is a whole number of winston.">>)
+    end.
+
+%% The bundler a top-up pays: the signed `bundler' (a node's URL, with or
+%% without its `/~bundler@1.0/...' path), else the first shared bundler in
+%% `scheduler-upload-url': this node's own (`self') or another node's URL.
+topup_bundler(Signed, Opts) ->
+    case hb_maps:get(<<"bundler">>, Signed, not_found, Opts) of
+        not_found ->
+            Targets = hb_util:list_option(
+                hb_opts:get(scheduler_upload_url, [], Opts), Opts),
+            case [ T || T <- Targets, bundler_base(T) =/= none ] of
+                [T | _] -> {ok, bundler_base(T)};
+                [] -> refuse(400, <<"no-bundler">>,
+                    <<"Name the `bundler': no shared bundler is in scheduler-upload-url.">>)
+            end;
+        URL ->
+            case bundler_base(URL) of
+                none -> {ok, hb_util:bin(string:trim(hb_util:list(URL), trailing, "/"))};
+                Base -> {ok, Base}
+            end
+    end.
+
+%% A target's bundler: `self' for this node's, the node's base URL for
+%% another's, `none' for any other (Turbo).
+bundler_base(?SELF_BUNDLER) -> self;
+bundler_base(URL) ->
+    case binary:split(hb_util:bin(URL), <<"/", ?SELF_BUNDLER/binary>>) of
+        [Base, _] when Base =/= <<>> -> Base;
+        _ -> none
+    end.
+
+bundler_name(self) -> ?SELF_BUNDLER;
+bundler_name(Base) -> Base.
+
+%% The terms of a bundler: this node's own, or read from another's `balance'.
+bundler_terms(self, Opts) -> {ok, terms(Opts)};
+bundler_terms(Base, Opts) ->
+    URL = hb_util:list(<<Base/binary, "/", ?SELF_BUNDLER/binary, "/balance">>),
+    case hb_http_gate:httpc_request(get, {URL, [{"accept", "application/json"}]},
+            [{timeout, 15000}], [{body_format, binary}], Opts) of
+        {ok, {{_, 200, _}, _, Body}} ->
+            try hb_json:decode(Body) of
+                Terms = #{ <<"wallet">> := W, <<"fee-percent">> := F } ->
+                    case {hb_util:is_human_id(W), hb_util:safe_int(F)} of
+                        {true, {ok, Fee}} when Fee >= 0, Fee < 100 ->
+                            {ok, Terms#{ <<"fee-percent">> => Fee }};
+                        _ -> unreadable_terms(URL, <<"no valid wallet and fee">>)
+                    end;
+                _ -> unreadable_terms(URL, <<"no wallet and fee">>)
+            catch _:_ -> unreadable_terms(URL, <<"not JSON">>)
+            end;
+        {ok, {{_, Status, _}, _, _}} ->
+            unreadable_terms(URL, <<"status ", (integer_to_binary(Status))/binary>>);
+        Error -> unreadable_terms(URL, why(Error))
+    end.
+
+unreadable_terms(URL, Why) ->
+    refuse(502, <<"bundler-terms-unreadable">>,
+        <<"Could not read the bundler's terms at ", (hb_util:bin(URL))/binary,
+            ": ", Why/binary, ". Nothing was sent.">>).
+
+%% @doc Send `Amount' winston to `To' from the wallet in `Opts', with
+%% `Tags', as an Arweave L1 transfer: `{ok, TXID, Reward}'. The reward is
+%% the network's price for a transfer to `To', which pays the new-wallet fee
+%% when `To' has never held AR.
+transfer(To, Amount, Tags, Opts) ->
+    Arweave = #{ <<"device">> => <<"arweave@2.9">> },
+    maybe
+        {ok, Reward} ?= hb_ao:resolve(Arweave,
+            #{ <<"path">> => <<"/price">>, <<"size">> => 0, <<"target">> => To }, Opts),
+        {ok, Anchor} ?= hb_ao:resolve(Arweave, #{ <<"path">> => <<"/tx_anchor">> }, Opts),
+        Wallet = hb_opts:get(priv_wallet, no_viable_wallet, Opts),
+        TX = ar_tx:normalize(ar_tx:sign(#tx{
+            format = 2,
+            target = hb_util:native_id(To),
+            quantity = Amount,
+            reward = hb_util:int(Reward),
+            anchor = Anchor,
+            tags = Tags,
+            data = <<>>,
+            data_size = 0
+        }, Wallet)),
+        Committed = hb_message:convert(TX, <<"structured@1.0">>, <<"tx@1.0">>, Opts),
+        {ok, _} ?= hb_ao:resolve(Arweave,
+            Committed#{ <<"path">> => <<"tx">>, <<"method">> => <<"POST">> }, Opts),
+        {ok, hb_util:human_id(TX#tx.id), hb_util:int(Reward)}
+    else
+        {error, Reason} -> refuse(502, <<"transfer-failed">>, why(Reason));
+        Other -> refuse(502, <<"transfer-failed">>, why(Other))
+    end.
+
 
 %% @doc Cache a verified item and queue it for its bundle.
 queue_verified(Item, ItemID, BundledSize, Req, Opts) ->
@@ -544,7 +761,7 @@ credit_loop(Every, Opts) ->
 
 credit_transfers(Opts) ->
     Gateway = hb_util:list(hb_opts:get(bundler_credit_gateway, <<"https://arweave.net">>, Opts)),
-    Depth = hb_util:int(hb_opts:get(bundler_credit_confirmations, 3, Opts)),
+    Depth = credit_confirmations(Opts),
     {ok, {{_, 200, _}, _, H}} = hb_http_gate:httpc_request(get,
         {Gateway ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}], Opts),
     Height = binary_to_integer(string:trim(H)),
@@ -553,6 +770,10 @@ credit_transfers(Opts) ->
     Done = [ R || {ID, Signer, W} <- Credits, R <- [credit(ID, Signer, net(W, Fee), Opts)], R =:= ok ],
     Done =/= [] andalso ?event(bundler_short, {bundler_credited, length(Done)}),
     ok.
+
+%% How deep a transfer is mined before it credits (default 3).
+credit_confirmations(Opts) ->
+    hb_util:int(hb_opts:get(bundler_credit_confirmations, 3, Opts)).
 
 %% @doc The share of a deposit the operator keeps, in whole percent: 0 up to
 %% 99. Any other value raises, so no transfer is credited until it is fixed.
@@ -596,7 +817,7 @@ credits(Edges, Height, Depth) ->
        maps:get(<<"bundledIn">>, Node, null) =:= null,
        is_integer(BH), Height - BH + 1 >= Depth,
        is_binary(W), (catch binary_to_integer(W)) > 0,
-       [Signer] <- [[ V || #{ <<"name">> := <<"Bundler-Credit">>, <<"value">> := V } <- Tags ]],
+       [Signer] <- [[ V || #{ <<"name">> := ?CREDIT_TAG, <<"value">> := V } <- Tags ]],
        ?IS_ID(Signer) ]).
 
 
@@ -1214,6 +1435,162 @@ open_to_funded_test_parallel() ->
         {ok, Spend} = spend(#{}, #{}, Opts),
         ?assertEqual(0, maps:get(<<"fee-percent">>, Spend)),
         ?assert(maps:get(<<"owed">>, Spend) < 1_000_000_000),
+        ok
+    after
+        stop_test_servers(ServerHandle)
+    end.
+
+%% @doc `balance' gives an address's balance with the terms it is funded on,
+%% the terms alone without an address, and 400 for anything else.
+balance_test_parallel() ->
+    {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"3000">>},
+        tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+    }),
+    try
+        Bundler = ar_wallet:new(),
+        Opts = (maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"priv-wallet">> => Bundler,
+            <<"store">> => hb_test_utils:test_store(),
+            <<"bundler-fee-percent">> => 30
+        },
+        Node = hb_http_server:start_node(Opts),
+        Address = hb_util:human_id(ar_wallet:to_address(ar_wallet:new())),
+        Get = fun(Key, Msg) -> hb_ao:get(Key, Msg, #{}) end,
+        {ok, Terms} = hb_http:get(Node, <<"/~bundler@1.0/balance">>, #{}),
+        ?assertEqual(hb_util:human_id(ar_wallet:to_address(Bundler)), Get(<<"wallet">>, Terms)),
+        ?assertEqual(<<"Bundler-Credit">>, Get(<<"credit-tag">>, Terms)),
+        ?assertEqual(30, hb_util:int(Get(<<"fee-percent">>, Terms))),
+        ?assertEqual(3, hb_util:int(Get(<<"confirmations">>, Terms))),
+        ?assertEqual(3000, hb_util:int(Get(<<"chunk-price">>, Terms))),
+        ?assertEqual(not_found, hb_ao:get(<<"balance">>, Terms, not_found, #{})),
+        Path = <<"/~bundler@1.0/balance?address=", Address/binary>>,
+        {ok, Zero} = hb_http:get(Node, Path, #{}),
+        ?assertEqual(0, hb_util:int(Get(<<"balance">>, Zero))),
+        ok = credit(<<"transfer">>, Address, 700, Opts),
+        {ok, Funded} = hb_http:get(Node, Path, #{}),
+        ?assertEqual(700, hb_util:int(Get(<<"balance">>, Funded))),
+        ?assertEqual(Address, Get(<<"address">>, Funded)),
+        ?assertMatch({error, _},
+            hb_http:get(Node, <<"/~bundler@1.0/balance?address=nope">>, #{})),
+        ok
+    after
+        stop_test_servers(ServerHandle)
+    end.
+
+%% @doc A top-up moves the node's AR, so only a request the operator signed,
+%% of type `bundler-topup', with `created' and the node's own wallet as
+%% `from', sends anything; a copy of it sent again moves nothing. The
+%% transfer goes to the wallet the bundler names, from the node's wallet,
+%% tagged with the address credited, and values are read only from the
+%% signed keys.
+topup_test_parallel() ->
+    {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"3000">>},
+        price_target => {200, <<"5000">>},
+        tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+    }),
+    try
+        Base = maps:remove(<<"bundler-accept">>, GatewayOpts),
+        Addr = fun(W) -> hb_util:human_id(ar_wallet:to_address(W)) end,
+        BundlerWallet = ar_wallet:new(),
+        BundlerNode = hb_http_server:start_node(Base#{
+            <<"priv-wallet">> => BundlerWallet,
+            <<"store">> => hb_test_utils:test_store(),
+            <<"bundler-fee-percent">> => 30
+        }),
+        Owner = ar_wallet:new(),
+        Stranger = ar_wallet:new(),
+        NodeWallet = ar_wallet:new(),
+        From = Addr(NodeWallet),
+        Node = hb_http_server:start_node(Base#{
+            <<"priv-wallet">> => NodeWallet,
+            <<"store">> => hb_test_utils:test_store(),
+            <<"operator">> => hb_test_utils:committer(Owner),
+            % The first shared bundler in the list is the one paid.
+            <<"scheduler-upload-url">> => [
+                <<"https://upload.ardrive.io/v1/tx">>,
+                <<BundlerNode/binary, "~bundler@1.0/item">>
+            ]
+        }),
+        Sign = fun(Signer, Fields) ->
+            hb_message:commit(Fields#{ <<"path">> => <<"/~bundler@1.0/topup">> },
+                #{ <<"priv-wallet">> => Signer })
+        end,
+        Topup = fun(Signer, Fields) -> hb_http:post(Node, Sign(Signer, Fields), #{}) end,
+        Fields = #{
+            <<"type">> => <<"bundler-topup">>,
+            <<"amount">> => <<"1000000">>,
+            <<"from">> => From,
+            <<"created">> => <<"1">>
+        },
+        Refused = fun(Status, Res) -> ?assertMatch({error, #{ <<"status">> := Status }}, Res) end,
+        Refused(403, Topup(Stranger, Fields)),
+        Refused(403, Topup(Owner, Fields#{ <<"type">> => <<"node-message">> })),
+        Refused(403, hb_http:post(Node, Fields#{ <<"path">> => <<"/~bundler@1.0/topup">> }, #{})),
+        Refused(400, Topup(Owner, maps:remove(<<"created">>, Fields))),
+        Refused(400, Topup(Owner, Fields#{ <<"amount">> => <<"0">> })),
+        Refused(409, Topup(Owner, Fields#{ <<"from">> => Addr(Stranger) })),
+        Refused(409, Topup(Owner, Fields#{ <<"wallet">> => Addr(Stranger) })),
+        ?assertEqual([], hb_mock_server:get_requests(tx, 1, ServerHandle, 200)),
+        % An unsigned `for' is not read: the node's own address is credited.
+        Signed = Sign(Owner, Fields#{ <<"created">> => <<"5">>,
+            <<"wallet">> => Addr(BundlerWallet) }),
+        {ok, Res} = hb_http:post(Node, Signed#{ <<"for">> => Addr(Stranger) }, #{}),
+        Get = fun(Key) -> hb_ao:get(Key, Res, #{}) end,
+        ?assertEqual(From, Get(<<"for">>)),
+        ?assertEqual(Addr(BundlerWallet), Get(<<"wallet">>)),
+        ?assertEqual(700000, hb_util:int(Get(<<"credits">>))),
+        ?assertEqual(30, hb_util:int(Get(<<"fee-percent">>))),
+        [TXReq] = hb_mock_server:get_requests(tx, 1, ServerHandle),
+        TX = ar_tx:json_struct_to_tx(hb_json:decode(maps:get(<<"body">>, TXReq))),
+        ?assert(ar_tx:verify(TX)),
+        ?assertEqual(Get(<<"id">>), hb_util:human_id(TX#tx.id)),
+        ?assertEqual(ar_wallet:to_address(BundlerWallet), TX#tx.target),
+        ?assertEqual(ar_wallet:to_address(NodeWallet),
+            ar_wallet:to_address(TX#tx.owner, TX#tx.signature_type)),
+        ?assertEqual(1000000, TX#tx.quantity),
+        ?assertEqual(5000, TX#tx.reward),
+        ?assertEqual([{<<"Bundler-Credit">>, From}], TX#tx.tags),
+        % The same request again moves nothing.
+        Refused(403, hb_http:post(Node, Signed, #{})),
+        % A later one may name the bundler and the address credited.
+        {ok, Res2} = Topup(Owner, Fields#{ <<"created">> => <<"6">>,
+            <<"bundler">> => BundlerNode, <<"for">> => Addr(Stranger) }),
+        ?assertEqual(Addr(Stranger), hb_ao:get(<<"for">>, Res2, #{})),
+        [_, TXReq2] = hb_mock_server:get_requests(tx, 2, ServerHandle),
+        TX2 = ar_tx:json_struct_to_tx(hb_json:decode(maps:get(<<"body">>, TXReq2))),
+        ?assertEqual([{<<"Bundler-Credit">>, Addr(Stranger)}], TX2#tx.tags),
+        ok
+    after
+        stop_test_servers(ServerHandle)
+    end.
+
+%% @doc A node whose bundler wallet is its own cannot fund itself: the
+%% transfer would be refused by the network, so it is refused here first.
+topup_same_wallet_test_parallel() ->
+    {ServerHandle, GatewayOpts} = hb_mock_server:start_arweave_gateway(#{
+        price => {200, <<"3000">>},
+        tx_anchor => {200, hb_util:encode(rand:bytes(32))}
+    }),
+    try
+        Owner = ar_wallet:new(),
+        NodeWallet = ar_wallet:new(),
+        Node = hb_http_server:start_node((maps:remove(<<"bundler-accept">>, GatewayOpts))#{
+            <<"priv-wallet">> => NodeWallet,
+            <<"store">> => hb_test_utils:test_store(),
+            <<"operator">> => hb_test_utils:committer(Owner),
+            <<"scheduler-upload-url">> => [<<"~bundler@1.0">>]
+        }),
+        Req = hb_message:commit(#{
+            <<"path">> => <<"/~bundler@1.0/topup">>,
+            <<"type">> => <<"bundler-topup">>,
+            <<"amount">> => <<"1000">>,
+            <<"from">> => hb_util:human_id(ar_wallet:to_address(NodeWallet)),
+            <<"created">> => <<"1">>
+        }, #{ <<"priv-wallet">> => Owner }),
+        ?assertMatch({error, #{ <<"status">> := 409 }}, hb_http:post(Node, Req, #{})),
+        ?assertEqual([], hb_mock_server:get_requests(tx, 1, ServerHandle, 200)),
         ok
     after
         stop_test_servers(ServerHandle)
