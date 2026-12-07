@@ -2509,6 +2509,7 @@ lane_published(Node, Ledger, Key, Opts) ->
 
 %% A published key is JSON, which a node may serve as JSON text.
 published_value(B) when is_binary(B) -> published_value(hb_json:decode(B));
+published_value(#{ <<"ao-result">> := <<"body">>, <<"body">> := V }) -> published_value(V);
 published_value(V) -> V.
 
 %% @doc Does the lane visibly show this leg applied? A move result is applied
@@ -3568,6 +3569,8 @@ once_lane_test() ->
 published_value_test() ->
     ?assertEqual(2887656, published_value(2887656)),
     ?assertEqual(2887656, published_value(<<"2887656">>)),
+    % As a live node answers `accept: application/json' (2026-12-07).
+    ?assertEqual(2887656, published_value(<<"{\"ao-result\":\"body\",\"body\":2887656}">>)),
     ?assertEqual([#{ <<"id">> => <<"7">> }], published_value(<<"[{\"id\":\"7\"}]">>)),
     ?assertEqual(#{ <<"floor">> => 2 },
         published_value(hb_json:encode(hb_json:encode(#{ <<"floor">> => 2 })))),
