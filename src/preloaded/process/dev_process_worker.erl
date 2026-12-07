@@ -4,6 +4,7 @@
 %%% to computation requests regarding a process as a singleton.
 -module(dev_process_worker).
 -export([server/3, stop/1, group/3, await/5, notify_compute/4]).
+-export([next_state/2]).
 -include_lib("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -90,14 +91,7 @@ server(GroupName, Base, Opts) ->
                 ),
             ?event(worker, {work_done, {group, GroupName}, {req, Req}, {res, Res}}),
             send_notification(Listener, GroupName, TargetSlot, Res),
-            server(
-                GroupName,
-                case Res of
-                    {ok, Res} -> Res;
-                    _ -> Base
-                end,
-                Opts
-            );
+            server(GroupName, next_state(Res, Base), Opts);
         stop ->
             ?event(worker, {stopping, {group, GroupName}, {base, Base}}),
             exit(normal)
@@ -112,6 +106,16 @@ server(GroupName, Base, Opts) ->
         % Return the current process state.
         {ok, Base}
     end.
+
+%% @doc Pick the state that the worker loop should carry into its next
+%% iteration: the message from a successful resolution, or the state we already
+%% had if the resolution was abnormal. Kept as a named function so that the
+%% choice is testable -- it was previously an inline `case' whose successful
+%% clause was written `{ok, Res} -> Res' against an already-bound `Res', a
+%% pattern that can never match, so the worker silently carried stale state
+%% forever.
+next_state({ok, Msg}, _Prev) -> Msg;
+next_state(_Abnormal, Prev) -> Prev.
 
 %% @doc Await a resolution from a worker executing the `process@1.0' device.
 await(Worker, GroupName, Base, Req, Opts) ->
@@ -264,3 +268,16 @@ grouper_skips_when_slot_cached_test() ->
         ungrouped_exec,
         hb_persistent:group(M1, NoSlot, POpts)
     ).
+
+%% @doc Regression: the worker loop must carry the message from a successful
+%% resolution forward as its next state. This was written inline as
+%% `case Res of {ok, Res} -> Res; _ -> Base end' against an already-bound
+%% `Res', which can never match, so the worker re-entered its loop with the
+%% state it started with after every single computation and the in-memory
+%% process state never advanced.
+next_state_test() ->
+    Msg = #{ <<"slot">> => 7 },
+    Prev = #{ <<"slot">> => 6 },
+    ?assertEqual(Msg, next_state({ok, Msg}, Prev)),
+    ?assertEqual(Prev, next_state({error, <<"boom">>}, Prev)),
+    ?assertEqual(Prev, next_state(not_found, Prev)).

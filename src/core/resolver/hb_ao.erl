@@ -758,17 +758,17 @@ resolve_stage(10, Base, Req, Res, Original, ExecName, Opts) ->
 resolve_stage(11, _Base, _Req, Res, _Original, undefined, _Opts) ->
     % Cached and awaited results do not start a worker.
     Res;
-resolve_stage(11, _Base, _Req, {ok, Res} = Res, _Original, ExecName, Opts) ->
+resolve_stage(11, _Base, _Req, {ok, Msg} = Res, _Original, ExecName, Opts) ->
     ?event_debug(debug_ao_core, {stage, 11, ExecName, maybe_spawn_worker}, Opts),
     % Check if we should fork out a new worker process for the current execution
     case
-        {is_map(Res), hb_opts:get(spawn_worker, false, Opts#{ <<"prefer">> => local })}
+        {is_map(Msg), hb_opts:get(spawn_worker, false, Opts#{ <<"prefer">> => local })}
     of
         {A, B} when (A == false) or (B == false) ->
             Res;
         {_, _} ->
             % Spawn a worker for the current execution
-            WorkerPID = hb_persistent:start_worker(ExecName, Res, Opts),
+            WorkerPID = hb_persistent:start_worker(ExecName, Msg, Opts),
             hb_persistent:forward_work(WorkerPID, Opts),
             Res
     end;

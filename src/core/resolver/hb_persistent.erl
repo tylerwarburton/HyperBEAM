@@ -353,10 +353,10 @@ default_worker(GroupName, Base, Opts) ->
                 false ->
                     % Register for the new (Base) group.
                     case Res of
-                        {ok, Res} ->
-                            NewGroupName = group(Res, undefined, Opts),
+                        {ok, Msg} ->
+                            NewGroupName = group(Msg, undefined, Opts),
                             register_groupname(NewGroupName, Opts),
-                            default_worker(NewGroupName, Res, Opts);
+                            default_worker(NewGroupName, Msg, Opts);
                         _ ->
                             % If the result is not ok, we should either ignore
                             % the error and stay on the existing group,
@@ -637,3 +637,114 @@ spawn_after_execution_test() ->
     ?assertNotEqual(Res1, Res2),
     ?assertNotEqual(Res2, Res3),
     ?assert(T1 - T0 >= (3*TestTime)).
+
+%% @doc A device whose group name is read from the message's `gid' key, so a
+%% test can tell which message a worker registered itself against.
+regroup_device(InitialGroup) ->
+    #{
+        info =>
+            fun() ->
+                #{
+                    grouper =>
+                        fun(M1, _M2, Opts) ->
+                            hb_maps:get(<<"gid">>, M1, InitialGroup, Opts)
+                        end
+                }
+            end,
+        mark =>
+            fun(M1, M2, Opts) ->
+                % Keep the device on the result: `start_worker/3' hands the
+                % worker the RESULT of the first resolution as its state, so a
+                % result that dropped the device could not serve a second
+                % request at all.
+                {ok,
+                    hb_maps:merge(
+                        M1,
+                        #{ <<"gid">> => hb_ao:get(<<"to">>, M2, Opts) },
+                        Opts
+                    )
+                }
+            end
+    }.
+
+%% @doc Regression: `spawn-worker' must actually start a worker once a
+%% resolution has succeeded. Stage 12 of `hb_ao:resolve_stage/6' used to be
+%% written `resolve_stage(12, _, _, {ok, Res} = Res, ...)', binding `Res' both
+%% to the tuple's second element and to the whole tuple. Satisfying that
+%% requires an infinite term, so the clause could never match, every result fell
+%% through to the abnormal-status clause below it, and the option was silently
+%% inert on every node that set it.
+spawn_worker_option_starts_worker_test() ->
+    start(),
+    OnGroup = <<"spawn-worker-test-on">>,
+    OffGroup = <<"spawn-worker-test-off">>,
+    Req = #{ <<"path">> => <<"slow_key">>, <<"wait">> => 1 },
+    Opts =
+        #{
+            <<"static-worker">> => true,
+            <<"hashpath">> => ignore,
+            <<"cache-control">> => [<<"no-cache">>, <<"no-store">>]
+        },
+    Base =
+        fun(Group) ->
+            #{
+                <<"device">> =>
+                    test_device(#{ grouper => fun(_, _, _) -> Group end })
+            }
+        end,
+    % With the option off, nothing is left registered for the group.
+    ?assertMatch(
+        {ok, _},
+        hb_ao:resolve(
+            Base(OffGroup),
+            Req,
+            Opts#{ <<"spawn-worker">> => false }
+        )
+    ),
+    receive after 100 -> ok end,
+    ?assertEqual(undefined, hb_name:lookup(OffGroup)),
+    % With the option on, a live worker is registered for the group.
+    ?assertMatch(
+        {ok, _},
+        hb_ao:resolve(
+            Base(OnGroup),
+            Req,
+            Opts#{ <<"spawn-worker">> => true }
+        )
+    ),
+    receive after 100 -> ok end,
+    WorkerPID = hb_name:lookup(OnGroup),
+    ?assert(is_pid(WorkerPID)),
+    ?assert(is_process_alive(WorkerPID)).
+
+%% @doc Regression: after serving a request, a non-static `default_worker' must
+%% re-register under the group derived from the RESULT, and carry that result
+%% forward as its state. The success clause used to be written `{ok, Res} ->'
+%% against an already-bound `Res', which can never match, so every successful
+%% resolution took the abnormal branch and the worker stayed pinned to its
+%% original group and its original state.
+worker_regroups_onto_result_test() ->
+    start(),
+    Initial = <<"worker-regroup-initial">>,
+    Next = <<"worker-regroup-next">>,
+    Base = #{ <<"device">> => regroup_device(Initial) },
+    Req = #{ <<"path">> => <<"mark">>, <<"to">> => Next },
+    Opts =
+        #{
+            <<"hashpath">> => ignore,
+            <<"cache-control">> => [<<"no-cache">>, <<"no-store">>]
+        },
+    % First resolution spawns the worker; it registers under the base group.
+    ?assertMatch(
+        {ok, _},
+        hb_ao:resolve(Base, Req, Opts#{ <<"spawn-worker">> => true })
+    ),
+    receive after 100 -> ok end,
+    ?assert(is_pid(hb_name:lookup(Initial))),
+    % Second resolution is served by that worker, which must then move onto the
+    % group named by the result it just produced.
+    ?assertMatch({ok, _}, hb_ao:resolve(Base, Req, Opts)),
+    receive after 200 -> ok end,
+    Moved = hb_name:lookup(Next),
+    ?assert(is_pid(Moved)),
+    ?assert(is_process_alive(Moved)).
