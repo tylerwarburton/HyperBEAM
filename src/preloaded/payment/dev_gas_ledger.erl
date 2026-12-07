@@ -5185,6 +5185,13 @@ match_waits_for_the_pool_test() ->
 %% @doc The deliverer stamps a push for another node with the units its chain
 %% forwards there (the peer's estimate for its target), and drops whatever a
 %% process wrote under that name; a push to a process here carries none.
+%% @doc The path a forwarding node asks its peer's estimate at is a binary
+%% (every ask used to crash building it, so no estimate was ever learned).
+peer_estimate_path_test() ->
+    ?assertEqual(<<"/~gas-ledger@1.0/estimate?process=abc_-1&action=Hop">>,
+        lib_gas_chain:estimate_path(<<"abc_-1">>, <<"Hop">>)),
+    ?assert(is_binary(lib_gas_chain:estimate_path(<<"p">>, <<"A b">>))).
+
 chain_stamp_test() ->
     Opts = chain_opts(),
     I = instance(Opts),

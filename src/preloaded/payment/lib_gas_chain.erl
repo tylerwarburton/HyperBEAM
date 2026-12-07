@@ -39,6 +39,7 @@
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
 -export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7, update_estimate/8]).
 -export([stamp/4, forward_units/6, peer_base/1, peer_status/3, class_price/3, prices/1]).
+-export([estimate_path/2]).
 -include("include/hb.hrl").
 
 %% How long a chain with no activity is held before it is released, the
@@ -659,11 +660,18 @@ probe_peer(I, Loc, Opts) ->
 %% there, its own forwards included. The starter pays all of what is
 %% forwarded, so it is the estimate, not the peer's (doubled) hold.
 peer_estimate(Loc, P, Action, Opts) ->
-    Query = uri_string:compose_query([{"process", P}, {"action", Action}]),
-    case peer_json(Loc, <<"/~gas-ledger@1.0/estimate?", Query/binary>>, Opts) of
+    case peer_json(Loc, estimate_path(P, Action), Opts) of
         {ok, #{ <<"estimate">> := N }} when is_integer(N), N >= 0 -> {ok, N};
         _ -> error
     end.
+
+%% The path of a peer's estimate for a process and action. Binary keys: given
+%% string keys, `uri_string:compose_query/1' answers a string, which no binary
+%% path can hold -- every ask crashed, and a forwarding node priced every
+%% chain by the default (20 writes) for ever, however much its peer learned.
+estimate_path(P, Action) ->
+    Query = uri_string:compose_query([{<<"process">>, P}, {<<"action">>, Action}]),
+    <<"/~gas-ledger@1.0/estimate?", Query/binary>>.
 
 %% A peer's JSON answer: `{ok, Map}', `absent' for a 404, or `error' for
 %% anything else -- a page that is not JSON at 200 included (the node's
