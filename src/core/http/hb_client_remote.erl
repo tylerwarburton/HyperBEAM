@@ -144,10 +144,18 @@ upload(Msg, Opts, _CommitmentDevice) ->
 
 %%% Tests
 
+%% A bundler node, and its signer funded there: every signer pays the
+%% bundler for its own bytes.
 upload_test_opts() ->
+    Wallet = hb:wallet(),
+    Bundler = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => hb_test_utils:test_store() },
+    Node = hb_http_server:start_node(Bundler),
+    {ok, Ledger} = hb_device_load:reference(<<"bundler@1.0">>, #{}),
+    ok = Ledger:credit(hb_util:human_id(crypto:strong_rand_bytes(32)),
+        hb_util:human_id(ar_wallet:to_address(Wallet)), 1_000_000_000_000, Bundler),
     #{
-        <<"bundler-ans104">> => hb_http_server:start_node(#{}),
-        <<"priv-wallet">> => hb:wallet()
+        <<"bundler-ans104">> => Node,
+        <<"priv-wallet">> => Wallet
     }.
 
 upload_empty_message_test() ->

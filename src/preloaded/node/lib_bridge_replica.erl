@@ -1510,8 +1510,11 @@ schedulers(Proc, Opts) ->
 %% @doc For `dev_bridge_attestor:compute_path_is_listed_test_': the modules of
 %% HyperBEAM and the Lua VM that run while a replica computes `Slots' in turn
 %% from nothing (`Drop()' gives it with its computed store dropped), in its
-%% process and any it spawns, with any module loaded meanwhile. Every
-%% function of every loaded module is call-counted for the window.
+%% process and any it spawns. Every function of every module is call-counted
+%% for the window, those loaded meanwhile too (`on_load'), and only calls by
+%% those processes count: a module another test's server loaded meanwhile is
+%% not the computation's (under eunit-all it was: an Arweave scheduler's
+%% sync, an HTTP server, the offsite journal).
 %%
 %% The process computes once untraced first, as an attestor's long-lived loop
 %% has, so the servers and memos a first computation starts are not counted
@@ -1520,7 +1523,6 @@ schedulers(Proc, Opts) ->
 %% instead, the same computation ran no other module of these, only whatever
 %% else the node was doing.
 compute_path(Drop, Slots) ->
-    Before = [ M || {M, _} <- code:all_loaded() ],
     Caller = self(),
     Worker = spawn(fun() ->
         Warm = Drop(),
@@ -1532,14 +1534,15 @@ compute_path(Drop, Slots) ->
     end),
     receive {Worker, ready} -> ok end,
     erlang:trace_pattern({'_', '_', '_'}, true, [call_count]),
+    erlang:trace_pattern(on_load, true, [call_count]),
     erlang:trace(Worker, true, [call, set_on_spawn]),
     Worker ! go,
     receive {Worker, Done} -> ok end,
     erlang:trace(Worker, false, [call, set_on_spawn]),
     Worker ! stop,
     [_ | _] = Done,
-    Run = [ M || {M, _} <- code:all_loaded(), ours(M),
-        called(M) =/= [] orelse not lists:member(M, Before) ],
+    Run = [ M || {M, _} <- code:all_loaded(), ours(M), called(M) =/= [] ],
+    erlang:trace_pattern(on_load, false, [call_count]),
     erlang:trace_pattern({'_', '_', '_'}, false, [call_count]),
     lists:usort(Run).
 
