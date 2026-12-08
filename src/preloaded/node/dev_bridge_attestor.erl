@@ -495,7 +495,8 @@ snapshot(St = #{ root_view := _ }) ->
     Slot = maps:get(slot, St, 1),
     case hb_name:lookup(loop_name(Slot)) =:= self() of
         true ->
-            serve(Slot, {endorse, maps:with([root_view, committee, cfg, keys, me, opts], St)});
+            serve(Slot, {endorse,
+                maps:with([root_view, committee, lane_peers, cfg, keys, me, opts], St)});
         false -> ok
     end;
 snapshot(_St) -> ok.
@@ -767,6 +768,7 @@ root_action_author(<<"Ledger-Register">>) -> registrant;
 root_action_author(<<"Bridge-Mint">>) -> member;
 root_action_author(<<"Ledger-Exit">>) -> member;
 root_action_author(<<"Ledger-Move-Root">>) -> member;
+root_action_author(<<"Ledger-Peer-Settle">>) -> member;
 root_action_author(<<"Bridge-Released">>) -> member;
 root_action_author(<<"Ledger-Credited">>) -> member;
 root_action_author(<<"Attestor-Apply">>) -> member.
@@ -845,6 +847,8 @@ root_name(K) ->
 %% action. Execution at the root rechecks everything in canonical order.
 committee_evidence(<<"Ledger-Move-Root">>, P, Info, _View, _St) ->
     lane_move_evidence(P, Info);
+committee_evidence(<<"Ledger-Peer-Settle">>, P, Info, _View, St) ->
+    peer_settle_evidence(P, Info, maps:get(lane_peers, St, #{}));
 committee_evidence(_Action, P, _Info, _View, St) ->
     Want = committee_fields(P),
     lists:any(fun({_, Tags}) -> committee_fields(Tags) =:= Want end, maps:get(committee, St, [])).
@@ -876,6 +880,76 @@ lane_move_evidence(P, Info) ->
     _ = root_positive_integer(root_field(<<"quantity">>, P)),
     true = valid_root_address(root_field(<<"account">>, P)),
     true.
+
+%% @doc A trusted peer pair's reconciliation (pusd.lua Ledger-Peer-Settle):
+%% endorsed only when its figures are exactly what this member read itself
+%% from both lanes' published `lanepeers', at states its lane replicas
+%% verified (`lane_peers/3'): the source's mark `n' for the destination and
+%% its total sent through it (`out.delivered'), and the destination's own
+%% mark for the source, also `n', and its total applied through it, equal to
+%% what was sent. Both must name the other an active peer. A view behind the
+%% intent's mark, or ahead of it, does not show the totals at `n' and is no
+%% evidence. Unequal totals are a dispute, left on both lanes' published
+%% rows: nothing is certified for them.
+peer_settle_evidence(P, Info, LanePeers) ->
+    true = only_fields(P, [<<"action">>, <<"source">>, <<"destination">>, <<"peerseq">>,
+        <<"quantity">>, <<"applied">>]),
+    Ledgers = maps:get(<<"ledgers">>, Info),
+    Source = root_field(<<"source">>, P),
+    Destination = root_field(<<"destination">>, P),
+    true = Source =/= Destination,
+    true = maps:is_key(Source, Ledgers) andalso maps:is_key(Destination, Ledgers),
+    N = root_positive_integer(root_field(<<"peerseq">>, P)),
+    Sent = root_positive_integer(root_field(<<"quantity">>, P)),
+    Sent = root_positive_integer(root_field(<<"applied">>, P)),
+    #{ Source := SourcePeers, Destination := DestinationPeers } = LanePeers,
+    #{ Destination := #{ <<"status">> := <<"active">> } } = maps:get(<<"peers">>, SourcePeers),
+    #{ Source := #{ <<"status">> := <<"active">> } } = maps:get(<<"peers">>, DestinationPeers),
+    #{ Destination := Out } = maps:get(<<"out">>, SourcePeers),
+    #{ Source := In } = maps:get(<<"in">>, DestinationPeers),
+    N = hb_util:int(maps:get(<<"mark">>, Out)),
+    N = hb_util:int(maps:get(<<"mark">>, In)),
+    Sent = hb_util:int(maps:get(<<"delivered">>, Out)),
+    Sent = hb_util:int(maps:get(<<"applied">>, In)),
+    true.
+
+%% @doc Keep lane `Ledger''s published `lanepeers' as its verified replica
+%% computed it: the only evidence a peer settlement is endorsed on.
+lane_peers(Ledger, LaneView, St) ->
+    case key(<<"lanepeers">>, LaneView) of
+        Peers when is_map(Peers), map_size(Peers) > 0 ->
+            St#{ lane_peers => (maps:get(lane_peers, St, #{}))#{ Ledger => Peers } };
+        _ -> St
+    end.
+
+%% @doc Is a peer settlement owed that lane `Ledger''s verified state is
+%% evidence for? Its published `lanepeers', read as its node serves it, as a
+%% hint only (`lane_needed/3'): a mark for a peer, either way, past what the
+%% root last settled for the pair.
+peer_settle_owed(Ledger, Node, Info, Opts) ->
+    try
+        {ok, Res} = hb_http:get(Node, #{
+            <<"path">> => <<"/", Ledger/binary, "~process@1.0/now/lanepeers">>,
+            <<"accept">> => <<"application/json">> }, Opts),
+        Peers = json_value(published_value(case Res of
+            #{ <<"body">> := B } -> B;
+            B when is_binary(B) -> B
+        end)),
+        Ledgers = maps:get(<<"ledgers">>, Info, #{}),
+        Settled = fun(From, To) ->
+            Row = maps:get(From, Ledgers, #{}),
+            hb_util:int(maps:get(<<"seq">>,
+                maps:get(To, as_map(maps:get(<<"peerSettled">>, Row, #{})), #{}), 0))
+        end,
+        Ahead = fun(Dir, Pair) ->
+            lists:any(fun({Peer, Row}) ->
+                    is_map(Row) andalso hb_util:int(maps:get(<<"mark">>, Row, 0)) > Settled(Pair(Peer))
+                end, maps:to_list(as_map(maps:get(Dir, Peers, #{}))))
+        end,
+        Ahead(<<"out">>, fun(Peer) -> {Ledger, Peer} end)
+            orelse Ahead(<<"in">>, fun(Peer) -> {Peer, Ledger} end)
+    catch _:_ -> false
+    end.
 
 %% @doc An operation's record fields, names normalised: everything but the
 %% certificate's own envelope.
@@ -2469,7 +2543,8 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                             MoveReceipts, Epoch, length(maps:get(<<"attestors">>, Info)),
                             Allowed, S0),
                         Needed = lane_needed(Ledger, Deposits,
-                            lane_hint(Ledger, Node, maps:get(opts, S))),
+                            lane_hint(Ledger, Node, maps:get(opts, S)))
+                            orelse peer_settle_owed(Ledger, Node, Info, maps:get(opts, S)),
                         case Needed andalso lane_view(Ledger, Node, S) of
                             false -> S;
                             {ok, LaneView, Replica} ->
@@ -2497,7 +2572,8 @@ relay_fast_ledgers(Info, Deposits, Receipts, MoveReceipts, Epoch,
                                             end)
                                         end)
                                     end,
-                                    replica_behind(maps:get(stopped, Replica, null), S),
+                                    replica_behind(maps:get(stopped, Replica, null),
+                                        lane_peers(Ledger, LaneView, S)),
                                     Plans
                                 );
                             {not_yet, Why} ->
@@ -4731,6 +4807,56 @@ endorses_from_snapshot() ->
         stop_and_wait(Busy),
         hb_name:unregister(?NAME)
     end.
+
+%% A trusted peer pair's reconciliation is endorsed only on both lanes'
+%% `lanepeers' as this member's verified replicas computed them: the totals at
+%% the mark they both show. More applied than was sent, a figure the lanes do
+%% not show, or a view whose mark is behind the intent's is refused.
+peer_settle_endorsement_test() ->
+    [AuthorWallet] = [ar_wallet:new()],
+    Me = hb_util:human_id(ar_wallet:to_address(AuthorWallet)),
+    Id = fun() -> hb_util:human_id(crypto:strong_rand_bytes(32)) end,
+    [Root, A, B] = [Id(), Id(), Id()],
+    Opts = #{ <<"priv-wallet">> => AuthorWallet, <<"store">> => hb_test_utils:test_store() },
+    {_, PublicKey} = BlsKey = blst_nif:keygen(<<44:256>>),
+    Info = #{ <<"epoch">> => 7, <<"attestors">> => [#{ <<"ao">> => Me,
+            <<"bls">> => <<"0x", (binary:encode_hex(PublicKey, lowercase))/binary>> }],
+        <<"ledgers">> => #{ A => #{ <<"status">> => <<"active">>, <<"accepts">> => [B] },
+            B => #{ <<"status">> => <<"active">>, <<"accepts">> => [A] } } },
+    View = {#{ <<"bridgeinfo">> => hb_json:encode(Info), <<"rootintents">> => <<"{}">> }, Opts},
+    Lanes = fun(OutMark, Delivered, InMark, Applied) -> #{
+        A => #{ <<"peers">> => #{ B => #{ <<"status">> => <<"active">> } },
+            <<"out">> => #{ B => #{ <<"seq">> => 9, <<"sent">> => <<"900">>, <<"mark">> => OutMark,
+                <<"delivered">> => Delivered, <<"pending">> => 2 } },
+            <<"in">> => #{} },
+        B => #{ <<"peers">> => #{ A => #{ <<"status">> => <<"active">> } },
+            <<"out">> => #{},
+            <<"in">> => #{ A => #{ <<"mark">> => InMark, <<"applied">> => Applied,
+                <<"above">> => 0, <<"total">> => Applied } } } } end,
+    St = fun(LanePeers) -> #{ cfg => #{ <<"pusd">> => Root }, opts => Opts, me => Me,
+        keys => #{ bls => BlsKey }, committee => [], lane_peers => LanePeers } end,
+    Settle = fun(Seq, Quantity, Applied) -> hb_message:commit(#{
+        <<"certificate-version">> => <<"pusd-root/v1">>, <<"target">> => Root,
+        <<"author">> => Me, <<"attestor-epoch">> => <<"7">>,
+        <<"action">> => <<"Ledger-Peer-Settle">>, <<"source">> => A, <<"destination">> => B,
+        <<"peer-seq">> => Seq, <<"quantity">> => Quantity, <<"applied">> => Applied },
+        #{ <<"priv-wallet">> => AuthorWallet }, <<"ans104@1.0">>) end,
+    Approve = fun(Intent, LanePeers) -> root_certificate_approval(Intent, View, St(LanePeers)) end,
+    Even = Lanes(4, <<"400">>, 4, <<"400">>),
+    ?assertMatch({ok, #{ <<"signer">> := Me }}, Approve(Settle(<<"4">>, <<"400">>, <<"400">>), Even)),
+    Refused = {error, <<"Root operation is not eligible for endorsement: committee evidence">>},
+    % B claims more applied than A sent: refused, whatever the intent says.
+    Over = Lanes(4, <<"400">>, 4, <<"450">>),
+    ?assertEqual(Refused, Approve(Settle(<<"4">>, <<"400">>, <<"450">>), Over)),
+    ?assertEqual(Refused, Approve(Settle(<<"4">>, <<"400">>, <<"400">>), Over)),
+    % Figures the lanes do not show.
+    ?assertEqual(Refused, Approve(Settle(<<"4">>, <<"500">>, <<"500">>), Even)),
+    ?assertEqual(Refused, Approve(Settle(<<"5">>, <<"400">>, <<"400">>), Even)),
+    % This member's view of B is behind the intent's mark.
+    Stale = Lanes(4, <<"400">>, 3, <<"300">>),
+    ?assertEqual(Refused, Approve(Settle(<<"4">>, <<"400">>, <<"400">>), Stale)),
+    % No verified view of a lane at all.
+    ?assertEqual(Refused, Approve(Settle(<<"4">>, <<"400">>, <<"400">>), maps:remove(B, Even))).
 
 %% Each record has one author among the members, the same on every member.
 one_author_per_record_test() ->
