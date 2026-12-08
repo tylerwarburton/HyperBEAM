@@ -5426,6 +5426,20 @@ chain_idle_in_flight_is_parked_test() ->
     ?assertEqual([], lib_gas_ledger:select(I, [{{{real, '_', Lost}, '_'}, [], ['$_']}])),
     ?assertEqual(0, held(Opts, Peer)).
 
+%% @doc A push holds what its sender's signature forwarded, and only that: a
+%% `gas-forward' no signature commits (set after signing, by anyone on the
+%% way) holds nothing; one a signature commits is what that signer pays (a
+%% changed value fails the signature before any hook runs).
+forwarded_only_as_signed_test() ->
+    Opts = chain_opts(),
+    Sender = ar_wallet:new(),
+    Signed = hb_message:commit(#{ <<"target">> => new_id(), <<"gas-forward">> => <<"150">> },
+        #{ <<"priv-wallet">> => Sender }, <<"ans104@1.0">>),
+    ?assertEqual(150, forwarded(Signed, Opts)),
+    Unstamped = hb_message:commit(#{ <<"target">> => new_id() },
+        #{ <<"priv-wallet">> => Sender }, <<"ans104@1.0">>),
+    ?assertEqual(undefined, forwarded(Unstamped#{ <<"gas-forward">> => <<"99999">> }, Opts)).
+
 %% @doc A slot computed before anything started the ledger (the worker
 %% catching up at boot) keeps its chain: computing starts the ledger, and the
 %% slot's message is drawn from its chain, never ended as an orphan. (Public,

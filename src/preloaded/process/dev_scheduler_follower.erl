@@ -90,6 +90,9 @@
 %% item still shows; every `?FULL_LISTING_EVERY'-th listing is whole.
 -define(RELIST_BLOCKS, 50).
 -define(FULL_LISTING_EVERY, 10).
+%% The keys a deliverer sets on a push for the node it posts to, normalised
+%% (`computed/1').
+-define(SENT_KEYS, [<<"gasforward">>]).
 
 %%% The door ------------------------------------------------------------------
 
@@ -182,10 +185,30 @@ scheduler_address(S) ->
         error -> throw({refused, 403, <<"the sender's scheduler is not an address">>})
     end.
 
+%% The ID of what the sender computed, as delivered: its commitments, and the
+%% keys the delivering node adds while sending (`?SENT_KEYS'), are not part
+%% of it, and its target's hint is stripped (`lib_process_delivery').
 delivered_id(Msg, Opts) ->
     hb_message:id(
-        lib_process_delivery:normalize_message(hb_message:uncommitted(Msg), Opts),
+        lib_process_delivery:normalize_message(computed(hb_message:uncommitted(Msg)), Opts),
         none, Opts).
+
+%% A message without the keys its deliverer sets for the node it posts to.
+%% The deliverer adds exactly one to a cross-node push, after augmenting it
+%% as `check/5' rebuilds it: `gas-forward', the units its chain forwards
+%% (`lib_gas_chain:stamp/4', which also drops any the process wrote). The gas
+%% hook takes it only as a signature commits it, and bills that signer:
+%% leaving it out of this comparison grants nothing. Every stamped push from
+%% a public-scheduled process was refused 403 here, at every node that
+%% verifies public (2026-12-08: Loan Wolf v4's Price.Get, WIN and YAP).
+computed(Msg) when is_map(Msg) ->
+    maps:filter(fun(K, _) -> not lists:member(sent_key(K), ?SENT_KEYS) end, Msg);
+computed(Msg) -> Msg.
+
+sent_key(K) when is_binary(K) ->
+    binary:replace(binary:replace(hb_util:to_lower(K), <<"-">>, <<>>, [global]),
+        <<"_">>, <<>>, [global]);
+sent_key(K) -> K.
 
 %%% The follower --------------------------------------------------------------
 
@@ -975,6 +998,44 @@ unarchived_spawn_is_refused_test() ->
         try check(S, Stamps, #{}, crypto:strong_rand_bytes(32), Opts)
         catch throw:Refused -> Refused
         end).
+
+%% A cross-node push is the entry its sender computed plus the keys its
+%% deliverer adds: admitted with its `gas-forward' stamp, whatever units it
+%% names (the gas hook bills only what a signature commits), and still
+%% refused 403 when what was computed differs.
+stamped_push_is_the_verified_entry_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => [Store] },
+    Id = fun() -> hb_util:human_id(crypto:strong_rand_bytes(32)) end,
+    [P, Target] = [Id(), Id()],
+    S = hb_util:human_id(ar_wallet:to_address(ar_wallet:new())),
+    Entry = #{ <<"target">> => Target, <<"action">> => <<"Credit-Notice">>,
+        <<"quantity">> => <<"5">> },
+    EntryID = hb_message:id(Entry, all, Opts),
+    Origin = #{ <<"process">> => P, <<"from-uncommitted">> => Id(), <<"from-base">> => Id(),
+        <<"from-scheduler">> => S, <<"from-authority">> => S },
+    ok = hb_store:write(store(Opts), #{ entry_path(P, 3, <<"1">>) =>
+        term_to_binary(#{ <<"entry">> => Entry, <<"origin">> => Origin }) }, Opts),
+    Stamps = #{ <<"admit-process">> => P, <<"admit-slot">> => 3,
+        <<"admit-outbox-key">> => <<"1">>, <<"admit-entry">> => EntryID },
+    Deliver = fun(Body, Forward) ->
+        Augmented = lib_process_delivery:augment_message(Origin#{ <<"from-slot">> => 3,
+            <<"from-outbox-key">> => <<"1">>, <<"from-entry">> => EntryID }, Body, Opts),
+        hb_message:commit(Augmented#{ <<"gas-forward">> => Forward },
+            #{ <<"priv-wallet">> => ar_wallet:new() }, <<"ans104@1.0">>)
+    end,
+    Check = fun(Req) ->
+        try check(S, Stamps, Req, Target, Opts)
+        catch throw:Refused -> Refused
+        end
+    end,
+    ?assertEqual(ok, Check(Deliver(Entry, <<"1050">>))),
+    ?assertEqual(ok, Check(Deliver(Entry, <<"99999999">>))),
+    ?assertEqual({refused, 403, <<"message is not the verified entry">>},
+        Check(Deliver(Entry#{ <<"quantity">> => <<"6">> }, <<"1050">>))),
+    ?assertEqual({refused, 403, <<"message is not the verified entry">>},
+        Check(Deliver(Entry#{ <<"extra">> => <<"x">> }, <<"1050">>))).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
