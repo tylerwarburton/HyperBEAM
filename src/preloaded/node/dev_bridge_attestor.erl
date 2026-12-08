@@ -56,10 +56,10 @@
 %%% pass that finds nothing new makes nudges wait for the next timed pass, so
 %%% a stream of them costs at most one extra pass per `interval'.
 %%%
-%%% `keys' and `status' are answered, like `chain-sig', from rows the loop
-%%% publishes, never by the loop: only `root-endorse' reaches it, and only a
-%%% signed request of bounded size, dropped unanswered once its caller has
-%%% stopped waiting.
+%%% `keys', `status' and `root-endorse' are answered, like `chain-sig', from
+%%% rows the loop publishes, never by the loop: `root-endorse' checks a signed
+%%% request of bounded size against the loop's last verified snapshot, in the
+%%% request's own process (`snapshot/1').
 %%%
 %%% The cursors and the deposits and releases still waiting are kept in the
 %%% `state-file', so a restart picks up where the node left off.
@@ -121,9 +121,6 @@
 -define(ARWEAVE_RESEND_MS, 1800000).
 %% Root move certificates planned per lane per pass (`move_root_plans/5').
 -define(MOVE_PLAN_LIMIT, 64).
-%% How long a caller waits for the loop, and so how long a queued request
-%% stays worth answering: the loop drops one older than this unanswered.
--define(CALL_MS, 60000).
 %% The largest root-endorse request the loop will see, as the decoded
 %% message's external term size. A real one is an ANS-104 intent whose
 %% operation fits a carrier (bridge-root caps it at 2,048 bytes): with its
@@ -225,7 +222,7 @@ root_endorse(_Base, Req, Opts) ->
     case Signed of
         {ok, Committed} ->
             Slot = root_slot(maps:get(<<"target">>, Committed, undefined), Opts),
-            case call(Slot, {root_endorse, Committed, ledger_spawns(Committed, Opts)}) of
+            case endorse_from(Slot, Committed, ledger_spawns(Committed, Opts)) of
                 {ok, Endorsement} -> {ok, json(Endorsement)};
                 Error -> Error
             end;
@@ -293,16 +290,17 @@ chain_sig(_Base, Req, Opts) ->
             end
     end.
 
-%% The request carries the moment its caller stops waiting, so the loop never
-%% spends work on an answer nobody will read.
-call(Slot, Msg) ->
-    case hb_name:lookup(loop_name(Slot)) of
-        Pid when is_pid(Pid) ->
-            Ref = make_ref(),
-            Pid ! {Msg, self(), Ref, erlang:monotonic_time(millisecond) + ?CALL_MS},
-            receive {Ref, Reply} -> Reply after ?CALL_MS -> {error, timeout} end;
-        _ ->
-            {error, <<"The bridge loop is not running on this node">>}
+%% @doc Endorse `Message' from the snapshot root `Slot''s loop last
+%% published (`snapshot/1'), in the caller's process: a request never queues
+%% behind a pass, so a long pass or a replay cannot time it out.
+endorse_from(Slot, Message, Spawns) ->
+    case is_pid(hb_name:lookup(loop_name(Slot))) of
+        false -> {error, <<"The bridge loop is not running on this node">>};
+        true ->
+            case catch ets:lookup(served_table(Slot), endorse) of
+                [{endorse, Snapshot}] -> endorse(Message, Snapshot#{ ledger_spawns => Spawns });
+                _ -> {error, <<"Verified root state is not available">>}
+            end
     end.
 
 json(Term) ->
@@ -447,6 +445,7 @@ loop(St) ->
                   end,
             Now = os:system_time(millisecond),
             St3 = pass_done(Now, St2),
+            snapshot(St3),
             publish_chain_sigs(St3),
             Next = next_interval(maps:get(cfg, St3), maps:get(fast_until, St3), Now),
             loop(St3#{ timer => erlang:send_after(Next, self(), pass) });
@@ -467,12 +466,6 @@ loop(St) ->
                             loop(St)
                     end
             end;
-        {{root_endorse, Message}, From, Ref, Deadline} ->
-            endorse_reply(Message, #{}, From, Ref, Deadline, St),
-            loop(St);
-        {{root_endorse, Message, Spawns}, From, Ref, Deadline} ->
-            endorse_reply(Message, Spawns, From, Ref, Deadline, St),
-            loop(St);
         {root_publication_done, Pid, Result} ->
             case maps:get(root_publication, St, undefined) of
                 {Pid, Monitor, Key} ->
@@ -494,21 +487,30 @@ loop(St) ->
             end
     end.
 
-endorse_reply(Message, Spawns, From, Ref, Deadline, St) ->
-    case erlang:monotonic_time(millisecond) > Deadline of
-        % Its caller has stopped waiting: no answer, and no work.
-        true -> ok;
-        false -> From ! {Ref, endorse(Message, St#{ ledger_spawns => Spawns })}
-    end.
+%% @doc What `root-endorse' answers from, published by the loop after each
+%% verified step of a pass (`pass/1', `loop/1'): the last root view it
+%% verified, this member's committee plans, its config and keys. Only the
+%% root's registered loop publishes: a pass run anywhere else serves nothing.
+snapshot(St = #{ root_view := _ }) ->
+    Slot = maps:get(slot, St, 1),
+    case hb_name:lookup(loop_name(Slot)) =:= self() of
+        true ->
+            serve(Slot, {endorse, maps:with([root_view, committee, cfg, keys, me, opts], St)});
+        false -> ok
+    end;
+snapshot(_St) -> ok.
 
 %% Only the view the last pass verified: a request never moves the replica,
-%% so it cannot make the loop fetch or compute.
+%% so it cannot make the loop fetch or compute. A view behind the root's head
+%% endorses too: the root rechecks everything at its own head, and a member
+%% that refused while it caught up (after every roll, and whenever its
+%% replica lagged) stopped every L1 move, which needs RNG and Paralith or
+%% public.
 endorse(Message, St) ->
     try
-        case {maps:get(root_view, St, none), maps:get(replica, St, none)} of
-            {none, _} -> {error, <<"Verified root state is not available">>};
-            {View, #{stopped := null}} -> root_certificate_approval(Message, View, St);
-            _ -> {error, <<"Verified root state is still catching up">>}
+        case maps:get(root_view, St, none) of
+            none -> {error, <<"Verified root state is not available">>};
+            View -> root_certificate_approval(Message, View, St)
         end
     catch _:_ -> {error, <<"Root certificate endorsement failed">>}
     end.
@@ -1409,6 +1411,12 @@ root_endorse_endpoint() ->
         ?assertEqual({error, <<"Verified root state is not available">>}, Run(Payload)),
         ?assertNot(filelib:is_dir(<<Dir/binary, "/replica">>)),
         Loop ! pass,
+        hb_util:wait_until(fun() ->
+            case catch ets:lookup(served_table(1), endorse) of
+                [{endorse, _}] -> true;
+                _ -> false
+            end
+        end, 60000),
         % The JSON answer resolves to the proof alone: no AO-wallet certificate.
         % Packaged, the answer stays the JSON body; loose, it resolves to a map.
         Endorsement = case Run(Payload) of
@@ -1629,16 +1637,17 @@ pass_done(Now, St = #{ cfg := Cfg, nudge := Nudge }) ->
 %% twice a pass: once for the root, and again for the lanes, counted from when
 %% the lanes start. The chain scans in between never spend it: on 2026-11-18
 %% they did, so the lanes got 25 slots a pass, and the budget was raised to
-%% ten minutes, which made every pass ten minutes long; a member mid-pass
-%% answers no `root-endorse', and its chain scan and signatures were ten
-%% minutes old. A replica the budget cut short keeps the loop fast
+%% ten minutes, which made every pass ten minutes long, and its chain scan
+%% and signatures were ten minutes old. A replica the budget cut short keeps the loop fast
 %% (`replica_cut/2'), so a far-behind one catches up over many short passes.
 pass(St0 = #{ cfg := Cfg }) ->
     St = replica_budget(St0#{ replicas_behind => false }),
     case view(maps:get(<<"pusd">>, Cfg), St) of
         {ok, View, Replica} ->
-            act(View, (replica_behind(maps:get(stopped, Replica, null), St))#{
-                replica => Replica, root_view => View });
+            St1 = (replica_behind(maps:get(stopped, Replica, null), St))#{
+                replica => Replica, root_view => View },
+            snapshot(St1),
+            act(View, St1);
         {not_yet, Why} -> (replica_behind(Why, St))#{ last_error => Why,
             last_pass => os:system_time(millisecond) }
     end.
@@ -2265,14 +2274,13 @@ release_batch([], _Operation, _Budget, Entries) -> join_moves(Entries).
 
 join_moves(Reversed) -> iolist_to_binary(lists:join(<<",">>, lists:reverse(Reversed))).
 
-%% @doc One publisher per loop leaves the loop free to endorse requests from
-%% its own worker and from peers. Only a successful POST starts the resend
-%% delay; the canonical root receipt, not that POST, settles the source move.
+%% @doc One publisher per loop, off the loop. Only a successful POST starts
+%% the resend delay; the canonical root receipt, not that POST, settles the
+%% source move.
 %%
 %% Nothing is published from a root view that is not at the root's head. A
-%% view behind it still holds records the root has decided: this member's own
-%% endorsement is refused (`endorse/2') and a journalled carrier would be
-%% POSTed again, long after it landed. Behind by an hour, every member
+%% view behind it still holds records the root has decided: a journalled
+%% carrier would be POSTed again, long after it landed. Behind by an hour, every member
 %% kept re-planning three mints that had landed, and every publication status
 %% read "publication failed; retained for retry" (2026-11-16).
 start_root_publication(Key, Tags, St0 = #{cfg := Cfg, sent := Sent}) ->
@@ -2418,7 +2426,7 @@ collect_root_proofs(Ref, Pending, Proofs, Request, Deadline, Opts) ->
 
 %% @doc Local requests traverse the same verified-state policy as remote ones.
 request_root_proof(#{<<"ao">> := Me}, Intent, St = #{me := Me}) ->
-    {ok, Proof} = call(maps:get(slot, St, 1), {root_endorse, Intent}),
+    {ok, Proof} = endorse_from(maps:get(slot, St, 1), Intent, #{}),
     Proof;
 request_root_proof(#{<<"ao">> := Address}, Intent, #{opts := Opts}) ->
     {ok, Location} = hb_ao:resolve(#{<<"device">> => <<"location@1.0">>},
@@ -4659,17 +4667,70 @@ compute_path_is_listed(Device) ->
     ?assert(lists:member(hb_ao, Run)),
     ?assertEqual({Device, []}, {Device, Run -- Listed}).
 
-%% A root view that is not at the root's head is endorsed for nobody, and this
-%% member publishes nothing from it.
-behind_the_head_endorses_and_publishes_nothing_test() ->
+%% This member publishes nothing from a root view that is not at the root's
+%% head (it endorses from one: `endorses_from_snapshot_test_').
+behind_the_head_publishes_nothing_test() ->
     Behind = #{ slot => 7, head => 207, stopped => <<"catching up to the canonical ",
         "Arweave schedule: slot 7 of 207">> },
-    ?assertEqual({error, <<"Verified root state is still catching up">>},
-        endorse(#{}, #{ root_view => {#{}, #{}}, replica => Behind })),
     St = #{ cfg => #{}, sent => #{}, replica => Behind },
     St1 = start_root_publication(<<"root-cert:2:mint:base:2">>, #{}, St),
     ?assertNot(maps:is_key(root_publication, St1)),
     ?assertEqual([<<"root-cert:2:mint:base:2">>], maps:get(planned, St1)).
+
+%% A member endorses from the last root view it verified, behind the root's
+%% head or not, and while its loop is busy: the request is checked in its own
+%% process against the loop's snapshot, never queued behind a pass. A member
+%% that refused while catching up, or whose long pass timed every request
+%% out, stopped every L1 move after each roll and whenever a replica lagged
+%% (L1 needs RNG and Paralith or public). The root rechecks everything.
+endorses_from_snapshot_test_() ->
+    {timeout, 120, fun endorses_from_snapshot/0}.
+endorses_from_snapshot() ->
+    stop_loop(),
+    [AuthorWallet, MemberWallet] = [ar_wallet:new() || _ <- [1, 2]],
+    Address = fun(W) -> hb_util:human_id(ar_wallet:to_address(W)) end,
+    [Author, Me] = [Address(AuthorWallet), Address(MemberWallet)],
+    Root = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Opts = #{ <<"priv-wallet">> => MemberWallet, <<"store">> => hb_test_utils:test_store(),
+        <<"bridge">> => #{ <<"pusd">> => Root } },
+    {_, PublicKey} = BlsKey = blst_nif:keygen(<<43:256>>),
+    Info = #{ <<"epoch">> => 7, <<"ledgers">> => #{}, <<"attestors">> => [#{ <<"ao">> => Me,
+        <<"bls">> => <<"0x", (binary:encode_hex(PublicKey, lowercase))/binary>> }] },
+    View = {#{ <<"bridgeinfo">> => hb_json:encode(Info),
+        <<"balances">> => hb_json:encode(#{ Author => <<"100">> }), <<"rootintents">> => <<"{}">> },
+        Opts},
+    Signed = hb_message:commit(#{ <<"certificate-version">> => <<"pusd-root/v1">>,
+        <<"target">> => Root, <<"author">> => Author, <<"attestor-epoch">> => <<"7">>,
+        <<"action">> => <<"Transfer">>, <<"root-sequence">> => <<"1">>,
+        <<"recipient">> => Me, <<"quantity">> => <<"50">> },
+        #{ <<"priv-wallet">> => AuthorWallet }, <<"ans104@1.0">>),
+    % Its last verified view is 200 slots behind the root's head.
+    St = #{ cfg => #{ <<"pusd">> => Root }, opts => Opts, me => Me, keys => #{ bls => BlsKey },
+        committee => [], root_view => View,
+        replica => #{ slot => 7, head => 207, stopped => <<"catching up">> } },
+    Parent = self(),
+    % The loop published that snapshot and is now in a long pass.
+    Busy = spawn(fun() ->
+        serve(1, {endorse, maps:with([root_view, committee, cfg, keys, me, opts], St)}),
+        Parent ! served,
+        receive stop -> ok end
+    end),
+    receive served -> ok after 5000 -> error(not_served) end,
+    hb_name:register(?NAME, Busy),
+    try
+        T0 = erlang:monotonic_time(millisecond),
+        {ok, #{ <<"body">> := JSON }} = root_endorse(#{}, #{ <<"certificate">> => Signed }, Opts),
+        ?assert(erlang:monotonic_time(millisecond) - T0 < 10000),
+        ?assertMatch(#{ <<"signature">> := _, <<"intent-id">> := _ }, hb_json:decode(JSON)),
+        % Still every check: more than the author holds is refused.
+        Over = hb_message:commit((hb_message:uncommitted(Signed))#{ <<"quantity">> => <<"101">> },
+            #{ <<"priv-wallet">> => AuthorWallet }, <<"ans104@1.0">>),
+        ?assertMatch({error, <<"Root operation is not eligible for endorsement: ", _/binary>>},
+            root_endorse(#{}, #{ <<"certificate">> => Over }, Opts))
+    after
+        stop_and_wait(Busy),
+        hb_name:unregister(?NAME)
+    end.
 
 %% Each record has one author among the members, the same on every member.
 one_author_per_record_test() ->
@@ -4726,9 +4787,8 @@ root_endorse_bound_test() ->
 served_rows_test_() ->
     {timeout, 60, fun served_rows/0}.
 
-%% `keys' and `status' are answered with the loop suspended: they never
-%% queue on it. The keys' possession proof is made once, at start. A queued
-%% endorse request whose caller has stopped waiting gets no answer.
+%% `keys', `status' and `root-endorse' are answered with the loop suspended:
+%% they never queue on it. The keys' possession proof is made once, at start.
 served_rows() ->
     hb:init(),
     stop_loop(),
@@ -4739,6 +4799,7 @@ served_rows() ->
     St = initial_state(Cfg, Opts),
     ?assertEqual(public_keys(St), maps:get(public, St)),
     Loop = spawn(fun() -> init(Cfg, Opts) end),
+    hb_name:register(?NAME, Loop),
     try
         hb_util:wait_until(fun() ->
             case served(status) of
@@ -4751,19 +4812,14 @@ served_rows() ->
         {ok, #{ <<"body">> := KeysJSON }} = keys(#{}, #{}, #{}),
         ?assertEqual(hb_json:decode(hb_json:encode(maps:get(public, St))), hb_json:decode(KeysJSON)),
         ?assertMatch({ok, #{ <<"body">> := _ }}, status(#{}, #{}, #{})),
-        Late = make_ref(),
-        Loop ! {{root_endorse, #{}}, self(), Late, erlang:monotonic_time(millisecond) - 1},
-        Live = make_ref(),
-        Loop ! {{root_endorse, #{}}, self(), Live, erlang:monotonic_time(millisecond) + 5000},
-        erlang:resume_process(Loop),
-        receive {Live, Reply} -> ?assertMatch({error, _}, Reply)
-        after 5000 -> error(no_answer_in_time)
-        end,
-        receive {Late, _} -> error(answered_after_deadline)
-        after 200 -> ok
-        end
+        Cert = hb_message:commit(#{ <<"target">> => <<"no-such-pusd">> },
+            #{ <<"priv-wallet">> => ar_wallet:new() }, <<"ans104@1.0">>),
+        ?assertEqual({error, <<"Verified root state is not available">>},
+            root_endorse(#{}, #{ <<"certificate">> => Cert }, Opts)),
+        erlang:resume_process(Loop)
     after
-        stop_and_wait(Loop)
+        stop_and_wait(Loop),
+        hb_name:unregister(?NAME)
     end,
     ?assertMatch({error, _}, status(#{}, #{}, #{})).
 
@@ -4931,17 +4987,18 @@ chain_sig_by_root_test() ->
         ?assertMatch(#{ <<"sig">> := <<"0xpar">> }, hb_json:decode(Body)),
         ?assertMatch({error, #{ <<"status">> := 404 }}, chain_sig(#{}, #{ <<"withdrawal">> => <<"1">> }, Opts)),
         ?assertEqual(2, root_slot(<<"successor">>, Opts)),
-        % PUSD's loop answers PUSD's certificate; PAR's (no loop in its slot)
-        % never reaches it.
-        Pusd = spawn(fun() -> receive {_, From, Ref, _} -> From ! {Ref, {error, <<"pusd loop">>}} end end),
+        % PUSD's certificate is checked against PUSD's loop's snapshot (it has
+        % none yet); PAR's (no loop in its slot) is not.
+        Pusd = spawn(fun() -> receive stop -> ok end end),
         hb_name:register(?NAME, Pusd),
         Wallet = ar_wallet:new(),
         Cert = fun(Root) -> hb_message:commit(#{ <<"target">> => Root, <<"action">> => <<"Transfer">> },
             #{ <<"priv-wallet">> => Wallet }, <<"ans104@1.0">>) end,
         ?assertEqual({error, <<"The bridge loop is not running on this node">>},
             root_endorse(#{}, #{ <<"certificate">> => Cert(P2) }, Opts)),
-        ?assertEqual({error, <<"pusd loop">>}, root_endorse(#{}, #{ <<"certificate">> => Cert(P1) }, Opts))
+        ?assertEqual({error, <<"Verified root state is not available">>},
+            root_endorse(#{}, #{ <<"certificate">> => Cert(P1) }, Opts))
     after
-        stop_and_wait(Owner),
-        hb_name:unregister(?NAME)
+        stop_loop(),
+        stop_and_wait(Owner)
     end.
