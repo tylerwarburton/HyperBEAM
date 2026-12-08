@@ -138,7 +138,12 @@
 %%   - `match@1.0' and `query@1.0': the node's default `cache-write' hook
 %%     (`hb_opts'), which indexes each row written by its recipient. It
 %%     writes an index; it reads and changes nothing PUSD computes from.
+%%   - `hb_store_offsite_journal' and `hb_file': the journal that mirrors a
+%%     store's writes off the box, and file helpers. They place bytes and
+%%     compute none. The replica's writes reach them when the node's stores
+%%     have a journal (an earlier test's, under eunit-all).
 -define(OFF_COMPUTE_MODULES, [
+    hb_store_offsite_journal, hb_file,
     {<<"process@1.0">>, [gas_chain]},
     {<<"match@1.0">>, [root]},
     {<<"query@1.0">>, [root, arweave]}
