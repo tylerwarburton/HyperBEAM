@@ -167,6 +167,11 @@ origin(Map, Opts) ->
 %% uploader ignores this. `Opts' are the node's: the server's registered name
 %% carries the node's address. A process that cannot be started is logged.
 wake(ProcID, Opts) ->
+    _ = woken(ProcID, Opts),
+    ok.
+
+%% `wake/2', and the server woken: `{ok, Server}', or `error'.
+woken(ProcID, Opts) ->
     try
         Server =
             case dev_scheduler_registry:find(ProcID, false, Opts) of
@@ -178,11 +183,11 @@ wake(ProcID, Opts) ->
                     dev_scheduler_registry:find(ProcID, Proc, Opts)
             end,
         Server ! fingerprint,
-        ok
+        {ok, Server}
     catch Class:Reason ->
         ?event(warning, {fingerprint_wake_failed, {proc_id, ProcID},
             {class, Class}, {reason, Reason}}),
-        ok
+        error
     end.
 
 %% @doc At boot, wake every joined process with a slot not confirmed on
@@ -298,15 +303,7 @@ sweep(ProcID, Swept, ScanTo, Opts, NodeWallet) ->
     {Read, Origins} = origins(ProcID, Swept + 1, Last, Opts, []),
     Self = hb_util:human_id(ProcID),
     Senders = lists:usort([ D || D <- Origins, D =/= none, D =/= Self ]),
-    case Senders of
-        [] -> ok;
-        _ ->
-            lists:foreach(fun(D) -> ok = mark(D, Opts) end, Senders),
-            ok = hb_store:flush(store(Opts), Opts),
-            lists:foreach(
-                fun(D) -> wake(D, Opts#{ <<"priv-wallet">> => NodeWallet }) end,
-                Senders)
-    end,
+    join_senders(Senders, Opts, NodeWallet),
     case Read > Swept of
         true ->
             ok = hb_store:write(store(Opts),
@@ -319,6 +316,28 @@ sweep(ProcID, Swept, ScanTo, Opts, NodeWallet) ->
         false -> ok
     end,
     sweep(ProcID, Read, ScanTo, Opts, NodeWallet).
+
+%% Make the senders a scan found join, durably, then wake each one's server
+%% and have its first window posted within the push flush window
+%% (`scheduler-fingerprint-push-flush-ms', as `dev_scheduler:fingerprint_join'
+%% does for the process a push waits on), not at the fingerprint latency: a
+%% process joins because a node verifies what it sent, and that node's push
+%% waits on its window. A hub that joined through a scan (its query a market's
+%% slot) left every market push to Paralith 503 for the hour (Loan Wolf v4,
+%% 2026-12-08).
+join_senders([], _Opts, _NodeWallet) -> ok;
+join_senders(Senders, Opts, NodeWallet) ->
+    lists:foreach(fun(D) -> ok = mark(D, Opts) end, Senders),
+    ok = hb_store:flush(store(Opts), Opts),
+    Within = hb_util:int(hb_opts:get(<<"scheduler-fingerprint-push-flush-ms">>, 5000, Opts)),
+    lists:foreach(
+        fun(D) ->
+            case woken(D, Opts#{ <<"priv-wallet">> => NodeWallet }) of
+                {ok, Server} -> Server ! {fingerprint_flush, Within};
+                _ -> ok
+            end
+        end,
+        Senders).
 
 %% The senders of slots `From' to `To', in order, up to the first slot that
 %% cannot be read: `{LastRead, Origins}'.
@@ -1846,6 +1865,27 @@ boot_sweep_wakes_joined() ->
     dev_scheduler_server:stop(Running),
     unlink(Bundler),
     exit(Bundler, kill).
+
+%% @doc A sender a scan joins has its first window posted within the push
+%% flush window, not at the fingerprint latency: its server is woken and told
+%% to flush, as the process a push waits on is.
+scan_joined_sender_flushes_soon_test() ->
+    Opts = #{ <<"priv-wallet">> => hb:wallet(), <<"store">> => [hb_test_utils:test_store()],
+        <<"scheduler-fingerprint-push-flush-ms">> => 250 },
+    D = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Test = self(),
+    Server = spawn(fun Loop() -> receive M -> Test ! {server, M}, Loop() end end),
+    Name = {<<"scheduler@1.0">>, hb_opts:address(hb:wallet(), Opts), D},
+    hb_name:register(Name, Server),
+    try
+        ok = join_senders([D], Opts, hb:wallet()),
+        ?assertEqual(fingerprint, mode(D, Opts)),
+        ?assertEqual(fingerprint, receive {server, M1} -> M1 after 2000 -> none end),
+        ?assertEqual({fingerprint_flush, 250}, receive {server, M2} -> M2 after 2000 -> none end)
+    after
+        hb_name:unregister(Name),
+        exit(Server, kill)
+    end.
 
 %% @doc Only a sender admitted under `local' policy is a process this node
 %% schedules: a trusted or verified peer's sender, or a message admitted from
