@@ -107,6 +107,15 @@ check(Signer, Stamps, Req, ProcID, Opts) ->
     end,
     case entry(P, Slot, Key, Opts) of
         not_found ->
+            % The follower has verified and indexed the slot, and its outbox
+            % holds no such entry: waiting changes nothing. Said, and refused
+            % for good (a Loan Wolf hub replay pushed entries its verified
+            % outbox never held, and waited 503 unseen for a day).
+            indexed(P, Opts) >= hb_util:int(Slot) andalso begin
+                ?event(error, {foreign_entry_not_in_verified_outbox,
+                    {process, P}, {slot, Slot}, {key, Key}, {scheduler, S}}),
+                throw({refused, 403, <<"sender's verified outbox has no such entry">>})
+            end,
             % A push is waiting for this slot: the follower polls fast until
             % it is indexed, and the deliverer is told when to ask again.
             want(ensure(P, S, Opts), P, hb_util:int(Slot)),
@@ -884,6 +893,31 @@ unarchived_sender_waits_test() ->
     ?assertEqual(not_yet, readmit(#{ <<"body">> => Body }, P, Opts, Opts)),
     Follower ! stop,
     hb_name:unregister({?MODULE, SenderID}).
+
+%% A push naming an entry of a slot the sender's follower has already
+%% verified and indexed, whose outbox holds no such entry, is refused for good
+%% (403), never told to wait (503) for ever.
+entry_missing_from_indexed_slot_is_refused_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => [Store] },
+    S = hb_util:human_id(ar_wallet:to_address(ar_wallet:new())),
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Follower = hb_name:singleton({?MODULE, P}, fun() -> receive stop -> ok end end),
+    Stamps = fun(Slot) -> #{ <<"admit-process">> => P, <<"admit-slot">> => Slot,
+        <<"admit-outbox-key">> => <<"1">>,
+        <<"admit-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)) } end,
+    Check = fun(Slot) ->
+        try check(S, Stamps(Slot), #{}, crypto:strong_rand_bytes(32), Opts)
+        catch throw:Refused -> Refused
+        end
+    end,
+    ok = hb_store:write(store(Opts), #{ indexed_path(P) => <<"5">> }, Opts),
+    ?assertMatch({refused, 403, <<"sender's verified outbox has no such entry">>}, Check(5)),
+    % A slot past what is indexed still waits.
+    ?assertMatch({refused, 503, _}, Check(6)),
+    Follower ! stop,
+    hb_name:unregister({?MODULE, P}).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
