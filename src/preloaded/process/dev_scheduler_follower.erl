@@ -105,6 +105,10 @@ check(Signer, Stamps, Req, ProcID, Opts) ->
         true -> throw({refused, 403, <<"the sender's scheduler forked its schedule">>});
         false -> ok
     end,
+    case unarchived(P, Opts) of
+        true -> throw({refused, 403, <<"sender's spawn is not archived">>});
+        false -> ok
+    end,
     case entry(P, Slot, Key, Opts) of
         not_found ->
             % The follower has verified and indexed the slot, and its outbox
@@ -340,6 +344,33 @@ ensure_progress_table() ->
 pass(F = #{ p := P, url := Url, dir := Dir, opts := Opts, indexed := Indexed }) ->
     R = lib_bridge_replica:forward(
         lib_bridge_replica:load(P, Url, Opts, Dir, keep)),
+    case unarchivable(R, Opts) of
+        true -> spawn_unarchived(F);
+        false -> index_pass(F, R, Indexed)
+    end.
+
+%% A spawn that is not an ANS-104 item is never archived (the uploader posts
+%% only those: `spawn_not_uploaded, not_ans104'), so no window of S will ever
+%% vouch for P, and every push of P would wait 503 for ever (Loan Wolf v4,
+%% 2026-12-08). Said once, and refused for good (`check/5').
+unarchivable(#{ proc := Proc }, Opts) when is_map(Proc) ->
+    not lists:member(<<"ans104@1.0">>, hb_message:commitment_devices(Proc, Opts));
+unarchivable(_R, _Opts) -> false.
+
+spawn_unarchived(F = #{ p := P, s := S, opts := Opts }) ->
+    ok = hb_store:write(store(Opts), #{ unarchived_path(P) => <<"not-ans104">> }, Opts),
+    ?event(error, {foreign_spawn_not_archived, {process, P}, {scheduler, S},
+        {reason, not_ans104}}),
+    F#{ stopped => true }.
+
+unarchived(P, Opts) ->
+    Req = #{ <<"read">> => unarchived_path(P), <<"exact">> => true },
+    case hb_store:read(store(Opts), Req, Opts) of
+        {ok, _} -> true;
+        _ -> false
+    end.
+
+index_pass(F, R, Indexed) ->
     case R of
         #{ slot := Top } when Top > Indexed ->
             F2 = prune(index(Indexed + 1, Top, R, with_windows(F, now_ms()))),
@@ -794,6 +825,8 @@ indexed_path(P) ->
     hb_path:to_binary([?PREFIX, <<"admission-indexed">>, hb_util:human_id(P)]).
 fork_path(S) ->
     hb_path:to_binary([?PREFIX, <<"admission-forks">>, hb_util:human_id(S)]).
+unarchived_path(P) ->
+    hb_path:to_binary([?PREFIX, <<"admission-unarchived">>, hb_util:human_id(P)]).
 
 %%% Tests ---------------------------------------------------------------------
 
@@ -918,6 +951,30 @@ entry_missing_from_indexed_slot_is_refused_test() ->
     ?assertMatch({refused, 503, _}, Check(6)),
     Follower ! stop,
     hb_name:unregister({?MODULE, P}).
+
+%% A sender spawned as anything but an ANS-104 item is never archived: its
+%% follower says so and stops, and its pushes are refused for good (403),
+%% never told to wait (503) for ever.
+unarchived_spawn_is_refused_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => [Store] },
+    Spawn = fun(Codec) -> hb_message:commit(#{ <<"type">> => <<"Process">> },
+        #{ <<"priv-wallet">> => ar_wallet:new() }, Codec) end,
+    ?assert(unarchivable(#{ proc => Spawn(<<"httpsig@1.0">>) }, Opts)),
+    ?assertNot(unarchivable(#{ proc => Spawn(<<"ans104@1.0">>) }, Opts)),
+    ?assertNot(unarchivable(#{ proc => undefined }, Opts)),
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    S = hb_util:human_id(ar_wallet:to_address(ar_wallet:new())),
+    ?assertMatch(#{ stopped := true },
+        spawn_unarchived((archive_state([]))#{ p => P, s => S, opts => Opts })),
+    Stamps = #{ <<"admit-process">> => P, <<"admit-slot">> => 3,
+        <<"admit-outbox-key">> => <<"1">>,
+        <<"admit-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+    ?assertEqual({refused, 403, <<"sender's spawn is not archived">>},
+        try check(S, Stamps, #{}, crypto:strong_rand_bytes(32), Opts)
+        catch throw:Refused -> Refused
+        end).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
