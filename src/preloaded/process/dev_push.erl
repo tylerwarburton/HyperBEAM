@@ -2065,6 +2065,48 @@ chain_without_client_test_() ->
         ?assertEqual(<<"2">>, hb_ao:get(<<"count">>, Reply, Opts))
     end}.
 
+%% @doc A slot assigned and not computed when the node went down is computed,
+%% and its outbox delivered, after the restart with nobody reading the
+%% process: the scheduler's boot sweep (`scheduler@1.0/fingerprints') tells
+%% its server to compute to its head. Before, the slot -- and every
+%% cross-node chain behind it -- waited for a reader.
+assigned_slot_is_computed_after_restart_test_() ->
+    {timeout, 90, fun() ->
+        Opts = delivery_opts(#{}),
+        {_Replier, RID} = spawn_process(replier_script(), Opts),
+        Sender = hb_process_test_vectors:lua_patch_process(sender_script(), Opts),
+        {ok, _} = hb_cache:write(Sender, Opts),
+        SID = hb_message:id(Sender, all, Opts),
+        % Assigned; nothing computes it (as if the node went down here).
+        send(Sender, 1, #{ <<"sendto">> => RID }, Opts),
+        timer:sleep(1000),
+        ?assertNotMatch({ok, _}, lib_process_cache:latest_slot(SID, Opts)),
+        % The node goes down: its scheduling server for the sender with it.
+        [ begin exit(Pid, kill), wait_until(fun() -> not is_process_alive(Pid) end, 5000) end
+        || {{<<"scheduler@1.0">>, _, P}, Pid} <- hb_name:all(), P =:= SID ],
+        % The restart: the boot sweep, and no read of the process.
+        Booted = Opts#{ <<"process-compute-on-schedule">> => true,
+            <<"process-workers">> => true, <<"process-worker-spawn">> => true },
+        {ok, _} = hb_ao:raw(<<"scheduler@1.0">>, #{}, #{ <<"path">> => <<"fingerprints">> },
+            Booted#{ <<"scheduler-fingerprint-sweep">> => true }),
+        ?assert(wait_until(fun() -> lib_process_cache:latest_slot(SID, Opts) =/= {error, not_found} end,
+            30000)),
+        ?assert(wait_until(fun() -> delivered(SID, [0], Opts) end, 15000))
+    end}.
+
+%% @doc With gas chains on, a slot computed or loaded before anything started
+%% the gas ledger starts it (`lib_gas_chain'), from a package that is not the
+%% ledger's own, where `gas-ledger@1.0' is reached as the node loads it.
+chain_hooks_start_the_gas_ledger_test() ->
+    Opts = #{ <<"gas-chain-mode">> => <<"enforce">>, <<"gas-mode">> => <<"enforce">>,
+        <<"gas-node-name">> => hb_util:human_id(crypto:strong_rand_bytes(32)),
+        <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => ar_wallet:new() },
+    ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+    ok = lib_gas_chain:computed(hb_util:human_id(crypto:strong_rand_bytes(32)), 1,
+        #{ <<"body">> => #{ <<"n">> => <<"1">> } }, false, Opts),
+    ?assertMatch(#{ owner := _ }, lib_gas_ledger:running(Opts)),
+    ok = lib_gas_ledger:stop(Opts).
+
 %%% A push never replays its process.
 
 %% @doc A sender with 16 slots computed (slot 2 sends to a local target), a VM

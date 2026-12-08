@@ -84,6 +84,7 @@
 %%% `Archive-Format') was an outer bundle of link-free items plus an
 %%% uncompressed archive item; windows persisted in it still post and confirm.
 -module(dev_scheduler_uploader).
+-device_libraries([lib_process_cache]).
 -export([start/2, start/4, cursor/2, posted/2, allowed/2, mode/2, list_option/2]).
 -export([origin/2, mark/2, wake/2, sweep/1]).
 -export([archive_bundle/2, prepare_window/6, status/0, paid_by/1]).
@@ -172,6 +173,15 @@ wake(ProcID, Opts) ->
 
 %% `wake/2', and the server woken: `{ok, Server}', or `error'.
 woken(ProcID, Opts) ->
+    case woken_server(ProcID, Opts) of
+        {ok, Server} ->
+            Server ! fingerprint,
+            {ok, Server};
+        error -> error
+    end.
+
+%% `ProcID''s server, started from its stored definition if none runs.
+woken_server(ProcID, Opts) ->
     try
         Server =
             case dev_scheduler_registry:find(ProcID, false, Opts) of
@@ -182,7 +192,6 @@ woken(ProcID, Opts) ->
                         hb_cache:ensure_all_loaded(Raw, Opts), Opts),
                     dev_scheduler_registry:find(ProcID, Proc, Opts)
             end,
-        Server ! fingerprint,
         {ok, Server}
     catch Class:Reason ->
         ?event(warning, {fingerprint_wake_failed, {proc_id, ProcID},
@@ -207,7 +216,46 @@ sweep(Opts) ->
             {Latest, _} <- [dev_scheduler_cache:latest(ID, Opts)],
             cursor(ID, Opts) < Latest ],
     lists:foreach(fun(ID) -> wake(ID, Opts) end, Owed),
+    _ = spawn(fun() -> resume(Opts) end),
     length(Owed).
+
+%% @doc At boot (with `sweep/1'), every process this node schedules whose
+%% next slot is assigned and not computed has its server told to compute to
+%% its head (`dev_scheduler_server:compute_head/1'), through the process's
+%% worker like any compute, at normal priority: every assigned slot is
+%% computed and its outbox pushed with nobody reading the process. A node
+%% killed between an assignment and its compute left the slot, and every
+%% cross-node chain behind it, waiting for a reader. How many were told.
+resume(Opts) ->
+    Scheduled =
+        case hb_store:list(store(Opts),
+                hb_path:to_binary([<<"~scheduler@1.0">>, <<"assignments">>]), Opts) of
+            {ok, IDs} -> [ ID || ID <- IDs, ?IS_ID(ID) ];
+            _ -> []
+        end,
+    Behind = [ ID || ID <- Scheduled, behind(ID, Opts) ],
+    lists:foreach(
+        fun(ID) ->
+            case woken_server(ID, Opts) of
+                {ok, Server} -> Server ! compute_head;
+                error -> ok
+            end
+        end,
+        Behind),
+    ?event(scheduling, {resumed_computes, {processes, length(Behind)}}),
+    length(Behind).
+
+%% Is the slot after the last one computed here assigned?
+behind(ProcID, Opts) ->
+    try
+        Computed =
+            case lib_process_cache:latest_slot(ProcID, Opts) of
+                {ok, Slot} -> Slot;
+                _ -> -1
+            end,
+        element(1, dev_scheduler_cache:read(ProcID, Computed + 1, Opts)) == ok
+    catch _:_ -> false
+    end.
 
 %% @doc A list-valued node option as a list of binaries (`hb_util:list_option/2').
 list_option(Value, Opts) -> hb_util:list_option(Value, Opts).

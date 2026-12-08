@@ -138,7 +138,7 @@ start(ProcID, Proc, Opts) ->
                     _ -> dev_scheduler_cache:set_durable(ProcID, CurrentSlot)
                 end,
             Caller ! {ok, Ref, self()},
-            server(with_uploader(
+            server(compute_head(with_uploader(
                 #{
                     id => ProcID,
                     max_idle => hb_opts:get(max_idle, ?DEFAULT_MAX_IDLE, Opts),
@@ -169,7 +169,7 @@ start(ProcID, Proc, Opts) ->
                     % so made join the archived set (`joins/2').
                     joined => #{}
                 }
-            ))
+            )))
         end
     ),
     % The server answers before it runs; if it dies first, so does the wait.
@@ -373,6 +373,11 @@ server(State) ->
             % The process joined the archived set while this server ran
             % (`dev_scheduler_uploader:wake/2').
             server(with_uploader(State));
+        compute_head ->
+            % Its newest assigned slot may never have been computed: the
+            % node went down between the assignment and its compute
+            % (`dev_scheduler_uploader:resume/1').
+            server(compute_head(State));
         {fingerprint_flush, Within} ->
             % A push another node must verify waits on this process's next
             % window: its uploader posts it within `Within' ms instead of at
@@ -527,6 +532,16 @@ compute_on_schedule(State = #{ opts := Opts }, Slot) ->
             Follower ! {compute, Slot},
             State1
     end.
+
+%% @doc Every slot this node assigned is computed, and its outbox pushed,
+%% without anyone reading the process: a server that starts, or is told after
+%% a restart, asks for its newest assigned slot as a new one does
+%% (`compute_on_schedule/2'). A slot already computed is a cache hit. A slot
+%% assigned before the node went down and not computed waited, with every
+%% cross-node chain behind it, until a stranger read the process.
+compute_head(State = #{ current := Current }) when is_integer(Current), Current >= 0 ->
+    compute_on_schedule(State, Current);
+compute_head(State) -> State.
 
 with_follower(State = #{ follower := Pid }) when is_pid(Pid) ->
     case is_process_alive(Pid) of
