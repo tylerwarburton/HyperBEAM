@@ -5,8 +5,8 @@
 %%% `gas-ledger@1.0' charges a chain at its scheduler hook. This library is
 %%% the part the worker and the deliverer drive as well, so it lives on the
 %%% ledger's ETS instance (`lib_gas_ledger') and is a library of every device
-%%% that computes or delivers. It never starts an instance: on a node whose
-%%% ledger is not running it does nothing.
+%%% that computes or delivers. With chains off it does nothing; with them on
+%%% it starts the node's ledger if nothing has yet (`instance/1').
 %%%
 %%% A process never names a chain. The hook records the chain of each message
 %%% it allows (`cpend', by `assignment_key/2'), the worker maps the slot that
@@ -20,7 +20,8 @@
 %%% leaves for another node or is finished without an assignment; a hop
 %%% assigned here is -1 for its entry and +1 for its assignment. What is left
 %%% of the hold goes back to the payer, and the chain is recorded for
-%%% `/chains' and the estimate. A chain idle for `?IDLE_MS' is released too.
+%%% `/chains' and the estimate. A chain idle for `?IDLE_MS' is released too
+%%% if nothing of it is in flight, else parked (`idle/3').
 %%%
 %%% Everything that says what a chain is and which chain a message belongs
 %%% to is a durable row, so a restart loses track of nothing: the chain (its
@@ -249,13 +250,13 @@ entry_done(ProcID, Slot, Opts) ->
         end
     end).
 
-%% Chains off, or no ledger running: nothing. Never a crash on the
-%% computing or delivering path.
+%% Chains off, or no ledger: nothing. Never a crash on the computing or
+%% delivering path.
 safely(Opts, Fun) ->
     case mode(Opts) of
         off -> ok;
         _ ->
-            case lib_gas_ledger:running(Opts) of
+            case instance(Opts) of
                 undefined -> ok;
                 I ->
                     try Fun(I, ledger(Opts)), ok
@@ -266,10 +267,26 @@ safely(Opts, Fun) ->
             end
     end.
 
-%% @doc Release the chains idle for `?IDLE_MS', and remove the membership
-%% rows of chains that are gone that the deliverer never finished, at most
-%% once per `?SWEEP_MS' (the ledger owner's tick); and once per `?PRUNE_MS'
-%% the estimates of `(process, Action)'s no longer used (`prune/3').
+%% The node's ledger, started if nothing has started it yet. With chains on
+%% the node runs one, and a slot computed, loaded or stamped before anything
+%% else started it (the worker catching up at boot) would otherwise lose its
+%% chain: its outbox became orphans that nobody pays, ended for good (public,
+%% 2026-12-07 23:30: 200 Loan Wolf payouts at startup, `payer null').
+instance(Opts) ->
+    case lib_gas_ledger:running(Opts) of
+        undefined ->
+            case catch dev_gas_ledger:instance(Opts) of
+                I when is_map(I) -> I;
+                _ -> undefined
+            end;
+        I -> I
+    end.
+
+%% @doc Settle the chains idle for `?IDLE_MS' (`idle/3'), release those
+%% parked and untouched for `?MEMBER_MS', and remove the membership rows of
+%% chains that are gone that the deliverer never finished, at most once per
+%% `?SWEEP_MS' (the ledger owner's tick); and once per `?PRUNE_MS' the
+%% estimates of `(process, Action)'s no longer used (`prune/3').
 sweep(I, Opts) ->
     case mode(Opts) =/= off andalso
             lib_gas_ledger:cache_insert_new(I, chain_sweep, true, ?SWEEP_MS) of
@@ -278,7 +295,17 @@ sweep(I, Opts) ->
             Now = now_ms(),
             Idle = lib_gas_ledger:select(I,
                 [{{{L, <<"cseen">>, '$1'}, '$2'}, [{'<', '$2', Now - ?IDLE_MS}], ['$1']}]),
-            lists:foreach(fun(CId) -> release(I, L, CId, idle) end, Idle),
+            lists:foreach(fun(CId) -> idle(I, L, CId) end, Idle),
+            % A parked chain nothing has touched since for as long as its
+            % membership rows are kept: what of it was in flight is lost.
+            Lost = lib_gas_ledger:select(I,
+                [{{{L, <<"cpark">>, '$1'}, '$2'}, [{'<', '$2', Now - ?MEMBER_MS}], ['$1']}]),
+            [
+                release(I, L, CId, idle)
+            ||
+                CId <- Lost,
+                lib_gas_ledger:get(I, {L, <<"cseen">>, CId}, undefined) == undefined
+            ],
             % One select per kind: each reads only its own rows.
             Members =
                 lists:append([
@@ -311,6 +338,37 @@ stale_member(_I, _L, _Key, _, _Now) -> true.
 
 touch(I, L, CId) -> lib_gas_ledger:put(I, {L, <<"cseen">>, CId}, now_ms()).
 
+%% A chain idle for `?IDLE_MS'. With nothing of it in flight it is released.
+%% With something in flight (a message assigned and not yet computed, an
+%% entry not yet delivered) it is parked, never released: that message is
+%% still the chain's, and is paid as the chain's whenever it moves. A push
+%% computed more than ten minutes late found its chain released, and the
+%% hops it sent were ended for good (`gas_chain_ended exhausted', 2026-12-07:
+%% the PUSD L1<->L2 peer window froze). Parked, its hold goes back to its
+%% payer, and what was left of the hold stays the most the chain may still
+%% draw, from what the payer has then. Activity makes it idle-able again.
+idle(I, L, CId) ->
+    case lib_gas_ledger:get(I, {L, <<"cfly">>, CId}, undefined) of
+        N when is_integer(N), N > 0 -> park(I, L, CId);
+        _ ->
+            release(I, L, CId, idle),
+            % A chain already gone leaves its last activity behind.
+            lib_gas_ledger:remove(I, {L, <<"cseen">>, CId})
+    end.
+
+park(I, L, CId) ->
+    case lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined) of
+        Info = #{ <<"reserved">> := true, <<"account">> := Account } ->
+            Left = lib_gas_ledger:get(I, {L, <<"cleft">>, CId}, 0),
+            lib_gas_ledger:put(I, {L, <<"chain">>, CId}, Info#{ <<"reserved">> => false }),
+            is_binary(Account) andalso is_integer(Left) andalso Left > 0
+                andalso lib_gas_ledger:sub(I, {L, <<"held">>, Account}, Left),
+            lib_gas_ledger:put(I, {L, <<"cpark">>, CId}, now_ms());
+        #{} -> lib_gas_ledger:put(I, {L, <<"cpark">>, CId}, now_ms());
+        _ -> ok
+    end,
+    lib_gas_ledger:remove(I, {L, <<"cseen">>, CId}).
+
 %% @doc Change what of a chain is in flight; at nothing, release it.
 fly(I, L, CId, Delta) ->
     case lib_gas_ledger:bump(I, {L, <<"cfly">>, CId}, Delta) of
@@ -339,6 +397,7 @@ release(I, L, CId, Reason) ->
             Beyond = Take(<<"cbeyond">>),
             _ = Take(<<"cfly">>),
             _ = Take(<<"cseen">>),
+            _ = Take(<<"cpark">>),
             Fwd =
                 [
                     {Loc, U}
@@ -546,7 +605,7 @@ recent(I, L) ->
 %% none.
 stamp(Msg, Target, Location, Opts) when is_map(Msg) ->
     Clean = maps:filter(fun(K, _) -> not (is_binary(K) andalso norm(K) == <<"gasforward">>) end, Msg),
-    case Location == undefined orelse mode(Opts) == off orelse lib_gas_ledger:running(Opts) of
+    case Location == undefined orelse mode(Opts) == off orelse instance(Opts) of
         I when is_map(I) ->
             case prices(I) of
                 undefined -> Clean;

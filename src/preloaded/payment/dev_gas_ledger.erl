@@ -15,6 +15,9 @@
 -export([device_info/1]).
 -export([estimate/3, price/3, balance/3, charge/3, topup/3, schedule/3]).
 -export([account/3, pool/3, top/3, prices/3, chains/3]).
+%% The node's instance, for `lib_gas_chain' to start one when chains are on
+%% and nothing has yet. Not a key.
+-export([instance/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -1528,8 +1531,6 @@ account(_Base, Req, Opts) ->
                 T <- tokens(Prices)
             ]
         ),
-    Granted = lib_gas_ledger:get(I, {L, welcome_granted, Acc}, 0),
-    Left = lib_gas_ledger:get(I, {L, welcome, Acc}, 0),
     Grants =
         [
             #{
@@ -1555,13 +1556,48 @@ account(_Base, Req, Opts) ->
     json(#{
         <<"account">> => Raw,
         <<"balances">> => Balances,
-        <<"welcome">> => #{ <<"granted">> => Granted, <<"left">> => Left },
+        <<"welcome">> => welcome_view(I, L, Prices, Raw, Acc, Opts),
         <<"grants-received">> => Grants,
         <<"today">> => #{ <<"writes">> => TodayWrites, <<"spent">> => TodaySpent },
         <<"mode">> => atom_to_binary(Mode),
         <<"prices-version">> => prices_version(Prices),
         <<"chain">> => account_chains(I, Acc, Opts)
     }).
+
+%% An account's welcome writes: granted, and left. A wallet the node has
+%% never seen (no deposit, nothing spent, no welcome row) is shown what its
+%% first write would be granted, `prospective': the whole grant, or with a
+%% `needs-key' only once one of its processes publishes the wallet's key,
+%% resolved as admission resolves it then (`key_published/3'); and the
+%% welcome grants the node has left this hour. Admission reads none of this.
+welcome_view(I, L, Prices, Raw, Acc, Opts) ->
+    Row = lib_gas_ledger:get(I, {L, welcome, Acc}, undefined),
+    Ctx = #{ i => I, l => L, account => Acc, display => Raw, opts => Opts, prices => Prices },
+    case {Row, Prices} of
+        {undefined, #{ welcome := W = #{ writes := Writes } }} when Writes > 0 ->
+            case seen(Ctx) of
+                true -> #{ <<"granted">> => 0, <<"left">> => 0 };
+                false ->
+                    Keyed =
+                        case maps:get(needs_key, W) of
+                            undefined -> true;
+                            {_, IDs, Template, _} -> key_published(Ctx, IDs, Template)
+                        end,
+                    #{
+                        <<"granted">> => 0,
+                        <<"left">> => case Keyed of true -> Writes; false -> 0 end,
+                        <<"prospective">> => true,
+                        <<"hour-left">> =>
+                            max(0, maps:get(per_node_hour, W)
+                                - lib_gas_ledger:get(I, {L, nodehour, hour()}, 0))
+                    }
+            end;
+        _ ->
+            #{
+                <<"granted">> => lib_gas_ledger:get(I, {L, welcome_granted, Acc}, 0),
+                <<"left">> => case Row of N when is_integer(N) -> N; _ -> 0 end
+            }
+    end.
 
 %% An account's chains: what its chains in flight hold, what the grants made
 %% to it (as a process) paid past other chains' holds, and its recent chains
@@ -3468,6 +3504,40 @@ welcome_needs_key_test() ->
             #{ <<"player-", (address(Known))/binary>> => <<"{}">> }, Opts),
     ?assertEqual({ok, true}, write(write_req(Known, new_id()), Opts)).
 
+%% @doc A wallet the node has never seen is shown the welcome its first write
+%% would be granted, `prospective': all of it with no `needs-key', and with
+%% one only once a process publishes its key. Once it has a welcome row, or
+%% has deposited, the view is what it has, and `prospective' is gone.
+welcome_prospective_test() ->
+    Opts = test_opts(#{}),
+    Target = new_id(),
+    set_desk(Opts, #{}, #{ token(Opts) => 100000 }),
+    New = ar_wallet:new(),
+    ?assertMatch(#{ <<"granted">> := 0, <<"left">> := 3, <<"prospective">> := true,
+        <<"hour-left">> := H } when H > 0, maps:get(<<"welcome">>, account_json(Opts, New))),
+    ?assertEqual({ok, true}, write(write_req(New, Target, #{}, <<"10.0.0.1">>), Opts)),
+    ?assertEqual(#{ <<"granted">> => 3, <<"left">> => 2 },
+        maps:get(<<"welcome">>, account_json(Opts, New))),
+    Depositor = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(Depositor), 1000), #{ token(Opts) => 100000 }),
+    ?assertEqual(#{ <<"granted">> => 0, <<"left">> => 0 },
+        maps:get(<<"welcome">>, account_json(Opts, Depositor))),
+    Keyed = test_opts(#{}),
+    Game = new_id(),
+    set_desk(Keyed, #{}, #{ token(Keyed) => 100000 },
+        #{ <<"welcome">> =>
+            #{ <<"writes">> => 3, <<"per-ip-day">> => 10, <<"per-v6-48-day">> => 10,
+                <<"per-node-hour">> => 300,
+                <<"needs-key">> =>
+                    #{ <<"processes">> => [Game], <<"key">> => <<"player-{address}">>,
+                        <<"actions">> => [<<"Join">>] } } }),
+    ?assertMatch(#{ <<"left">> := 0, <<"prospective">> := true, <<"hour-left">> := 300 },
+        maps:get(<<"welcome">>, account_json(Keyed, ar_wallet:new()))),
+    Known = ar_wallet:new(),
+    {ok, _} = lib_process_cache:write(Game, 1, #{ <<"player-", (address(Known))/binary>> => <<"{}">> }, Keyed),
+    ?assertMatch(#{ <<"left">> := 3, <<"prospective">> := true },
+        maps:get(<<"welcome">>, account_json(Keyed, Known))).
+
 %% @doc The first deposit is matched once, from the pool, up to the cap.
 match_once_test() ->
     Opts = test_opts(#{}),
@@ -5301,6 +5371,79 @@ chain_released_while_waiting_test() ->
     ?assertEqual(2 * ?PRICE, spent(Opts, W)),
     ?assertEqual([], lib_gas_ledger:select(I, [{{{real, <<"cslot">>, key(A), 1}, '_'}, [], ['$_']}])),
     ?assertEqual([], lib_gas_ledger:select(I, [{{{real, <<"cloaded">>, key(A), 1}, '_'}, [], ['$_']}])).
+
+%% @doc A chain idle past ten minutes with a message of it still in flight is
+%% parked, not released: a push carrying another node's forwarded units that
+%% is computed late still sends on, drawn exactly from what was left of what
+%% was forwarded, and no further; the chain is released when nothing of it is
+%% in flight. (2026-12-07: such pushes found their chain released and their
+%% hops ended `exhausted', payer null, and the PUSD L1<->L2 peer window
+%% froze.) A parked chain nothing touches for a day is released.
+chain_idle_in_flight_is_parked_test() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    Peer = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(Peer), 1000), #{}),
+    [X, Y, Z] = [new_id(), new_id(), new_id()],
+    Push = #{ <<"from-process">> => new_id(), <<"from-slot">> => <<"1">>,
+        <<"from-outbox-key">> => <<"1">>, <<"gas-forward">> => integer_to_binary(3 * ?PRICE) },
+    {{ok, _}, Assignment} = c_root(Opts, Peer, X, Push),
+    ?assertEqual(2 * ?PRICE, held(Opts, Peer)),
+    [CId] = lib_gas_ledger:select(I, [{{{real, <<"chain">>, '$1'}, '_'}, [], ['$1']}]),
+    Sweep = fun() ->
+        lib_gas_ledger:cache_delete(I, chain_sweep),
+        lib_gas_chain:sweep(I, Opts)
+    end,
+    Ago = fun(Ms) -> erlang:system_time(millisecond) - Ms end,
+    % Assigned and not computed for more than ten minutes.
+    lib_gas_ledger:put(I, {real, <<"cseen">>, CId}, Ago(600001)),
+    Sweep(),
+    ?assertMatch(#{ <<"reserved">> := false },
+        lib_gas_ledger:get(I, {real, <<"chain">>, CId}, undefined)),
+    ?assertEqual(0, held(Opts, Peer)),
+    % Computed late, it sends on, as its chain's.
+    c_compute(Opts, X, 1, Assignment, 1),
+    {{ok, _}, HopY} = c_hop(Opts, X, 1, <<"1">>, Y, #{}, #{}),
+    c_compute(Opts, Y, 1, HopY, 1),
+    {{ok, _}, HopZ} = c_hop(Opts, Y, 1, <<"1">>, Z, #{}, #{}),
+    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    % What was forwarded is spent: nothing past it pays, parked or not.
+    c_compute(Opts, Z, 1, HopZ, 1),
+    ?assertMatch({{error, #{ <<"gas">> := <<"exhausted">> }}, _}, c_hop(Opts, Z, 1, <<"1">>, X, #{}, #{})),
+    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    lib_gas_chain:entry_done(Z, 1, Opts),
+    #{ <<"recent">> := [Last | _] } = chains_json(Opts),
+    ?assertMatch(#{ <<"chain">> := CId, <<"drawn">> := 150, <<"released">> := <<"quiet">> }, Last),
+    ?assertEqual(0, held(Opts, Peer)),
+    % Parked and never touched again for a day: released.
+    {{ok, _}, _} = c_root(Opts, Peer, X, Push#{ <<"from-slot">> => <<"2">> }),
+    [Lost] = lib_gas_ledger:select(I, [{{{real, <<"chain">>, '$1'}, '_'}, [], ['$1']}]),
+    lib_gas_ledger:put(I, {real, <<"cseen">>, Lost}, Ago(600001)),
+    Sweep(),
+    ?assertNotEqual(undefined, lib_gas_ledger:get(I, {real, <<"chain">>, Lost}, undefined)),
+    lib_gas_ledger:put(I, {real, <<"cpark">>, Lost}, Ago(86400001)),
+    Sweep(),
+    ?assertEqual([], lib_gas_ledger:select(I, [{{{real, '_', Lost}, '_'}, [], ['$_']}])),
+    ?assertEqual(0, held(Opts, Peer)).
+
+%% @doc A slot computed before anything started the ledger (the worker
+%% catching up at boot) keeps its chain: computing starts the ledger, and the
+%% slot's message is drawn from its chain, never ended as an orphan. (Public,
+%% 2026-12-07 23:30: 200 Loan Wolf payouts at startup ended `exhausted',
+%% payer null.)
+chain_survives_compute_before_ledger_start_test() ->
+    Opts = chain_opts(),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+    [A, B] = [new_id(), new_id()],
+    {{ok, _}, Root} = c_root(Opts, W, A, #{}),
+    ok = lib_gas_ledger:flush(instance(Opts)),
+    ok = lib_gas_ledger:stop(Opts),
+    ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+    c_compute(Opts, A, 1, Root, 1),
+    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+    ?assertMatch({{ok, _}, _}, c_hop(Opts, A, 1, <<"1">>, B, #{}, #{})),
+    ?assertEqual(2 * ?PRICE, spent(Opts, W)).
 
 %% @doc Releasing a chain reads that chain's rows, not every chain's: fifty
 %% releases with 300,000 other rows in flight cost what they cost with none,
