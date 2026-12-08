@@ -272,11 +272,18 @@ safely(Opts, Fun) ->
 %% else started it (the worker catching up at boot) would otherwise lose its
 %% chain: its outbox became orphans that nobody pays, ended for good (public,
 %% 2026-12-07 23:30: 200 Loan Wolf payouts at startup, `payer null').
+%% The ledger is `gas-ledger@1.0''s: this library is packaged into every
+%% device that computes or delivers, where `dev_gas_ledger' names no module,
+%% so the device is found as the node loads it.
 instance(Opts) ->
     case lib_gas_ledger:running(Opts) of
         undefined ->
-            case catch dev_gas_ledger:instance(Opts) of
-                I when is_map(I) -> I;
+            case catch hb_device_load:reference(<<"gas-ledger@1.0">>, Opts) of
+                {ok, Ledger} when is_atom(Ledger) ->
+                    case catch Ledger:instance(Opts) of
+                        I when is_map(I) -> I;
+                        _ -> undefined
+                    end;
                 _ -> undefined
             end;
         I -> I
