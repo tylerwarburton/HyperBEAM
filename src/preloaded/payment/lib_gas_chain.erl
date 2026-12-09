@@ -40,6 +40,7 @@
 -export([computed/5, slot_loaded/4, entry_done/3, sweep/2]).
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
 -export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7, update_estimate/8]).
+-export([sent/6, answered/6]).
 -export([stamp/4, forward_units/6, peer_base/1, peer_status/3, class_price/3, prices/1]).
 -export([token_root/3, with_roots/3, verdict/2]).
 -export([estimate_path/2]).
@@ -76,9 +77,14 @@
 -define(BP, 10000).
 %% The key a push carries the units its sender forwarded with it under.
 -define(FORWARD, <<"gas-forward">>).
+%% The key an answer carries the slot it answers under (`stamp/4').
+-define(ORIGIN, <<"gas-origin">>).
 
-%% The membership rows: which chain a message, or a computed slot, is of.
+%% The membership rows: which chain a message, or a computed slot, is of; and
+%% which chain a hop that left for another node was of, for its answers.
 -define(MEMBERSHIP, [<<"cpend">>, <<"cslot">>, <<"cloaded">>]).
+-define(SENT, <<"csent">>).
+-define(ANSWERED, <<"canswered">>).
 
 %% @doc `gas_chain_mode': `off', `shadow' or `enforce'.
 mode(Opts) ->
@@ -154,31 +160,65 @@ akey(AKey) -> crypto:hash(sha256, term_to_binary(AKey, [deterministic])).
 pend(I, L, P, AKey, CId) ->
     lib_gas_ledger:put(I, {L, <<"cpend">>, P, akey(AKey)}, member(I, L, CId)).
 
+%% A capped chain's row names the process and slot whose push started it
+%% (`origin', `origin-slot'), so its answers go home (`stamp/4').
 member(I, L, CId) ->
-    {Payer, Account, Capped} =
+    Info =
         case lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined) of
-            #{ <<"payer">> := Py, <<"account">> := A } = Info ->
-                {Py, A, maps:get(<<"capped">>, Info, false) == true};
-            _ -> {null, null, false}
+            #{ <<"payer">> := _, <<"account">> := _ } = Row -> Row;
+            _ -> #{ <<"payer">> => null, <<"account">> => null }
         end,
-    #{ <<"chain">> => CId, <<"payer">> => Payer, <<"account">> => Account,
-        <<"capped">> => Capped, <<"at">> => now_ms() }.
+    #{ <<"chain">> => CId, <<"payer">> => maps:get(<<"payer">>, Info),
+        <<"account">> => maps:get(<<"account">>, Info),
+        <<"capped">> => maps:get(<<"capped">>, Info, false) == true,
+        <<"origin">> => maps:get(<<"origin">>, Info, null),
+        <<"origin-slot">> => maps:get(<<"origin-slot">>, Info, null),
+        <<"at">> => now_ms() }.
 
 %% @doc The chain a computed slot of `P' belongs to: `{ok, CId, Payer}' with
 %% `Payer' `{Display, Account}', `free', `none', or `capped' (a chain another
 %% node forwarded units to, which nothing past them may pay), or `not_found'.
 slot_chain(I, L, P, Slot) ->
-    case lib_gas_ledger:get(I, {L, <<"cslot">>, P, Slot}, undefined) of
-        #{ <<"chain">> := CId } = M when is_integer(CId) ->
-            Payer =
-                case M of
-                    #{ <<"capped">> := true } -> capped;
-                    #{ <<"payer">> := <<"free">> } -> free;
-                    #{ <<"payer">> := D, <<"account">> := A } when is_binary(D), is_binary(A) ->
-                        {D, A};
-                    _ -> none
-                end,
-            {ok, CId, Payer};
+    of_member(lib_gas_ledger:get(I, {L, <<"cslot">>, P, Slot}, undefined)).
+
+of_member(#{ <<"chain">> := CId } = M) when is_integer(CId) ->
+    Payer =
+        case M of
+            #{ <<"capped">> := true } -> capped;
+            #{ <<"payer">> := <<"free">> } -> free;
+            #{ <<"payer">> := D, <<"account">> := A } when is_binary(D), is_binary(A) ->
+                {D, A};
+            _ -> none
+        end,
+    {ok, CId, Payer};
+of_member(_) -> not_found.
+
+%% @doc A hop of chain `CId', the entry of slot `Slot' of `P', left for
+%% `Target' on another node. Kept as long as a membership row is, so that a
+%% message `Target' sends back naming the slot (`answered/5') is this chain's.
+sent(I, L, P, Slot, Target, CId) ->
+    lib_gas_ledger:put(I, {L, ?SENT, P, int(Slot), Target}, member(I, L, CId)).
+
+%% @doc The chain whose slot `Slot' of `P' sent a hop to `Sender' on another
+%% node, as `slot_chain/4' gives it: what the answer from `Sender' naming that
+%% slot is drawn from. One hop, one answer: the first message (`AKey') claims
+%% it, and only that message is answered by it again (a retry); any other is
+%% `taken'. `not_found' when no such hop is known here (never sent, or
+%% sent longer ago than its row is kept).
+answered(I, L, P, Slot, Sender, AKey) ->
+    case lib_gas_ledger:get(I, {L, ?SENT, P, Slot, Sender}, undefined) of
+        #{ <<"chain">> := CId } = Sent ->
+            Claim = {L, ?ANSWERED, P, Slot, Sender},
+            Mine = akey(AKey),
+            case lib_gas_ledger:insert_new(I, {Claim, #{ <<"chain">> => CId, <<"at">> => now_ms(),
+                    <<"answer">> => Mine }}) of
+                true -> of_member(Sent);
+                false ->
+                    case lib_gas_ledger:get(I, Claim, undefined) of
+                        #{ <<"answer">> := Mine } -> of_member(Sent);
+                        _ -> taken
+                    end
+            end;
         _ -> not_found
     end.
 
@@ -338,6 +378,10 @@ sweep(I, Opts) ->
                     lib_gas_ledger:select(I, [{{{L, T, '_', '_'}, '_'}, [], ['$_']}])
                 ||
                     T <- ?MEMBERSHIP
+                ] ++ [
+                    lib_gas_ledger:select(I, [{{{L, T, '_', '_', '_'}, '_'}, [], ['$_']}])
+                ||
+                    T <- [?SENT, ?ANSWERED]
                 ]),
             [
                 lib_gas_ledger:remove(I, Key)
@@ -424,6 +468,7 @@ release(I, L, CId, Reason) ->
             _ = Take(<<"cfly">>),
             _ = Take(<<"cseen">>),
             _ = Take(<<"cpark">>),
+            _ = lib_gas_ledger:take_row(I, {L, <<"canswer">>, CId}),
             Fwd =
                 [
                     {Loc, U}
@@ -629,13 +674,25 @@ recent(I, L) ->
 %% wrote under that name is dropped first: only this node sets it. A push to a
 %% process on this node (`Location' `undefined'), or with chains off, carries
 %% none.
+%%
+%% An answer goes home: a push from a chain that another node's push started
+%% (capped), back to the process that sent that push, forwards nothing and
+%% names the slot it answers (`gas-origin'). That node pays it as a hop of the
+%% chain that sent the push, from its payer (`dev_gas_ledger'), so the units
+%% forwarded here never have to cover the way back. They were sized by what
+%% chains cost on this node, and a Debit-Notice to the sender's node cost 20
+%% writes against the few left (RNG node, 2026-12-09: Loan Wolf v4 payouts).
 stamp(Msg, Target, Location, Opts) when is_map(Msg) ->
-    Clean = maps:filter(fun(K, _) -> not (is_binary(K) andalso norm(K) == <<"gasforward">>) end, Msg),
+    Clean =
+        maps:filter(
+            fun(K, _) -> not (is_binary(K) andalso lists:member(norm(K), [<<"gasforward">>, <<"gasorigin">>])) end,
+            Msg),
     case Location == undefined orelse mode(Opts) == off orelse instance(Opts) of
         I when is_map(I) ->
-            case prices(I) of
-                undefined -> Clean;
-                Prices ->
+            case {prices(I), answer(I, ledger(Opts), Clean, Target)} of
+                {undefined, _} -> Clean;
+                {_, {ok, Slot}} -> Clean#{ ?FORWARD => <<"0">>, ?ORIGIN => integer_to_binary(Slot) };
+                {Prices, no} ->
                     Class =
                         case maps:get(<<"type">>, Clean, undefined) of
                             <<"Process">> -> <<"spawn">>;
@@ -649,6 +706,33 @@ stamp(Msg, Target, Location, Opts) when is_map(Msg) ->
         _ -> Clean
     end;
 stamp(Msg, _Target, _Location, _Opts) -> Msg.
+
+%% `{ok, Slot}' when `Msg' (an outbox entry, with its `from-process',
+%% `from-slot' and `from-outbox-key') is of a capped chain, goes to the
+%% process whose push slot `Slot' started it, and is that chain's answer: one
+%% hop, one answer. The first such entry claims it (`canswer', taken again by
+%% the same entry when it is signed again); any other goes as a push of the
+%% chain like any other, on what is left of the units forwarded. Else `no'.
+answer(I, L, Msg, Target) ->
+    case {maps:get(<<"from-process">>, Msg, undefined), catch int(maps:get(<<"from-slot">>, Msg, undefined))} of
+        {From, FromSlot} when is_binary(From), is_integer(FromSlot) ->
+            case lib_gas_ledger:get(I, {L, <<"cslot">>, key(From), FromSlot}, undefined) of
+                #{ <<"chain">> := CId, <<"capped">> := true, <<"origin">> := Origin,
+                        <<"origin-slot">> := Slot }
+                        when is_binary(Origin), is_integer(Slot) ->
+                    Entry = iolist_to_binary([key(From), ":", integer_to_binary(FromSlot), ":",
+                        hb_util:bin(maps:get(<<"from-outbox-key">>, Msg, <<>>))]),
+                    Claim = {L, <<"canswer">>, CId},
+                    case key(Origin) == key(hb_util:bin(Target)) andalso
+                            (lib_gas_ledger:insert_new(I, {Claim, Entry}) orelse
+                                lib_gas_ledger:get(I, Claim, undefined) == Entry) of
+                        true -> {ok, Slot};
+                        false -> no
+                    end;
+                _ -> no
+            end;
+        _ -> no
+    end.
 
 %% @doc The units a hop to `Loc' takes with it: the peer's estimate for its
 %% target (asked in the background), else the estimate for a process never

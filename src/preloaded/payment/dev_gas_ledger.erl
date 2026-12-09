@@ -55,6 +55,8 @@
 %% The most `accounts-<n>' buckets a desk may name (it publishes 64).
 -define(DESK_BUCKETS_MAX, 4096).
 -define(PEER_RETRY_MS, 30000).
+%% How soon an answer whose origin is not held here is posted again.
+-define(ORIGIN_RETRY_S, 600).
 %% Signed controls: a `POST' its handler authorises by the signature on the
 %% message itself, which never covers the path it is posted to -- a peer's
 %% location record or root endorsement request, the operator's controls, a
@@ -861,8 +863,26 @@ chain_key(_, _Req, Msg, Opts) -> lib_gas_chain:sig_key(Msg, Opts).
 %% its operators write with is funded like any wallet (paralith-mono
 %% `infra/nodes` gas-fund). Scheduler keys sign assignments, which are never
 %% charged; a push this node's deliverer signs is a hop of its chain here, and a
-%% write by this node's key on the node it is pushed to.
-chain_root(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source := Source,
+%% write by this node's key on the node it is pushed to. A push that answers a
+%% hop this node sent (`answer_of/1') is a hop of that hop's chain instead.
+chain_root(C = #{ i := I, mode := Mode }) ->
+    case answer_of(C) of
+        {ok, CId, Payer} -> chain_answer(C, CId, Payer);
+        not_found when Mode == enforce ->
+            % An answer to a hop this node holds no row of: never sent, or
+            % sent longer ago than its row is kept. Refused for now, never for
+            % good: the entry stays with its sender's deliverer, to retry or
+            % to be sent again on a chain of its own.
+            metric(I, inc, gas_chain_refused_total, [unknown_origin, Mode]),
+            {error, #{
+                <<"status">> => 503,
+                <<"body">> => <<"Gas origin unknown: no hop of that slot to this sender is held here.">>,
+                <<"retry-after">> => integer_to_binary(?ORIGIN_RETRY_S)
+            }};
+        _ -> chain_start(C)
+    end.
+
+chain_start(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source := Source,
         proc := ProcID, price := Price, class := Class }) ->
     Action = action_of(Msg, Opts),
     Estimate = estimate_units(I, L, key(ProcID), Action, Price, Opts),
@@ -1031,7 +1051,7 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
 
 %% A hop of a chain this node holds: from its hold, past it from its payer,
 %% else from the sender's backers, else the chain ends.
-hop_on(C = #{ i := I, l := L }, {ok, CId, {FromP, FromSlot}}, From, Units) ->
+hop_on(C = #{ i := I, l := L, proc := ProcID, remote := Remote }, {ok, CId, {FromP, FromSlot}}, From, Units) ->
     Outcome =
         case draw(C, CId, Units) of
             over -> back(C, CId, From, Units);
@@ -1039,14 +1059,68 @@ hop_on(C = #{ i := I, l := L }, {ok, CId, {FromP, FromSlot}}, From, Units) ->
             _ -> ok
         end,
     % An entry assigned (or left) is one fewer of its slot's; an ended one is
-    % finished by the deliverer (`entry_done').
+    % finished by the deliverer (`entry_done'). One that left is remembered
+    % for its answers (`answer_of/1').
     Outcome == ok andalso lib_gas_chain:slot_entry(I, L, key(FromP), FromSlot),
+    Outcome == ok andalso Remote andalso
+        lib_gas_chain:sent(I, L, key(FromP), FromSlot, key(ProcID), CId),
     finish_hop(C, CId, Units, Outcome).
 
 finish_hop(C = #{ req := Req }, CId, Units, ok) ->
     hop_allowed(C, CId, Units),
     {ok, Req};
 finish_hop(C, CId, Units, ended) -> chain_end(C, CId, Units, exhausted).
+
+%% @doc A push that answers a hop this node sent: from the process that hop
+%% went to, back to the process whose slot sent it, naming that slot in a
+%% `gas-origin' its signature commits (`lib_gas_chain:stamp/4'). It runs
+%% after the scheduler admitted the push (`dev_scheduler_admission': a
+%% verified sender's entry recomputed, a trusted one's signer checked), so a
+%% refused one draws nothing. `{ok, CId, Payer}' of the chain that slot was
+%% of (`lib_gas_chain:answered/6'); `taken' when another message already
+%% answered that hop (one hop, one answer: it is then a push like any other,
+%% holding what it forwarded, which for an answer is nothing, so it is
+%% refused for good); `not_found' when no hop of that slot to that process is
+%% held here.
+answer_of(C = #{ i := I, l := L, msg := Msg, opts := Opts, proc := ProcID, akey := AKey }) ->
+    Sender = hb_maps:get(<<"from-process">>, Msg, undefined, Opts),
+    case push(C) andalso is_binary(Sender) andalso signed_int(<<"gasorigin">>, Msg, Opts) of
+        Slot when is_integer(Slot) -> lib_gas_chain:answered(I, L, key(ProcID), Slot, key(Sender), AKey);
+        _ -> none
+    end.
+
+%% An answer is a hop of the chain that sent what it answers, drawn as one
+%% (`hop_on/4'): from the chain's hold, past it from its payer, else from the
+%% process's backers, else the chain ends here. No node's float pays it. A
+%% chain released while the answer was on its way goes on as its payer's; a
+%% capped one (itself started by another node's push) has nothing past what
+%% was forwarded to it.
+chain_answer(C = #{ i := I, l := L, proc := ProcID, price := Price }, CId0, Payer) ->
+    Chain =
+        case {lib_gas_ledger:get(I, {L, <<"chain">>, CId0}, undefined), Payer} of
+            {undefined, capped} -> capped;
+            {undefined, _} -> new_chain(C, Payer, 0, 0, 0, false, false);
+            _ ->
+                lib_gas_chain:fly(I, L, CId0, 1),
+                CId0
+        end,
+    case Chain of
+        capped -> chain_end(C, undefined, Price, exhausted);
+        CId ->
+            Outcome =
+                case draw(C, CId, Price) of
+                    over -> back(C, CId, ProcID, Price);
+                    capped -> ended;
+                    _ -> ok
+                end,
+            case finish_hop(C, CId, Price, Outcome) of
+                {error, _} = Ended ->
+                    % Not assigned: it is no longer in flight.
+                    lib_gas_chain:fly(I, L, CId, -1),
+                    Ended;
+                Allowed -> Allowed
+            end
+    end.
 
 %% Draw `Units' for a hop of chain `CId': from its hold, and past the hold
 %% from its payer (`overrun/3'). `paid', `free', or `over' when neither
@@ -1285,6 +1359,10 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
             % nothing it sends may leave this node (`chain_hop/1').
             <<"unsigned">> => Root andalso push(C) andalso
                 not is_integer(maps:get(forwarded, C, undefined)),
+            % Where such a push came from: its answers go home
+            % (`lib_gas_chain:stamp/4').
+            <<"origin">> => origin(Root, C, <<"from-process">>),
+            <<"origin-slot">> => origin(Root, C, <<"from-slot">>),
             <<"started">> => now_ms(),
             <<"ended">> => null,
             <<"ended-at">> => null
@@ -1296,6 +1374,19 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
     Remote orelse lib_gas_chain:pend(I, L, key(ProcID), AKey, CId),
     Drawn > 0 andalso metric(I, inc, gas_chain_units_total, [drawn], Drawn),
     CId.
+
+%% The process, or slot, a push that starts a chain came from; else null.
+origin(true, C = #{ msg := Msg, opts := Opts }, Key) ->
+    case {push(C), Key, hb_maps:get(Key, Msg, undefined, Opts)} of
+        {true, <<"from-process">>, P} when is_binary(P) -> P;
+        {true, <<"from-slot">>, S} when S =/= undefined ->
+            case catch int(S) of
+                N when is_integer(N) -> N;
+                _ -> null
+            end;
+        _ -> null
+    end;
+origin(false, _C, _Key) -> null.
 
 %% @doc The estimate for a `(process, Action)': a high percentile of what its
 %% chains cost, one sample per payer (`lib_gas_chain:estimate/4'), and never
@@ -1395,8 +1486,12 @@ forward_units(#{ i := I, location := Loc, proc := ProcID, msg := Msg, opts := Op
 %% @doc The units a push carries from the node that sent it (`gas-forward',
 %% `lib_gas_chain:stamp/4'), if a signature on it commits them; else
 %% `undefined'.
-forwarded(Msg, Opts) when is_map(Msg) ->
-    case [K || K <- maps:keys(Msg), is_binary(K), norm_name(K) == <<"gasforward">>] of
+forwarded(Msg, Opts) -> signed_int(<<"gasforward">>, Msg, Opts).
+
+%% The non-negative integer under the key whose normalised name is `Name', if
+%% a signature on `Msg' commits that key; else `undefined'.
+signed_int(Name, Msg, Opts) when is_map(Msg) ->
+    case [K || K <- maps:keys(Msg), is_binary(K), norm_name(K) == Name] of
         [K] ->
             Comms =
                 case hb_maps:get(<<"commitments">>, Msg, #{}, Opts) of
@@ -1415,7 +1510,7 @@ forwarded(Msg, Opts) when is_map(Msg) ->
             end;
         _ -> undefined
     end;
-forwarded(_, _) -> undefined.
+signed_int(_, _, _) -> undefined.
 
 unpayable_nodes(I, L, P, A, Opts) ->
     [
@@ -5769,6 +5864,118 @@ chain_push_runs_on_forwarded_units_test() ->
     % Less than the write costs here: refused, for good.
     ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
         c_root(Opts, Peer, new_id(), Push(#{ <<"gas-forward">> => <<"10">> }))).
+
+%% @doc An answer owed by a funded chain is never lost to the cap on what was
+%% forwarded (RNG node, 2026-12-09 19:40: Loan Wolf v4's collateral payout to
+%% the RNG token landed, and the token's Debit-Notice back to the market ended
+%% `exhausted', 1000 units against the little the push had left). A Transfer
+%% from home runs at the far node on the units home forwarded; the Credit-Notice
+%% spends what is left; the Debit-Notice back to the market leaves carrying no
+%% units, naming the slot it answers, and home pays it as a hop of the chain
+%% that sent the Transfer: from that chain's payer, never a node's float. Fails
+%% closed: an answer naming a slot that sent its sender nothing, or whose
+%% `gas-origin' no signature commits, is refused; one whose payer cannot pay
+%% ends, and nobody else pays for it.
+chain_answer_goes_home_test() ->
+    Home = chain_opts(),
+    Far = chain_opts(#{ <<"gas-chain-default-writes">> => 20 }),
+    [HI, FI] = [instance(Home), instance(Far)],
+    [HomeKey, FarKey] = [maps:get(<<"priv-wallet">>, O) || O <- [Home, Far]],
+    [W, Poor] = [ar_wallet:new(), ar_wallet:new()],
+    HomeDesk =
+        fun(PoorHas) ->
+            set_desk(Home,
+                maps:merge(deposit(Home, address(W), 1000),
+                    maps:merge(deposit(Home, address(Poor), PoorHas), deposit(Home, address(FarKey), 10000))),
+                #{})
+        end,
+    HomeDesk(1000),
+    set_desk(Far, deposit(Far, address(HomeKey), 10000), #{}),
+    [Market, Token, Recipient] = [new_id(), new_id(), new_id()],
+    [LocHome, LocFar] = [<<"https://home.test:8443">>, <<"https://far.test:8443">>],
+    [lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS) || {I, Loc} <- [{HI, LocFar}, {FI, LocHome}]],
+    lib_gas_ledger:cache_put(HI, {peer_est, LocFar, key(Token), <<"Transfer">>}, 2 * ?PRICE, ?PEER_MS),
+    At = fun(Loc, P) -> <<Loc/binary, "/", P/binary, "~process@1.0/schedule">> end,
+    Leave = fun(Loc, P) -> #{ <<"remote">> => true, <<"location">> => At(Loc, P) } end,
+    % Home: the payout's chain sends the Transfer with the far node's estimate.
+    Send =
+        fun(Payer, Slot) ->
+            Before = spent(Home, Payer),
+            {{ok, _}, Root} = c_root(Home, Payer, Market, #{ <<"gas-limit">> => integer_to_binary(3 * ?PRICE) }),
+            c_compute(Home, Market, Slot, Root, 1),
+            Transfer = lib_gas_chain:stamp(#{ <<"action">> => <<"Transfer">>, <<"from-process">> => Market,
+                <<"from-slot">> => Slot }, Token, At(LocFar, Token), Home),
+            ?assertMatch(#{ <<"gas-forward">> := <<"100">> }, Transfer),
+            {{ok, _}, _} = c_hop(Home, Market, Slot, <<"1">>, Token, Transfer, Leave(LocFar, Token)),
+            ?assertEqual(Before + 3 * ?PRICE, spent(Home, Payer))
+        end,
+    Send(W, 1),
+    % Far: the push holds the 100 forwarded, billed to home's float here.
+    Push = #{ <<"action">> => <<"Transfer">>, <<"from-process">> => Market, <<"from-slot">> => <<"1">>,
+        <<"from-outbox-key">> => <<"1">>, <<"gas-forward">> => <<"100">> },
+    {{ok, _}, Pushed} = c_root(Far, HomeKey, Token, Push),
+    c_compute(Far, Token, 1, Pushed, 2),
+    {{ok, _}, _} = c_hop(Far, Token, 1, <<"1">>, Recipient, #{ <<"action">> => <<"Credit-Notice">> }, #{}),
+    ?assertEqual(2 * ?PRICE, spent(Far, HomeKey)),
+    % The Debit-Notice back to the market: a forward to home would be 20
+    % writes, with nothing of the 100 left. It leaves with none, naming the
+    % slot it answers; nothing the process wrote under that name survives.
+    Entry = fun(Key) -> #{ <<"action">> => <<"Debit-Notice">>, <<"from-process">> => Token,
+        <<"from-slot">> => 1, <<"from-outbox-key">> => Key, <<"Gas_Origin">> => <<"7">> } end,
+    [Answer, Again, Other] =
+        [lib_gas_chain:stamp(Entry(K), Market, At(LocHome, Market), Far) || K <- [<<"2">>, <<"2">>, <<"3">>]],
+    ?assertMatch({{ok, _}, _}, c_hop(Far, Token, 1, <<"2">>, Market, Answer, Leave(LocHome, Market))),
+    ?assertEqual(#{ <<"action">> => <<"Debit-Notice">>, <<"from-process">> => Token, <<"from-slot">> => 1,
+        <<"from-outbox-key">> => <<"2">>, <<"gas-forward">> => <<"0">>, <<"gas-origin">> => <<"1">> }, Answer),
+    % One hop, one answer: signed again it is the same; another entry back to
+    % the market is a push like any other, on what is left of the forward.
+    ?assertEqual(Answer, Again),
+    ?assertMatch(#{ <<"gas-forward">> := <<"1000">> } = M when not is_map_key(<<"gas-origin">>, M), Other),
+    ?assertEqual(2 * ?PRICE, spent(Far, HomeKey)),
+    % Home: the answer, signed by the far node, is a hop of the chain that
+    % sent the Transfer (released since): its payer pays, not the far float.
+    Back = Answer#{ <<"from-slot">> => <<"1">>, <<"from-outbox-key">> => <<"2">> },
+    {{ok, _}, Answered} = c_root(Home, FarKey, Market, Back),
+    ?assertEqual(4 * ?PRICE, spent(Home, W)),
+    ?assertEqual(0, spent(Home, FarKey)),
+    c_compute(Home, Market, 2, Answered, 0),
+    ?assertEqual(0, held(Home, W)),
+    % A second message naming the same hop: one hop, one answer. It is a push
+    % like any other, and forwards nothing: refused, for good.
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
+        c_root(Home, FarKey, Market, Back)),
+    % Naming a slot that sent the far process nothing: refused for now, never
+    % for good (the deliverer retries a 503; nothing is drawn).
+    ?assertMatch({{error, #{ <<"status">> := 503, <<"retry-after">> := _ }}, _},
+        c_root(Home, FarKey, Market, Back#{ <<"gas-origin">> => <<"9">> })),
+    % A `gas-origin' no signature commits names nothing.
+    Unsigned = hb_message:commit(maps:remove(<<"gas-origin">>, Back#{ <<"target">> => Market, <<"n">> => new_id() }),
+        #{ <<"priv-wallet">> => FarKey }, <<"ans104@1.0">>),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, hook(<<"http">>, Unsigned#{ <<"gas-origin">> => <<"1">> },
+        Market, #{ <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Home)),
+    ?assertEqual(4 * ?PRICE, spent(Home, W)),
+    ?assertEqual(0, spent(Home, FarKey)),
+    % An answer that arrives after its hop's row is gone (kept a day, as
+    % membership is): refused for now, never for good, and nothing drawn.
+    Send(W, 5),
+    Sent = {real, <<"csent">>, key(Market), 5, key(Token)},
+    #{ <<"at">> := _ } = Row = lib_gas_ledger:get(HI, Sent, undefined),
+    lib_gas_ledger:put(HI, Sent, Row#{ <<"at">> => erlang:system_time(millisecond) - 86400001 }),
+    lib_gas_ledger:cache_delete(HI, chain_sweep),
+    lib_gas_chain:sweep(HI, Home),
+    ?assertEqual(undefined, lib_gas_ledger:get(HI, Sent, undefined)),
+    ?assertMatch({{error, #{ <<"status">> := 503 }}, _},
+        c_root(Home, FarKey, Market, Back#{ <<"from-slot">> => <<"5">>, <<"gas-origin">> => <<"5">> })),
+    ?assertEqual(7 * ?PRICE, spent(Home, W)),
+    ?assertEqual(0, spent(Home, FarKey)),
+    % A payer with nothing left past the Transfer: its answer ends, unpaid by anyone.
+    Send(Poor, 3),
+    HomeDesk(3 * ?PRICE),
+    {Ended, _} = c_root(Home, FarKey, Market, Back#{ <<"from-slot">> => <<"3">>, <<"gas-origin">> => <<"3">> }),
+    ?assertMatch({error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, Ended),
+    ?assertEqual(3 * ?PRICE, spent(Home, Poor)),
+    ?assertEqual(0, spent(Home, FarKey)),
+    ?assertEqual(0, held(Home, Poor)).
 
 %% @doc A push that arrived with no signed units (from a node that signs none,
 %% an older build) runs here on its hold, but nothing it sends may leave this

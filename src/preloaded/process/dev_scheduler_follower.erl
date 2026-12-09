@@ -92,7 +92,7 @@
 -define(FULL_LISTING_EVERY, 10).
 %% The keys a deliverer sets on a push for the node it posts to, normalised
 %% (`computed/1').
--define(SENT_KEYS, [<<"gasforward">>]).
+-define(SENT_KEYS, [<<"gasforward">>, <<"gasorigin">>]).
 
 %%% The door ------------------------------------------------------------------
 
@@ -194,13 +194,15 @@ delivered_id(Msg, Opts) ->
         none, Opts).
 
 %% A message without the keys its deliverer sets for the node it posts to.
-%% The deliverer adds exactly one to a cross-node push, after augmenting it
-%% as `check/5' rebuilds it: `gas-forward', the units its chain forwards
-%% (`lib_gas_chain:stamp/4', which also drops any the process wrote). The gas
-%% hook takes it only as a signature commits it, and bills that signer:
-%% leaving it out of this comparison grants nothing. Every stamped push from
-%% a public-scheduled process was refused 403 here, at every node that
-%% verifies public (2026-12-08: Loan Wolf v4's Price.Get, WIN and YAP).
+%% The deliverer adds them to a cross-node push, after augmenting it as
+%% `check/5' rebuilds it: `gas-forward', the units its chain forwards, and
+%% on an answer `gas-origin', the slot it answers (`lib_gas_chain:stamp/4',
+%% which also drops any the process wrote). The gas hook takes them only as a
+%% signature commits them, and an answer only when this node's own rows show
+%% that slot sent its sender a hop: leaving them out of this comparison
+%% grants nothing. Every stamped push from a public-scheduled process was
+%% refused 403 here, at every node that verifies public (2026-12-08: Loan
+%% Wolf v4's Price.Get, WIN and YAP).
 computed(Msg) when is_map(Msg) ->
     maps:filter(fun(K, _) -> not lists:member(sent_key(K), ?SENT_KEYS) end, Msg);
 computed(Msg) -> Msg.
@@ -1019,12 +1021,13 @@ stamped_push_is_the_verified_entry_test() ->
         term_to_binary(#{ <<"entry">> => Entry, <<"origin">> => Origin }) }, Opts),
     Stamps = #{ <<"admit-process">> => P, <<"admit-slot">> => 3,
         <<"admit-outbox-key">> => <<"1">>, <<"admit-entry">> => EntryID },
-    Deliver = fun(Body, Forward) ->
+    Send = fun(Body, Sent) ->
         Augmented = lib_process_delivery:augment_message(Origin#{ <<"from-slot">> => 3,
             <<"from-outbox-key">> => <<"1">>, <<"from-entry">> => EntryID }, Body, Opts),
-        hb_message:commit(Augmented#{ <<"gas-forward">> => Forward },
+        hb_message:commit(maps:merge(Augmented, Sent),
             #{ <<"priv-wallet">> => ar_wallet:new() }, <<"ans104@1.0">>)
     end,
+    Deliver = fun(Body, Forward) -> Send(Body, #{ <<"gas-forward">> => Forward }) end,
     Check = fun(Req) ->
         try check(S, Stamps, Req, Target, Opts)
         catch throw:Refused -> Refused
@@ -1032,6 +1035,8 @@ stamped_push_is_the_verified_entry_test() ->
     end,
     ?assertEqual(ok, Check(Deliver(Entry, <<"1050">>))),
     ?assertEqual(ok, Check(Deliver(Entry, <<"99999999">>))),
+    % An answer: no units, and the slot it answers.
+    ?assertEqual(ok, Check(Send(Entry, #{ <<"gas-forward">> => <<"0">>, <<"gas-origin">> => <<"12">> }))),
     ?assertEqual({refused, 403, <<"message is not the verified entry">>},
         Check(Deliver(Entry#{ <<"quantity">> => <<"6">> }, <<"1050">>))),
     ?assertEqual({refused, 403, <<"message is not the verified entry">>},
