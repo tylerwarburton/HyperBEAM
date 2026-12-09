@@ -5527,16 +5527,24 @@ ledger_started_by_a_worker_reads_the_desk_test() ->
 replica_compute_leaves_the_ledger_alone_test() ->
     with_node(chain_opts(), fun(Opts) ->
         W = ar_wallet:new(),
-        publish_desk(Opts, deposit(Opts, address(W), 1000)),
-        % As `lib_bridge_replica:execution_opts/3' makes them: the node's
-        % options on the replica's own stores, delivering nothing.
+        set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+        {ok, true} = write(write_req(W, new_id()), Opts),
+        ok = lib_gas_ledger:flush(instance(Opts)),
+        ok = lib_gas_ledger:stop(Opts),
+        % As `lib_bridge_replica:execution_opts/3' makes them from the
+        % attestor's options at the start hook: the node's options with no
+        % wallet and no server yet, on the replica's own stores, delivering
+        % nothing.
         Own = [hb_test_utils:test_store(hb_store_lmdb)],
-        Replica = Opts#{ <<"store">> => Own, <<"process-store">> => Own,
+        Replica = (maps:without([<<"priv-wallet">>, <<"http-server">>], Opts))#{
+            <<"store">> => Own, <<"process-store">> => Own,
             <<"scheduler-store">> => Own, <<"process-delivery">> => false },
         ok = lib_gas_chain:computed(new_id(), 1, #{ <<"body">> => #{ <<"n">> => <<"1">> } },
             true, Replica),
-        ?assertMatch({ok, _}, write(write_req(W, new_id()), Opts)),
-        ?assertNotEqual(undefined, prices_of(lib_gas_ledger:running(Opts)))
+        % The node's ledger, with every row it had: the second write is
+        % charged on top of the first.
+        ?assertMatch({ok, true}, write(write_req(W, new_id()), Opts)),
+        ?assertEqual(2 * ?PRICE, spent(Opts, W))
     end).
 
 %% @doc A chain computed before the node can start its ledger (its server not
