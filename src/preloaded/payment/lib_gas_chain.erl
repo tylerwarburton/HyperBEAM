@@ -6,7 +6,8 @@
 %%% the part the worker and the deliverer drive as well, so it lives on the
 %%% ledger's ETS instance (`lib_gas_ledger') and is a library of every device
 %%% that computes or delivers. With chains off it does nothing; with them on
-%%% it starts the node's ledger if nothing has yet (`instance/1').
+%%% it starts the node's ledger, with the node's options, if nothing has yet
+%%% (`instance/1').
 %%%
 %%% A process never names a chain. The hook records the chain of each message
 %%% it allows (`cpend', by `assignment_key/2'), the worker maps the slot that
@@ -47,6 +48,9 @@
 %% How long a chain with no activity is held before it is released, the
 %% idle sweep's period, and how many released chains are kept for `/chains'.
 -define(IDLE_MS, 600000).
+%% How long a worker or deliverer waits for the node to be able to start its
+%% ledger, at boot, before it goes on without one (`instance/1').
+-define(LEDGER_WAIT_MS, 600000).
 -define(SWEEP_MS, 30000).
 -define(RECENT, 1000).
 %% A membership row whose chain is gone is kept this long for its slot's
@@ -196,26 +200,27 @@ slot_entry(I, L, P, Slot) ->
 %% no outbox ends its part of the chain here; one with an outbox, when the
 %% deliverer loads it (`slot_loaded/4'). Not for a rebuild of old slots, or a
 %% computation that delivers nothing (a bridge replica).
+%%
+%% A rebuild or a replica never touches the ledger, not even to find it: a
+%% bridge replica computes PUSD in its own isolated stores at boot, and in
+%% rc8.3 its compute started the node's ledger on those stores (2026-12-08).
 computed(ProcID, Slot, Assignment, HasOutbox, Opts) ->
-    safely(Opts, fun(I, L) ->
-        Skip =
-            maps:is_key(<<"history-job">>, Opts) orelse
-                hb_opts:get(<<"process-delivery">>, true, Opts) == false,
-        case Skip of
-            true -> ok;
-            false ->
-                P = key(hb_util:human_id(ProcID)),
-                Pending = {L, <<"cpend">>, P, akey(assignment_key(Assignment, Opts))},
-                case lib_gas_ledger:take_row(I, Pending) of
-                    #{ <<"chain">> := CId } = Member when HasOutbox ->
-                        lib_gas_ledger:put(I, {L, <<"cslot">>, P, int(Slot)},
-                            Member#{ <<"at">> => now_ms() }),
-                        touch(I, L, CId);
-                    #{ <<"chain">> := CId } -> fly(I, L, CId, -1);
-                    _ -> ok
-                end
+    Skip =
+        maps:is_key(<<"history-job">>, Opts) orelse
+            hb_opts:get(<<"process-delivery">>, true, Opts) == false,
+    Skip orelse safely(Opts, fun(I, L) ->
+        P = key(hb_util:human_id(ProcID)),
+        Pending = {L, <<"cpend">>, P, akey(assignment_key(Assignment, Opts))},
+        case lib_gas_ledger:take_row(I, Pending) of
+            #{ <<"chain">> := CId } = Member when HasOutbox ->
+                lib_gas_ledger:put(I, {L, <<"cslot">>, P, int(Slot)},
+                    Member#{ <<"at">> => now_ms() }),
+                touch(I, L, CId);
+            #{ <<"chain">> := CId } -> fly(I, L, CId, -1);
+            _ -> ok
         end
-    end).
+    end),
+    ok.
 
 %% @doc The deliverer loaded a slot's outbox, `Live' of whose entries have a
 %% target. Once per slot, across restarts.
@@ -274,19 +279,33 @@ safely(Opts, Fun) ->
 %% 2026-12-07 23:30: 200 Loan Wolf payouts at startup, `payer null').
 %% The ledger is `gas-ledger@1.0''s: this library is packaged into every
 %% device that computes or delivers, where `dev_gas_ledger' names no module,
-%% so the device is found as the node loads it.
+%% so the device is found as the node loads it. It is started only with the
+%% node's own options, never with these (a worker's): until the node's
+%% options can be read (its server is not up yet, at boot) the caller waits
+%% for them, as long as `?LEDGER_WAIT_MS', so a chain computed before the
+%% ledger is up keeps its membership (public, 2026-12-07: 200 payouts ended
+%% `exhausted', payer null, when it did not). Past that the node has no
+%% server, and goes on without one.
 instance(Opts) ->
     case lib_gas_ledger:running(Opts) of
         undefined ->
             case catch hb_device_load:reference(<<"gas-ledger@1.0">>, Opts) of
                 {ok, Ledger} when is_atom(Ledger) ->
-                    case catch Ledger:instance(Opts) of
-                        I when is_map(I) -> I;
-                        _ -> undefined
-                    end;
+                    node_instance(Ledger, Opts,
+                        erlang:monotonic_time(millisecond) + ?LEDGER_WAIT_MS);
                 _ -> undefined
             end;
         I -> I
+    end.
+
+node_instance(Ledger, Opts, Deadline) ->
+    case catch Ledger:node_instance(Opts) of
+        I when is_map(I) -> I;
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(200), node_instance(Ledger, Opts, Deadline);
+                false -> undefined
+            end
     end.
 
 %% @doc Settle the chains idle for `?IDLE_MS' (`idle/3'), release those

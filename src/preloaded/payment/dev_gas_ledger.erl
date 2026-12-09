@@ -15,9 +15,9 @@
 -export([device_info/1]).
 -export([estimate/3, price/3, balance/3, charge/3, topup/3, schedule/3]).
 -export([account/3, pool/3, top/3, prices/3, chains/3]).
-%% The node's instance, for `lib_gas_chain' to start one when chains are on
-%% and nothing has yet. Not a key.
--export([instance/1]).
+%% The node's instance, started only with the node's own options, for
+%% `lib_gas_chain' (`node_instance/1'). Not a key.
+-export([node_instance/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -2588,15 +2588,18 @@ parse_rate(Rate) ->
 
 %% @doc The owner's periodic work: read the desk's published state, rebuild
 %% the index, apply first-deposit matches, and set the gauges.
+%% Every pass reads the node's live options (`node_opts/1'), whatever options
+%% the instance was started with, and the desk first: nothing before it may
+%% stop it being read.
 on_tick(I, Opts0) ->
-    Opts = live_opts(Opts0),
-    ensure_metrics(I, Opts),
+    Opts = node_opts(Opts0),
     case hb_opts:get(gas_desk, undefined, Opts) of
         undefined -> ok;
         Desk -> catch refresh_desk(I, hb_util:bin(Desk), Opts)
     end,
+    catch ensure_metrics(I, Opts),
     Mode = mode(Opts),
-    warn_exemptions(I, Opts),
+    catch warn_exemptions(I, Opts),
     Mode =/= off andalso (catch apply_matches(I, ledger(Mode))),
     chain_mode(Opts) == shadow andalso (catch apply_matches(I, ?CHAIN_LEDGER)),
     Mode =/= off andalso (catch settle_welcomes(I, ledger(Mode))),
@@ -2633,18 +2636,6 @@ warn_unread_desk(I, Opts) ->
                         {desk, hb_opts:get(gas_desk, undefined, Opts)},
                         {pricing, free_until_read}});
         _ -> ok
-    end.
-
-%% @doc The node's current options: they may change after the instance
-%% starts.
-live_opts(Opts) ->
-    case hb_opts:get(http_server, no_server_ref, Opts) of
-        no_server_ref -> Opts;
-        _ ->
-            case catch hb_http_server:get_opts(Opts) of
-                Live when is_map(Live) -> Live;
-                _ -> Opts
-            end
     end.
 
 refresh_desk(I, Desk, Opts) ->
@@ -2915,7 +2906,54 @@ mode(Opts) ->
 ledger(enforce) -> real;
 ledger(_) -> shadow.
 
-instance(Opts) -> lib_gas_ledger:instance(Opts, fun on_tick/2, fun durable/1).
+%% @doc The node's ledger. It runs with the node's own options, whoever
+%% starts it (`node_opts/1'): rc8.3 let a compute worker start it at boot
+%% with the worker's options, and on every node the desk was never read,
+%% prices stayed null and every paid write was refused 503 for hours
+%% (2026-12-08).
+instance(Opts) ->
+    case lib_gas_ledger:running(Opts) of
+        undefined -> lib_gas_ledger:instance(node_opts(Opts), fun on_tick/2, fun durable/1);
+        I -> I
+    end.
+
+%% @doc The node's ledger for a caller that is not the node's request path (a
+%% compute worker, the deliverer: `lib_gas_chain'): the instance if it runs,
+%% else one started with the node's live options, else `undefined' while the
+%% node's options cannot be read yet (its server is not up). Never started on
+%% the caller's own options.
+node_instance(Opts) ->
+    case lib_gas_ledger:running(Opts) of
+        undefined ->
+            case live_node_opts(Opts) of
+                {ok, Node} -> lib_gas_ledger:instance(Node, fun on_tick/2, fun durable/1);
+                error -> undefined
+            end;
+        I -> I
+    end.
+
+%% The node's live options (its HTTP server's node message), else `Opts'.
+node_opts(Opts) ->
+    case live_node_opts(Opts) of
+        {ok, Node} -> Node;
+        error -> Opts
+    end.
+
+%% The node message of this node's HTTP server: the one `Opts' name, else the
+%% one its wallet runs (`hb_http_server' names a server by its wallet's
+%% address), as the server holds it now.
+live_node_opts(Opts) ->
+    Server =
+        case hb_opts:get(http_server, no_server_ref, Opts) of
+            no_server_ref ->
+                catch hb_util:human_id(ar_wallet:to_address(
+                    hb_opts:get(priv_wallet, no_viable_wallet, Opts)));
+            Ref -> Ref
+        end,
+    case catch hb_http_server:get_opts(#{ <<"http-server">> => Server }) of
+        Node when is_map(Node), map_size(Node) > 1 -> {ok, Node#{ <<"http-server">> => Server }};
+        _ -> error
+    end.
 
 %% @doc The rows written to the store: balances and what was spent from them
 %% (spent, grant usage, pool spending, top-ups), matches, and welcome grants.
@@ -5446,18 +5484,108 @@ forwarded_only_as_signed_test() ->
 %% 2026-12-07 23:30: 200 Loan Wolf payouts at startup ended `exhausted',
 %% payer null.)
 chain_survives_compute_before_ledger_start_test() ->
-    Opts = chain_opts(),
-    W = ar_wallet:new(),
-    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
-    [A, B] = [new_id(), new_id()],
-    {{ok, _}, Root} = c_root(Opts, W, A, #{}),
-    ok = lib_gas_ledger:flush(instance(Opts)),
-    ok = lib_gas_ledger:stop(Opts),
-    ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
-    c_compute(Opts, A, 1, Root, 1),
-    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
-    ?assertMatch({{ok, _}, _}, c_hop(Opts, A, 1, <<"1">>, B, #{}, #{})),
-    ?assertEqual(2 * ?PRICE, spent(Opts, W)).
+    with_node(chain_opts(), fun(Opts) ->
+        W = ar_wallet:new(),
+        set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+        [A, B] = [new_id(), new_id()],
+        {{ok, _}, Root} = c_root(Opts, W, A, #{}),
+        ok = lib_gas_ledger:flush(instance(Opts)),
+        ok = lib_gas_ledger:stop(Opts),
+        ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+        c_compute(Opts, A, 1, Root, 1),
+        set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+        ?assertMatch({{ok, _}, _}, c_hop(Opts, A, 1, <<"1">>, B, #{}, #{})),
+        ?assertEqual(2 * ?PRICE, spent(Opts, W))
+    end).
+
+%% @doc The ledger runs with the node's options, whoever starts it: started
+%% at boot by a compute worker, whose options are not the node's (no desk
+%% named here), it still reads the node's desk, and a paid write is taken.
+%% (rc8.3, 2026-12-08: started that way on every node, the desk was never
+%% read, prices stayed null and every paid write was refused 503 for hours.)
+ledger_started_by_a_worker_reads_the_desk_test() ->
+    with_node(chain_opts(), fun(Opts) ->
+        W = ar_wallet:new(),
+        publish_desk(Opts, deposit(Opts, address(W), 1000)),
+        ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+        Worker = maps:with([<<"priv-wallet">>, <<"store">>, <<"gas-node-name">>,
+            <<"gas-chain-mode">>], Opts),
+        ok = lib_gas_chain:computed(new_id(), 1, #{ <<"body">> => #{ <<"n">> => <<"1">> } },
+            false, Worker),
+        I = lib_gas_ledger:running(Opts),
+        ?assertMatch(#{ owner := _ }, I),
+        ok = lib_gas_ledger:tick(I),
+        ?assertNotEqual(undefined, prices_of(I)),
+        ?assertMatch({ok, _}, write(write_req(W, new_id()), Opts))
+    end).
+
+%% @doc A bridge replica computes PUSD in its own stores at boot: its compute
+%% never starts the node's ledger on them. rc8.3 did, on all three nodes: the
+%% ledger loaded none of its rows, never found the desk, and every paid write
+%% was refused 503 (2026-12-08). The node's own request starts it, on the
+%% node's options: the desk is read and a paid write is taken.
+replica_compute_leaves_the_ledger_alone_test() ->
+    with_node(chain_opts(), fun(Opts) ->
+        W = ar_wallet:new(),
+        publish_desk(Opts, deposit(Opts, address(W), 1000)),
+        % As `lib_bridge_replica:execution_opts/3' makes them: the node's
+        % options on the replica's own stores, delivering nothing.
+        Own = [hb_test_utils:test_store(hb_store_lmdb)],
+        Replica = Opts#{ <<"store">> => Own, <<"process-store">> => Own,
+            <<"scheduler-store">> => Own, <<"process-delivery">> => false },
+        ok = lib_gas_chain:computed(new_id(), 1, #{ <<"body">> => #{ <<"n">> => <<"1">> } },
+            true, Replica),
+        ?assertMatch({ok, _}, write(write_req(W, new_id()), Opts)),
+        ?assertNotEqual(undefined, prices_of(lib_gas_ledger:running(Opts)))
+    end).
+
+%% @doc A chain computed before the node can start its ledger (its server not
+%% up yet) waits for it, then keeps its membership: here a minute, and its
+%% next message is drawn from the chain, never ended.
+chain_waits_for_a_late_ledger_test_() ->
+    {timeout, 180, fun() ->
+        with_node(chain_opts(), fun(Opts) ->
+            W = ar_wallet:new(),
+            set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+            [A, B] = [new_id(), new_id()],
+            {{ok, _}, Root} = c_root(Opts, W, A, #{}),
+            ok = lib_gas_ledger:flush(instance(Opts)),
+            ok = lib_gas_ledger:stop(Opts),
+            Server = maps:get(<<"http-server">>, Opts),
+            persistent_term:erase({hb_http_server, node_msg, Server}),
+            spawn(fun() ->
+                timer:sleep(60000),
+                persistent_term:put({hb_http_server, node_msg, Server}, Opts)
+            end),
+            T0 = erlang:monotonic_time(millisecond),
+            c_compute(Opts, A, 1, Root, 1),
+            ?assert(erlang:monotonic_time(millisecond) - T0 >= 55000),
+            ?assertMatch({{ok, _}, _}, c_hop(Opts, A, 1, <<"1">>, B, #{}, #{})),
+            ?assertEqual(2 * ?PRICE, spent(Opts, W))
+        end)
+    end}.
+
+%% Publish a desk state the ledger has not read yet.
+publish_desk(Opts, Accounts) ->
+    Desk = desk_id(Opts),
+    {ok, _} = lib_process_cache:write(Desk, erlang:unique_integer([positive, monotonic]), #{
+        <<"prices">> => hb_json:encode(test_prices(token(Opts), Desk, #{})),
+        <<"accounts">> => hb_json:encode(Accounts),
+        <<"pool">> => hb_json:encode(#{}) }, Opts),
+    ok.
+
+%% Run `Fun' as a node whose HTTP server holds `Opts0' as its node message,
+%% named by its wallet as `hb_http_server' names it.
+with_node(Opts0, Fun) ->
+    Server = hb_util:human_id(ar_wallet:to_address(
+        hb_opts:get(priv_wallet, no_viable_wallet, Opts0))),
+    Opts = Opts0#{ <<"http-server">> => Server },
+    persistent_term:put({hb_http_server, node_msg, Server}, Opts),
+    try Fun(Opts)
+    after
+        persistent_term:erase({hb_http_server, node_msg, Server}),
+        catch lib_gas_ledger:stop(Opts)
+    end.
 
 %% @doc Releasing a chain reads that chain's rows, not every chain's: fifty
 %% releases with 300,000 other rows in flight cost what they cost with none,

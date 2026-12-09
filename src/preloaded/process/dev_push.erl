@@ -2098,14 +2098,24 @@ assigned_slot_is_computed_after_restart_test_() ->
 %% the gas ledger starts it (`lib_gas_chain'), from a package that is not the
 %% ledger's own, where `gas-ledger@1.0' is reached as the node loads it.
 chain_hooks_start_the_gas_ledger_test() ->
+    Wallet = ar_wallet:new(),
+    Server = hb_util:human_id(ar_wallet:to_address(Wallet)),
     Opts = #{ <<"gas-chain-mode">> => <<"enforce">>, <<"gas-mode">> => <<"enforce">>,
         <<"gas-node-name">> => hb_util:human_id(crypto:strong_rand_bytes(32)),
-        <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => ar_wallet:new() },
-    ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
-    ok = lib_gas_chain:computed(hb_util:human_id(crypto:strong_rand_bytes(32)), 1,
-        #{ <<"body">> => #{ <<"n">> => <<"1">> } }, false, Opts),
-    ?assertMatch(#{ owner := _ }, lib_gas_ledger:running(Opts)),
-    ok = lib_gas_ledger:stop(Opts).
+        <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => Wallet,
+        <<"http-server">> => Server },
+    % The node's server holds its options; the worker's are not the node's.
+    persistent_term:put({hb_http_server, node_msg, Server}, Opts),
+    try
+        ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+        ok = lib_gas_chain:computed(hb_util:human_id(crypto:strong_rand_bytes(32)), 1,
+            #{ <<"body">> => #{ <<"n">> => <<"1">> } }, false,
+            maps:with([<<"priv-wallet">>, <<"store">>, <<"gas-node-name">>, <<"gas-chain-mode">>], Opts)),
+        ?assertMatch(#{ owner := _ }, lib_gas_ledger:running(Opts)),
+        ok = lib_gas_ledger:stop(Opts)
+    after
+        persistent_term:erase({hb_http_server, node_msg, Server})
+    end.
 
 %%% A push never replays its process.
 
