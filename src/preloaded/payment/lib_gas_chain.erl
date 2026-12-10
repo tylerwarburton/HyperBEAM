@@ -53,6 +53,10 @@
 %% ledger, at boot, before it goes on without one (`instance/1').
 -define(LEDGER_WAIT_MS, 600000).
 -define(SWEEP_MS, 30000).
+%% The most rows of one kind a sweep visits; one with more to visit runs again
+%% at the next tick, from where it stopped (`sweep/2').
+-define(SWEEP_BATCH, 5000).
+-define(SWEEP_CONT_MS, 600000).
 -define(RECENT, 1000).
 %% A membership row whose chain is gone is kept this long for its slot's
 %% remaining entries (`slot_entry/4' removes it as soon as they are done):
@@ -372,46 +376,70 @@ node_instance(Ledger, Opts, Deadline) ->
 %% chains that are gone that the deliverer never finished, at most once per
 %% `?SWEEP_MS' (the ledger owner's tick); and once per `?PRUNE_MS' the
 %% estimates of `(process, Action)'s no longer used (`prune/3').
+%%
+%% Each kind of row is visited `?SWEEP_BATCH' at a time, from where the last
+%% sweep stopped, and a sweep that stopped short runs again at the next tick:
+%% every sweep finishes well inside the tick's deadline. One that read every
+%% row at once was killed at the deadline on every tick on Paralith
+%% (2026-12-10: 3.35M chains in flight), so nothing idle was ever parked or
+%% released, and the rows only grew.
 sweep(I, Opts) ->
-    case mode(Opts) =/= off andalso
-            lib_gas_ledger:cache_insert_new(I, chain_sweep, true, ?SWEEP_MS) of
+    Due =
+        mode(Opts) =/= off andalso
+            (lib_gas_ledger:cache_get(I, chain_sweep_more) == {ok, true} orelse
+                lib_gas_ledger:cache_insert_new(I, chain_sweep, true, ?SWEEP_MS)),
+    case Due of
         true ->
             L = ledger(Opts),
             Now = now_ms(),
-            Idle = lib_gas_ledger:select(I,
-                [{{{L, <<"cseen">>, '$1'}, '$2'}, [{'<', '$2', Now - ?IDLE_MS}], ['$1']}]),
-            lists:foreach(fun(CId) -> idle(I, L, CId) end, Idle),
+            Idle =
+                visit(I, idle,
+                    [{{{L, <<"cseen">>, '$1'}, '$2'}, [{'<', '$2', Now - ?IDLE_MS}], ['$1']}],
+                    fun(CId) -> idle(I, L, CId) end),
             % A parked chain nothing has touched since for as long as its
             % membership rows are kept: what of it was in flight is lost.
-            Lost = lib_gas_ledger:select(I,
-                [{{{L, <<"cpark">>, '$1'}, '$2'}, [{'<', '$2', Now - ?MEMBER_MS}], ['$1']}]),
-            [
-                release(I, L, CId, idle)
-            ||
-                CId <- Lost,
-                lib_gas_ledger:get(I, {L, <<"cseen">>, CId}, undefined) == undefined
-            ],
-            % One select per kind: each reads only its own rows.
+            Lost =
+                visit(I, lost,
+                    [{{{L, <<"cpark">>, '$1'}, '$2'}, [{'<', '$2', Now - ?MEMBER_MS}], ['$1']}],
+                    fun(CId) ->
+                        lib_gas_ledger:get(I, {L, <<"cseen">>, CId}, undefined) == undefined
+                            andalso release(I, L, CId, idle)
+                    end),
+            Stale =
+                fun({Key, Member}) ->
+                    stale_member(I, L, Key, Member, Now) andalso lib_gas_ledger:remove(I, Key)
+                end,
+            % One kind at a time: each reads only its own rows.
             Members =
-                lists:append([
-                    lib_gas_ledger:select(I, [{{{L, T, '_', '_'}, '_'}, [], ['$_']}])
-                ||
-                    T <- ?MEMBERSHIP
-                ] ++ [
-                    lib_gas_ledger:select(I, [{{{L, T, '_', '_', '_'}, '_'}, [], ['$_']}])
-                ||
-                    T <- [?SENT, ?ANSWERED, ?SENT_HOP, ?ANSWERED_HOP]
-                ]),
-            [
-                lib_gas_ledger:remove(I, Key)
-            ||
-                {Key, Member} <- Members,
-                stale_member(I, L, Key, Member, Now)
-            ],
+                [visit(I, {member, T}, [{{{L, T, '_', '_'}, '_'}, [], ['$_']}], Stale)
+                    || T <- ?MEMBERSHIP] ++
+                [visit(I, {member, T}, [{{{L, T, '_', '_', '_'}, '_'}, [], ['$_']}], Stale)
+                    || T <- [?SENT, ?ANSWERED, ?SENT_HOP, ?ANSWERED_HOP]],
+            More = lists:member(more, [Idle, Lost | Members]),
+            lib_gas_ledger:cache_put(I, chain_sweep_more, More, ?SWEEP_CONT_MS),
             lib_gas_ledger:cache_insert_new(I, chain_prune, true, ?PRUNE_MS)
                 andalso prune(I, L, Now),
             ok;
         false -> ok
+    end.
+
+%% Apply `Fun' to the next `?SWEEP_BATCH' rows `Spec' selects, from where the
+%% last visit of `Kind' stopped: `more' if there are more, else `done'.
+visit(I, Kind, Spec, Fun) ->
+    Start =
+        case lib_gas_ledger:cache_get(I, {chain_sweep, Kind}) of
+            {ok, Cont} -> {continue, Cont};
+            _ -> Spec
+        end,
+    {Rows, Next} = lib_gas_ledger:select(I, Start, ?SWEEP_BATCH),
+    lists:foreach(Fun, Rows),
+    case Next of
+        done ->
+            lib_gas_ledger:cache_delete(I, {chain_sweep, Kind}),
+            done;
+        Cont2 ->
+            lib_gas_ledger:cache_put(I, {chain_sweep, Kind}, Cont2, ?SWEEP_CONT_MS),
+            more
     end.
 
 %% A membership row is kept while its chain is, and for `?MEMBER_MS' after;

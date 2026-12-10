@@ -39,7 +39,7 @@
 -module(lib_gas_ledger).
 -export([instance/3, running/1, stop/1, flush/1, tick/1]).
 -export([add_upto/4, take/4, add/3, get/3, sub/3, insert_new/2, put/3]).
--export([delete/2, take_row/2, remove/2, select/2, bump/3]).
+-export([delete/2, take_row/2, remove/2, select/2, select/3, bump/3]).
 -export([desk_get/3, desk_replace/2, usage_add/5]).
 -export([cache_get/2, cache_put/3, cache_put/4, cache_insert_new/4, cache_delete/2]).
 -include("include/hb.hrl").
@@ -56,6 +56,8 @@
 -define(USAGE_HOURS, 25).
 %% The most rows written to the store in one batch.
 -define(FLUSH_BATCH, 5000).
+%% The rows listed at a time when the instance starts (`load/2').
+-define(LOAD_PAGE, 10000).
 
 %%% Instances
 
@@ -274,7 +276,82 @@ stop(Opts) ->
 %% forget every balance and grant, and fail open. A row that cannot be read
 %% back (an atom this build has never seen, a broken value) is set aside with
 %% a warning, never the reason the ledger does not start.
-load(#{ rows := Rows, store := Store, prefix := Prefix, durable := Durable }, Opts) ->
+%%
+%% The rows are where the flush writes them, the store's LMDB, and are read
+%% from there with the NIF's cursor, a page of names at a time, and one `get'
+%% each: every gas-gated request (every write's schedule hook, every deliverer,
+%% `/prices') waits for the instance to start, and reading 20M rows one
+%% `hb_store:read' at a time, through the whole store chain, kept Paralith
+%% from admitting a write for 18 minutes after every restart (2026-12-10,
+%% 3.35M chains in flight).
+load(I = #{ store := Store, prefix := Prefix }, Opts) ->
+    case lmdb_db(Store) of
+        {ok, DB} -> load_pages(I, DB, <<Prefix/binary, "/">>, none, 0);
+        none -> load_each(I, Opts)
+    end.
+
+%% The LMDB environment the rows are written to (`store_delete/2' deletes
+%% from the same one), if the store has one.
+lmdb_db(Store) ->
+    Stores = hb_store:normalize_stores(case Store of L when is_list(L) -> L; M -> [M] end),
+    case [S || S = #{ <<"store-module">> := hb_store_lmdb } <- Stores,
+            maps:get(<<"read-only">>, S, false) =/= true] of
+        [S | _] ->
+            case catch hb_store:find(S) of
+                #{ <<"db">> := DB } -> {ok, DB};
+                _ -> none
+            end;
+        [] -> none
+    end.
+
+load_pages(I, DB, Child, From, N) ->
+    Options = [{limit, ?LOAD_PAGE} | [{from, From} || From =/= none]],
+    case elmdb:list(DB, Child, Options) of
+        {ok, Names0} ->
+            % `from' is inclusive: the page begins with the last name read.
+            Names =
+                case {From, Names0} of
+                    {F, [F | Rest]} -> Rest;
+                    _ -> Names0
+                end,
+            N2 =
+                lists:foldl(
+                    fun(Name, Acc) ->
+                        Path = <<Child/binary, Name/binary>>,
+                        load_row(I, Path, elmdb:get(DB, Path), Acc)
+                    end,
+                    N,
+                    Names
+                ),
+            case Names of
+                [] -> N2;
+                _ -> load_pages(I, DB, Child, lists:last(Names), N2)
+            end;
+        {error, not_found} -> N;
+        not_found -> N;
+        Error -> erlang:error({gas_ledger_rows_unlisted, Error})
+    end.
+
+load_row(#{ rows := Rows, durable := Durable }, Path, Read, N) ->
+    case Read of
+        {ok, Bin} when is_binary(Bin) ->
+            case catch binary_to_term(Bin, [safe]) of
+                Row when is_tuple(Row), tuple_size(Row) == 2 ->
+                    case Durable(element(1, Row)) of
+                        true ->
+                            ets:insert(Rows, Row),
+                            N + 1;
+                        false -> N
+                    end;
+                _ ->
+                    ?event(warning, {gas_ledger_row_set_aside, {path, Path}}),
+                    N
+            end;
+        _ -> N
+    end.
+
+%% A store with no LMDB (a test store): one read per row.
+load_each(I = #{ store := Store, prefix := Prefix }, Opts) ->
     Children =
         case hb_store:list(Store, Prefix, Opts) of
             {ok, C} -> C;
@@ -285,22 +362,7 @@ load(#{ rows := Rows, store := Store, prefix := Prefix, durable := Durable }, Op
     lists:foldl(
         fun(Child, N) ->
             Path = <<Prefix/binary, "/", Child/binary>>,
-            case hb_store:read(Store, Path, Opts) of
-                {ok, Bin} when is_binary(Bin) ->
-                    case catch binary_to_term(Bin, [safe]) of
-                        Row when is_tuple(Row), tuple_size(Row) == 2 ->
-                            case Durable(element(1, Row)) of
-                                true ->
-                                    ets:insert(Rows, Row),
-                                    N + 1;
-                                false -> N
-                            end;
-                        _ ->
-                            ?event(warning, {gas_ledger_row_set_aside, {path, Path}}),
-                            N
-                    end;
-                _ -> N
-            end
+            load_row(I, Path, hb_store:read(Store, Path, Opts), N)
         end,
         0,
         Children
@@ -494,6 +556,19 @@ bump(I = #{ rows := Rows }, Key, Amount) ->
 %% the key's ledger and kind reads only those rows; one that leaves them
 %% unbound reads the whole table.
 select(#{ rows := Rows }, Spec) -> ets:select(Rows, Spec).
+
+%% @doc At most `Limit' rows of `Spec' from the start, or the next page of a
+%% previous one (`{continue, Cont}'): `{Matches, Next}' with `Next' the
+%% continuation, or `done'. A sweep that pages through the rows a tick at a
+%% time never reads them all at once (`lib_gas_chain:sweep/2').
+select(_I, {continue, Cont}, _Limit) ->
+    page(ets:select(Cont));
+select(#{ rows := Rows }, Spec, Limit) when is_integer(Limit) ->
+    page(ets:select(Rows, Spec, Limit)).
+
+page('$end_of_table') -> {[], done};
+page({Matches, '$end_of_table'}) -> {Matches, done};
+page({Matches, Cont}) -> {Matches, Cont}.
 
 %% Mark a durable row for the next flush.
 mark(#{ dirty := Dirty, durable := Durable }, Key) ->

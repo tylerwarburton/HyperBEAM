@@ -85,6 +85,8 @@
 %%% uncompressed archive item; windows persisted in it still post and confirm.
 -module(dev_scheduler_uploader).
 -device_libraries([lib_process_cache]).
+%% How long boot catch-up waits for the node's gas ledger (`resume/1').
+-define(LEDGER_WAIT_MS, 600000).
 -export([start/2, start/4, cursor/2, posted/2, allowed/2, mode/2, list_option/2]).
 -export([origin/2, mark/2, wake/2, sweep/1]).
 -export([archive_bundle/2, prepare_window/6, status/0, paid_by/1]).
@@ -226,7 +228,39 @@ sweep(Opts) ->
 %% computed and its outbox pushed with nobody reading the process. A node
 %% killed between an assignment and its compute left the slot, and every
 %% cross-node chain behind it, waiting for a reader. How many were told.
+%%
+%% It starts once the node's gas ledger is up (`ledger_up/1'): catch-up work
+%% runs behind the requests the node serves, never ahead of the ledger every
+%% write and delivery waits on (Paralith, 2026-12-10: no write admitted for
+%% 18 minutes after each restart).
 resume(Opts) ->
+    ledger_up(Opts),
+    resume_behind(Opts).
+
+%% Wait, as long as `?LEDGER_WAIT_MS', for the node's gas ledger to run, when
+%% the node runs chains. The ledger is found as the node loads it.
+ledger_up(Opts) ->
+    case hb_opts:get(gas_chain_mode, <<"off">>, Opts) of
+        Off when Off == <<"off">>; Off == off -> ok;
+        _ ->
+            case catch hb_device_load:reference(<<"gas-ledger@1.0">>, Opts) of
+                {ok, Ledger} when is_atom(Ledger) ->
+                    ledger_up(Ledger, Opts, erlang:monotonic_time(millisecond) + ?LEDGER_WAIT_MS);
+                _ -> ok
+            end
+    end.
+
+ledger_up(Ledger, Opts, Deadline) ->
+    case catch Ledger:node_instance(Opts) of
+        I when is_map(I) -> ok;
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(1000), ledger_up(Ledger, Opts, Deadline);
+                false -> ok
+            end
+    end.
+
+resume_behind(Opts) ->
     Scheduled =
         case hb_store:list(store(Opts),
                 hb_path:to_binary([<<"~scheduler@1.0">>, <<"assignments">>]), Opts) of

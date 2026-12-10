@@ -85,6 +85,9 @@
 %% The deliverer's longest backoff (`lib_process_delivery').
 -define(MAX_RETRY_AFTER_MS, 600000).
 -define(PROGRESS, dev_scheduler_follower_progress).
+%% How far past its index a follower's replica verifies: well inside what the
+%% cold tier keeps of a process locally (`hot-slots-floor', 2,000 slots).
+-define(AHEAD_SLOTS, 1000).
 %% A listing of the archive asks only for windows mined at most this many
 %% blocks below the highest it holds (about 100 minutes), so a late-indexed
 %% item still shows; every `?FULL_LISTING_EVERY'-th listing is whole.
@@ -363,8 +366,18 @@ ensure_progress_table() ->
 %% One pass: bring the replica forward, then index every slot that is
 %% verified, archived deep enough and whose inputs we re-admit.
 pass(F = #{ p := P, url := Url, dir := Dir, opts := Opts, indexed := Indexed }) ->
-    R = lib_bridge_replica:forward(
-        lib_bridge_replica:load(P, Url, Opts, Dir, keep)),
+    R0 = lib_bridge_replica:load(P, Url, Opts, Dir, keep),
+    % Verify further only while the replica is not far ahead of the index:
+    % what it verified and the follower has not indexed must still be held
+    % locally when the follower comes to it, and the cold tier keeps only
+    % each process's newest slots (WIN, 2026-12-10: a follower stopped for
+    % three days at 188,593 while its replica verified on to 208,123, and
+    % the slots it needed next were pruned).
+    R =
+        case maps:get(slot, R0, -1) - Indexed < ?AHEAD_SLOTS of
+            true -> lib_bridge_replica:forward(R0);
+            false -> R0
+        end,
     case R of
         #{ slot := Top } when Top > Indexed ->
             F2 = prune(index(Indexed + 1, Top, R, with_windows(F, now_ms()))),
@@ -391,14 +404,34 @@ index(From, Top, R, F) ->
         none -> index(Last + 1, Top, R, F2);
         not_yet -> F2;
         {fork, N, Archived, A} -> freeze(F2, N, Archived, A);
-        {refused, N, Why} -> stop(F2, N, Why)
+        {refused, N, Why} -> stop(F2, N, Why);
+        {gone, N} -> reverify(F2, R, N)
     end.
+
+%% A slot the follower must index is no longer held by its replica (shipped
+%% to the cold tier and pruned locally, and not readable back): verify the
+%% sender's schedule again, from the scheduler that serves it, as on first
+%% follow. What was indexed stays indexed, and the computed states stay; the
+%% next pass verifies from slot 0 and indexes on from where the index stands.
+%% Every pass failed on that slot for ever otherwise, and every push of the
+%% sender waited 503 (WIN, YAP and a PUSD lane on Paralith, 2026-12-10).
+reverify(F = #{ p := P, indexed := Indexed }, #{ verified := Verified, cursor := Cursor }, N) ->
+    ?event(warning, {foreign_follower_reverifies, {process, P}, {slot, N}, {indexed, Indexed}}),
+    ok = hb_store:reset([Verified]),
+    _ = file:delete(Cursor),
+    F;
+reverify(F, _R, _N) -> F.
 
 %% `{Ready, Halt}': the slots from the first of `Slots' on that may be
 %% indexed, newest first, each with the entries its input took, and why the
 %% run stopped (`none' when every slot passed).
 judge([], _R, _F, Ready) -> {Ready, none};
 judge([N | Rest], R = #{ opts := ROpts, slot := Top }, F = #{ p := P, opts := Opts }, Ready) ->
+    try judge_slot(N, Rest, R, F, Ready, Top, P, ROpts, Opts)
+    catch throw:{gone, S} -> {Ready, {gone, S}}
+    end.
+
+judge_slot(N, Rest, R, F, Ready, Top, P, ROpts, Opts) ->
     A = replica_assignment(P, N, ROpts),
     IdAt =
         fun(S) when S =:= N -> hb_message:id(A, signed, ROpts);
@@ -417,9 +450,13 @@ judge([N | Rest], R = #{ opts := ROpts, slot := Top }, F = #{ p := P, opts := Op
             end
     end.
 
+%% A verified slot of the replica; `{gone, N}' is thrown when the replica no
+%% longer holds it (`reverify/3').
 replica_assignment(P, N, ROpts) ->
-    {ok, A} = hb_cache:read(lib_bridge_replica:slot_path(P, N, none), ROpts),
-    hb_cache:ensure_all_loaded(A, ROpts).
+    case hb_cache:read(lib_bridge_replica:slot_path(P, N, none), ROpts) of
+        {ok, A} -> hb_cache:ensure_all_loaded(A, ROpts);
+        _ -> throw({gone, N})
+    end.
 
 index_batch([], _R, F) -> F;
 index_batch(Ready, #{ proc := Proc, opts := ROpts }, F = #{ p := P, opts := Opts }) ->
@@ -1009,6 +1046,31 @@ stamped_push_is_the_verified_entry_test() ->
         Check(Deliver(Entry#{ <<"quantity">> => <<"6">> }, <<"1050">>))),
     ?assertEqual({refused, 403, <<"message is not the verified entry">>},
         Check(Deliver(Entry#{ <<"extra">> => <<"x">> }, <<"1050">>))).
+
+%% A slot the follower must index that its replica no longer holds (pruned to
+%% the cold tier and not readable back) is verified again from the sender's
+%% schedule: the replica's verified store and cursor are dropped, the index
+%% stays where it was, and the follower carries on (never stopped, never a
+%% failed pass for ever, as WIN, YAP and a PUSD lane on Paralith did,
+%% 2026-12-10). Reading windows never rests on one gateway
+%% (`gateway_failover_test_'): a refusing one hands the read to the next.
+gone_slot_is_verified_again_test() ->
+    Verified = hb_test_utils:test_store(hb_store_lmdb),
+    ok = hb_store:start([Verified]),
+    Dir = <<"cache-mainnet/test-follower-", (hb_util:human_id(crypto:strong_rand_bytes(8)))/binary>>,
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Cursor = <<Dir/binary, "/", P/binary, ".cursor.json">>,
+    ok = filelib:ensure_dir(binary_to_list(Cursor)),
+    ok = file:write_file(Cursor, <<"{\"layout\":2,\"slot\":9,\"computed\":-1}">>),
+    ok = hb_store:write(Verified, #{ <<"kept">> => <<"1">> }, #{}),
+    R = #{ opts => #{ <<"store">> => [Verified] }, slot => 9, verified => Verified,
+        cursor => Cursor, proc => #{} },
+    F = (archive_state([]))#{ p => P, indexed => 4, opts => #{} },
+    F2 = index(5, 9, R, F),
+    ?assertNot(maps:get(stopped, F2, false)),
+    ?assertEqual(4, maps:get(indexed, F2)),
+    ?assertEqual({error, enoent}, file:read_file(Cursor)),
+    ?assertNotEqual({ok, <<"1">>}, hb_store:read(Verified, <<"kept">>, #{})).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->

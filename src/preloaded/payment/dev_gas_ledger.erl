@@ -1577,6 +1577,13 @@ chain_estimate(Process, Req, Opts) ->
 %% released chains (newest first; `payer' or `process' filters them), and per
 %% `(process, Action)': chains, their mean and largest cost, the estimate in
 %% force, and how many ran past their hold or ended.
+chains(_Base, #{ <<"in-flight">> := <<"process">> }, Opts) ->
+    % `?in-flight=process': the chains in flight, by the process each began
+    % at, the most first: how many, how many parked, and what they still
+    % hold from their payers. A walk of every chain, so it is answered from
+    % a copy at most `?INFLIGHT_CACHE_MS' old, and one caller walks at a time.
+    I = instance(Opts),
+    json(in_flight_by_process(I, chain_ledger(Opts)));
 chains(_Base, Req, Opts) ->
     I = instance(Opts),
     L = chain_ledger(Opts),
@@ -1606,6 +1613,71 @@ chains(_Base, Req, Opts) ->
     }).
 
 %% Most chains first.
+-define(INFLIGHT_CACHE_MS, 300000).
+-define(INFLIGHT_TOP, 30).
+
+in_flight_by_process(I, L) ->
+    Now = now_ms(),
+    case lib_gas_ledger:cache_get(I, inflight_by_process) of
+        {ok, {At, View}} when Now - At < ?INFLIGHT_CACHE_MS -> View;
+        Cached ->
+            case lib_gas_ledger:cache_insert_new(I, inflight_walk, true, 120000) of
+                false ->
+                    case Cached of
+                        {ok, {_, Last}} -> Last;
+                        _ -> #{ <<"walking">> => true }
+                    end;
+                true ->
+                    View = walk_in_flight(I, L, Now),
+                    lib_gas_ledger:cache_put(I, inflight_by_process, {Now, View}),
+                    lib_gas_ledger:cache_delete(I, inflight_walk),
+                    View
+            end
+    end.
+
+walk_in_flight(I, L, Now) ->
+    Spec = [{{{L, <<"chain">>, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}],
+    Acc = walk_chains(I, L, Spec, #{}),
+    Rows =
+        lists:sublist(
+            lists:reverse(lists:keysort(2,
+                [{P, N, Parked, Held} || {P, {N, Parked, Held}} <- maps:to_list(Acc)])),
+            ?INFLIGHT_TOP),
+    #{
+        <<"at">> => Now,
+        <<"chains">> => lists:sum([N || {N, _, _} <- maps:values(Acc)]),
+        <<"held">> => lists:sum([H || {_, _, H} <- maps:values(Acc)]),
+        <<"processes">> =>
+            [#{ <<"process">> => P, <<"chains">> => N, <<"parked">> => Parked, <<"held">> => Held }
+                || {P, N, Parked, Held} <- Rows]
+    }.
+
+walk_chains(I, L, Start, Acc) ->
+    {Rows, Next} = lib_gas_ledger:select(I, Start, 10000),
+    Acc2 =
+        lists:foldl(
+            fun({CId, Info}, A) ->
+                P = maps:get(<<"display">>, Info, maps:get(<<"process">>, Info, null)),
+                Parked = lib_gas_ledger:get(I, {L, <<"cpark">>, CId}, undefined) =/= undefined,
+                Held =
+                    case maps:get(<<"reserved">>, Info, false) of
+                        true ->
+                            case lib_gas_ledger:get(I, {L, <<"cleft">>, CId}, 0) of
+                                H when is_integer(H) -> H;
+                                _ -> 0
+                            end;
+                        _ -> 0
+                    end,
+                {N0, K0, H0} = maps:get(P, A, {0, 0, 0}),
+                A#{ P => {N0 + 1, K0 + (case Parked of true -> 1; false -> 0 end), H0 + Held} }
+            end,
+            Acc,
+            Rows),
+    case Next of
+        done -> Acc2;
+        Cont -> walk_chains(I, L, {continue, Cont}, Acc2)
+    end.
+
 rollup(I, L) ->
     Keys = lib_gas_ledger:select(I, [{{{L, <<"acc">>, '$1', '$2', <<"chains">>}, '_'}, [], [{{'$1', '$2'}}]}]),
     Rows = [rollup_row(I, L, P, A) || {P, A} <- Keys],
@@ -6075,6 +6147,65 @@ chain_answers_per_hop_test() ->
     ?assertMatch({{ok, _}, _}, c_root(Home, FarKey, Vault, Old)),
     ?assertMatch({{error, #{ <<"status">> := 402 }}, _}, c_root(Home, FarKey, Vault, Old)),
     ?assertEqual(0, spent(Home, FarKey)).
+
+%% @doc A sweep visits each kind of row a batch at a time, from where it last
+%% stopped, and runs again at the next tick until it has seen them all, so it
+%% always finishes inside the tick's deadline: one that read every row at once
+%% was killed on every tick on Paralith (2026-12-10, 3.35M chains in flight),
+%% and nothing idle was ever parked or released. Here 12,000 idle chains with
+%% a message in flight are parked over three sweeps, and a day later released
+%% over three more, their holds back with their payers. The view of chains in
+%% flight by process counts them.
+chain_sweep_is_bounded_test_() ->
+    {timeout, 300, fun chain_sweep_is_bounded/0}.
+chain_sweep_is_bounded() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 1000000), #{}),
+    Acc = key(address(W)),
+    P = new_id(),
+    N = 12000,
+    Ago = fun(Ms) -> erlang:system_time(millisecond) - Ms end,
+    CIds = [9000000000000000 + K || K <- lists:seq(1, N)],
+    [
+        begin
+            lib_gas_ledger:put(I, {real, <<"chain">>, CId}, #{ <<"payer">> => address(W), <<"account">> => Acc,
+                <<"process">> => key(P), <<"display">> => P, <<"action">> => <<"Go">>, <<"estimate">> => 50,
+                <<"limit">> => 100, <<"reserved">> => true, <<"orphan">> => false, <<"class">> => <<"write">>,
+                <<"capped">> => false, <<"unsigned">> => false, <<"origin">> => null, <<"origin-slot">> => null,
+                <<"origin-key">> => null, <<"started">> => Ago(700000), <<"ended">> => null, <<"ended-at">> => null }),
+            lib_gas_ledger:put(I, {real, <<"cleft">>, CId}, 50),
+            lib_gas_ledger:put(I, {real, <<"cdrawn">>, CId}, 50),
+            lib_gas_ledger:put(I, {real, <<"cfly">>, CId}, 1),
+            lib_gas_ledger:put(I, {real, <<"cseen">>, CId}, Ago(600001))
+        end
+    ||
+        CId <- CIds
+    ],
+    lib_gas_ledger:add(I, {real, <<"held">>, Acc}, 50 * N),
+    {ok, #{ <<"body">> := View }} = chains(#{}, #{ <<"in-flight">> => <<"process">> }, Opts),
+    ?assertMatch(#{ <<"chains">> := N, <<"held">> := 600000,
+        <<"processes">> := [#{ <<"process">> := P, <<"chains">> := N, <<"parked">> := 0 }] },
+        hb_json:decode(View)),
+    Sweep =
+        fun() ->
+            lib_gas_ledger:cache_delete(I, chain_sweep),
+            T0 = erlang:monotonic_time(millisecond),
+            lib_gas_chain:sweep(I, Opts),
+            erlang:monotonic_time(millisecond) - T0
+        end,
+    Parked = fun() -> length(lib_gas_ledger:select(I, [{{{real, <<"cpark">>, '_'}, '_'}, [], [true]}])) end,
+    Times1 = [Sweep() || _ <- lists:seq(1, 3)],
+    ?assertEqual(N, Parked()),
+    ?assertEqual(0, held(Opts, W)),
+    % A day later, parked and untouched: released.
+    [lib_gas_ledger:put(I, {real, <<"cpark">>, CId}, Ago(86400001)) || CId <- CIds],
+    Times2 = [Sweep() || _ <- lists:seq(1, 3)],
+    ?assertEqual(0, length(lib_gas_ledger:select(I, [{{{real, <<"chain">>, '_'}, '_'}, [], [true]}]))),
+    ?assertEqual(0, Parked()),
+    % Every sweep stayed far inside the tick's deadline.
+    ?assert(lists:max(Times1 ++ Times2) < 20000).
 
 %% @doc A push that arrived with no signed units (from a node that signs none,
 %% an older build) runs here on its hold, but nothing it sends may leave this
