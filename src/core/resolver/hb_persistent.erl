@@ -12,6 +12,7 @@
 -export([start_monitor/0, start_monitor/1, stop_monitor/1]).
 -export([find_or_register/3, unregister_notify/4, await/4, await/5, notify/4]).
 -export([group/3, start_worker/3, start_worker/2, forward_work/2, forward_work/3]).
+-export([outside_worker/1]).
 
 %% How many times `find_or_register/3' retries a lost registration race.
 -define(REGISTER_ATTEMPTS, 8).
@@ -215,16 +216,16 @@ await(Worker, Base, Req, Opts) ->
 %% `receive' sits in its mailbox while the caller waits.
 await(Worker, GroupName, Base, Req, Opts) ->
     % Get the device's await function, if it exists.
-    AwaitFun =
-        hb_maps:get(
-            await,
-            hb_device:device_info(Base, Opts),
-            fun default_await/5,
-			Opts
-        ),
+    Info = hb_device:device_info(Base, Opts),
+    AwaitFun = hb_maps:get(await, Info, fun default_await/5, Opts),
     % set monitor to a worker, so we know if it exits
     Ref = erlang:monitor(process, Worker),
-    Worker ! {resolve, self(), GroupName, Req, Opts},
+    % A device whose await function sends its own request (`await_sends')
+    % decides what goes to the worker; every other gets the whole request.
+    case hb_maps:get(await_sends, Info, false, Opts) of
+        true -> ok;
+        _ -> Worker ! {resolve, self(), GroupName, Req, Opts}
+    end,
     Res =
         case find_execution(GroupName, Opts) of
             {ok, Worker} -> AwaitFun(Worker, GroupName, Base, Req, Opts);
@@ -290,7 +291,12 @@ forward_work(NewPID, GroupName, Opts) ->
             receive
                 Req = {resolve, _, G, _, _}
                         when GroupName =:= '_' orelse G =:= GroupName ->
-                    [Req | Gather()]
+                    [Req | Gather()];
+                Need = {need, G}
+                        when GroupName =:= '_' orelse G =:= GroupName ->
+                    % A waiter's wakeup (`dev_process_worker'): it belongs
+                    % to the worker, never to this process's mailbox.
+                    [Need | Gather()]
             after 0 -> []
             end
         end,
@@ -317,6 +323,20 @@ send_response(Listener, GroupName, Req, Res) ->
         }
     ),
     Listener ! {resolved, self(), GroupName, Req, Res}.
+
+%% @doc The options for work a worker starts on behalf of ANOTHER process: a
+%% delivery it makes, the scheduler server that delivery starts, and that
+%% server's follower. `start_worker' sets `is-worker' and `allow-infinite' in
+%% a worker's options and the process worker turns `process-workers' and
+%% caching off (`dev_process_worker:server_opts/1'). Inherited by another
+%% process they say "you are a worker and workers are off", so its computes
+%% never reach its own worker and run inline from the newest snapshot: an
+%% order-book vault reached through its pairs' deliveries executed 74 slots
+%% for every slot it advanced. Each of those keys goes back to the node's.
+outside_worker(Opts) ->
+    Keys = [<<"is-worker">>, <<"allow-infinite">>, <<"process-workers">>, <<"cache-control">>],
+    Node = hb_http_server:get_opts(Opts),
+    maps:merge(maps:without(Keys, Opts), maps:with(Keys, Node)).
 
 %% @doc Start a worker process that will keep a message in memory for
 %% future executions.
@@ -432,11 +452,11 @@ default_worker(GroupName, Base, Opts) ->
     end.
 
 %% @doc Create a group name from a base and a request. If both have commitments
-%% and contain no signed message, the group name is `BaseID/ReqID': the path at
-%% which the cache links their result. `hb_ao' commits the base and the request
-%% before it groups them, so their IDs are read from those commitments.
-%% Otherwise, the group name is the SHA-256 of the base and the request without
-%% `priv', as an integer.
+%% and contain no signed message, the group is `BaseID/ReqID', followed by the
+%% hash of their private elements when they have any: the path at which the
+%% cache links their result. `hb_ao' commits the base and the request before it
+%% groups them, so their IDs are read from those commitments. Otherwise, the
+%% group is the SHA-256 of the base and the request as they are, as an integer.
 default_grouper(Base, Req, Opts) ->
     %?event({calculating_default_group_name, {base, Base}, {req, Req}}),
     case hb_opts:get(await_inprogress, true, Opts) of
@@ -448,22 +468,34 @@ default_grouper(Base, Req, Opts) ->
                     <<
                         (hb_message:id(Base, all, Opts))/binary,
                         "/",
-                        (hb_message:id(Req, all, Opts))/binary
+                        (hb_message:id(Req, all, Opts))/binary,
+                        (priv_hash(Base, Req, Opts))/binary
                     >>;
                 false ->
                     binary:decode_unsigned(
                         hb_crypto:sha256(
                             term_to_binary(
-                                {
-                                    hb_maps:without([<<"priv">>], Base, Opts),
-                                    hb_maps:without([<<"priv">>], Req, Opts)
-                                },
+                                {Base, Req},
                                 [deterministic]
                             )
                         )
                     )
             end;
         _ -> ungrouped_exec
+    end.
+
+%% @doc Hash the private elements of a base and a request, so that two requests
+%% that differ only in their private parts do not share one computation. A base
+%% and a request without private elements add nothing to the group.
+priv_hash(Base, Req, _Opts) ->
+    Priv = {hb_private:from_message(Base), hb_private:from_message(Req)},
+    case Priv of
+        {BasePriv, ReqPriv} when map_size(BasePriv) =:= 0,
+                map_size(ReqPriv) =:= 0 ->
+            <<>>;
+        _ ->
+            <<"/", (hb_util:human_id(hb_crypto:sha256(
+                term_to_binary(Priv, [deterministic]))))/binary>>
     end.
 
 %% @doc Return whether a message has commitments.
@@ -546,6 +578,26 @@ test_device(Base) ->
                 end
             end
     }.
+
+%% A worker's options, handed to another process, come back with the node's
+%% worker settings: not a worker, workers on, the node's caching.
+outside_worker_restores_node_settings_test() ->
+    Ref = {outside_worker_test, make_ref()},
+    persistent_term:put({hb_http_server, node_msg, Ref},
+        #{ <<"process-workers">> => true, <<"http-server">> => Ref }),
+    try
+        Worker = #{ <<"http-server">> => Ref, <<"is-worker">> => true,
+            <<"allow-infinite">> => true, <<"process-workers">> => false,
+            <<"cache-control">> => [<<"no-store">>], <<"keep">> => 1 },
+        Out = outside_worker(Worker),
+        ?assertEqual(true, hb_opts:get(<<"process-workers">>, false, Out)),
+        ?assertEqual(false, hb_opts:get(<<"is-worker">>, false, Out)),
+        ?assertNot(maps:is_key(<<"cache-control">>, Out)),
+        ?assertNot(maps:is_key(<<"allow-infinite">>, Out)),
+        ?assertEqual(1, maps:get(<<"keep">>, Out))
+    after
+        persistent_term:erase({hb_http_server, node_msg, Ref})
+    end.
 
 spawn_test_client(Base, Req) ->
     spawn_test_client(Base, Req, #{}).

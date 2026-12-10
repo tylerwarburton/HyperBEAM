@@ -19,6 +19,7 @@
 %% Response formats:
 %%   {Status, Body}     - Static response
 %%   fun(Req) -> ...    - Function called with request map, returns {Status, Body}
+%%                        or {Status, Headers, Body}
 %%
 %% Paths support Cowboy route patterns:
 %%   "/price/:amount"  - Matches /price/123, /price/abc, etc.
@@ -65,12 +66,34 @@ start_arweave_gateway(Responses) ->
         {"/chunk", chunk, maps:get(chunk, Responses, DefaultResponse)},
         {"/tx", tx, maps:get(tx, Responses, DefaultResponse)},
         {"/price/:size", price, maps:get(price, Responses, DefaultResponse)},
+        % A transfer's price names its target.
+        {"/price/:size/:target", price_target,
+            maps:get(price_target, Responses,
+                maps:get(price, Responses, DefaultResponse))},
         {"/tx_anchor", tx_anchor, maps:get(tx_anchor, Responses, DefaultResponse)}
     ],
     {ok, MockServer, ServerHandle} = start(Endpoints),
     NodeOpts = #{
         <<"gateway">> => MockServer,
+        % The node under test bundles for its test clients: a real node takes
+        % HTTP items only from the signers it names (`dev_bundler').
+        <<"bundler-accept">> => <<"anyone">>,
         <<"routes">> => [
+            % Chunk uploads go as JSON, as the default chunk route sends them.
+            #{
+                <<"template">> =>
+                    #{ <<"path">> => <<"^/arweave/chunk">>, <<"method">> => <<"POST">> },
+                <<"node">> => #{
+                    <<"match">> => <<"^/arweave">>,
+                    <<"with">> => MockServer,
+                    <<"opts">> =>
+                        #{
+                            <<"http-client">> => httpc,
+                            <<"protocol">> => http2,
+                            <<"http-codec">> => <<"json@1.0">>
+                        }
+                }
+            },
             #{
                 <<"template">> => <<"/arweave">>,
                 <<"node">> => #{
@@ -154,8 +177,13 @@ init(Req0, {Tag, Response, CollectorPID} = State) ->
     Msg = request_to_message(Req, Body),
     CollectorPID ! {request, Tag, Msg},
     %% Determine the response - either call the function or use the static value
-    {StatusCode, ResponseBody} = case is_function(Response) of
-        true -> Response(Msg);
-        false -> Response
-    end,
-    {ok, cowboy_req:reply(StatusCode, #{}, ResponseBody, Req), State}.
+    %% `{Status, Headers, Body}' replies with those headers as well.
+    {StatusCode, Headers, ResponseBody} =
+        case case is_function(Response) of
+            true -> Response(Msg);
+            false -> Response
+        end of
+            {S, H, B} -> {S, H, B};
+            {S, B} -> {S, #{}, B}
+        end,
+    {ok, cowboy_req:reply(StatusCode, Headers, ResponseBody, Req), State}.

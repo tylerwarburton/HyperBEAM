@@ -20,9 +20,9 @@
 %%% AO-Core API functions:
 -export([device_info/0]).
 %%% Local scheduling functions:
--export([schedule/3, router/4]).
+-export([schedule/3, router/4, direct/3]).
 %%% CU-flow functions:
--export([slot/3, status/3, next/3]).
+-export([slot/3, status/3, next/3, assigned/3, fingerprints/3, fingerprint_join/3]).
 -export([start/0, checkpoint/1]).
 %%% Utility functions:
 -export([parse_schedulers/1]).
@@ -55,8 +55,12 @@ device_info() ->
                 <<"next">>,
                 <<"schedule">>,
                 <<"slot">>,
+                <<"assigned">>,
                 <<"init">>,
-                <<"checkpoint">>
+                <<"checkpoint">>,
+                <<"direct">>,
+                <<"fingerprints">>,
+                <<"fingerprint-join">>
             ],
         excludes => [committers, set, keys],
         default => fun router/4
@@ -73,6 +77,51 @@ parse_schedulers(SchedLoc) when is_binary(SchedLoc) ->
             [global, trim_all]
         )
     ).
+
+%% @doc At boot the node calls this with `scheduler-fingerprint-sweep' set,
+%% and every joined process owed a window gets its server and uploader
+%% (`dev_scheduler_uploader:sweep/1'). A request cannot set a node option,
+%% so anyone else is told nothing was started.
+fingerprints(_Base, _Req, Opts) ->
+    Started =
+        case hb_opts:get(<<"scheduler-fingerprint-sweep">>, false, Opts) of
+            true -> dev_scheduler_uploader:sweep(Opts);
+            _ -> 0
+        end,
+    {ok, #{ <<"started">> => Started }}.
+
+%% @doc The deliverer calls this with `scheduler-fingerprint-join' set to a
+%% process this node schedules whose outbox is posted to another node's
+%% scheduler: that node verifies the push against the sender's archived
+%% schedule, so the sender joins the fingerprinted set (once), the join is
+%% flushed, and its server's uploader is woken. A request cannot set a node
+%% option, so nobody else can make this node pay to archive a process.
+fingerprint_join(_Base, _Req, Opts) ->
+    case hb_opts:get(<<"scheduler-fingerprint-join">>, undefined, Opts) of
+        ProcID when ?IS_ID(ProcID) ->
+            Publishes = hb_opts:get(scheduler_publish_remote, true, Opts) =/= false,
+            Joined =
+                case Publishes andalso dev_scheduler_uploader:mode(ProcID, Opts) =:= none of
+                    true ->
+                        ok = dev_scheduler_uploader:mark(ProcID, Opts),
+                        ok = dev_scheduler_cache:flush(Opts),
+                        _ = dev_scheduler_uploader:wake(ProcID, Opts),
+                        true;
+                    false -> false
+                end,
+            % The push waits on the sender's next window: ask its uploader to
+            % post it soon rather than at the fingerprint latency.
+            Publishes andalso flush_soon(ProcID, Opts),
+            {ok, #{ <<"joined">> => Joined }};
+        _ -> {ok, #{ <<"joined">> => false }}
+    end.
+
+flush_soon(ProcID, Opts) ->
+    Within = hb_util:int(hb_opts:get(<<"scheduler-fingerprint-push-flush-ms">>, 5000, Opts)),
+    case dev_scheduler_registry:find(ProcID, false, Opts) of
+        Pid when is_pid(Pid) -> Pid ! {fingerprint_flush, Within}, true;
+        _ -> false
+    end.
 
 %% @doc The default handler for the scheduler device.
 -spec router(binary(), #{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
@@ -94,7 +143,7 @@ next(Base, Req, Opts) ->
     Schedule = message_cached_assignments(Base, Opts),
     LastProcessed =
         hb_util:int(
-            hb_ao:get(
+            lib_process:get_key(
                 <<"at-slot">>,
                 Base,
                 Opts#{ <<"hashpath">> => ignore }
@@ -400,6 +449,54 @@ schedule(Base, Req, Opts) ->
         get -> get_schedule(Base, Req, Opts)
     end.
 
+%% @doc Schedule a message that HTTP ingress has just decoded and verified
+%% (`hb_http_server'), on this node's running server for the process the
+%% request's path names, without resolving `process@1.0' around it. `ProcID'
+%% is that process; `Req' is the verified request; `Opts' carry
+%% `schedule_verified_by_ingress', which only the node sets, never a request. The
+%% scheduling is `post_local_schedule/5''s: the same admission, policy and
+%% server, the message verified once, at ingress. Anything else -- no local
+%% server running (it would need the definition to start one), a hint, a
+%% message whose type is not `Message' or whose target is not `ProcID' --
+%% is `{ok, miss}', and the request is resolved the generic way.
+direct(ProcID, Req, Opts) ->
+    case is_binary(ProcID) andalso ?IS_ID(ProcID) andalso
+            dev_scheduler_registry:find(ProcID, false, Opts) of
+        PID when is_pid(PID) ->
+            ToSched = hb_cache:ensure_all_loaded(find_message_to_schedule(#{}, Req, Opts), Opts),
+            Type = hb_maps:get(<<"type">>, ToSched, not_found, Opts),
+            Target = hb_maps:get(<<"target">>, ToSched, not_found, Opts),
+            case Type == <<"Message">> andalso is_binary(Target) andalso
+                    ?IS_ID(Target) andalso hb_util:human_id(Target) == ProcID of
+                false -> {ok, miss};
+                true ->
+                    case hb_message:with_only_committed(ToSched, Opts) of
+                        {ok, OnlyCommitted} ->
+                            % Only HTTP ingress calls this: the hook sees an
+                            % `http' source and the caller's IP
+                            % (`schedule_source/2').
+                            SchedReq = hb_private:set(Req, <<"http-request">>, Req, Opts),
+                            post_local_schedule(ProcID, PID, OnlyCommitted, SchedReq, Opts);
+                        {error, _} -> {ok, miss}
+                    end
+            end;
+        _ -> {ok, miss}
+    end.
+
+%% A node whose disk budget is at its hard mark (`hb_store_budget') refuses a
+%% new message with a 503 and `retry-after', before anything is written: a
+%% sender waits for room instead of the store filling. Reads go on.
+disk_room() ->
+    case hb_store_budget:at_least(hard) of
+        false -> ok;
+        true ->
+            {error, #{
+                <<"status">> => 503,
+                <<"retry-after">> => 30,
+                <<"body">> => <<"This node's storage is at its limit. Retry later.">>
+            }}
+    end.
+
 %% @doc Schedules a new message on the SU. Searches Base for the appropriate ID,
 %% then uses the wallet address of the scheduler to determine if the message is
 %% for this scheduler. If so, it schedules the message and returns the assignment.
@@ -444,7 +541,7 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
             case find_server(ProcID, Base, ToSched, Opts) of
                 {local, PID} ->
                     ?event({scheduling_locally, {proc_id, ProcID}, {pid, PID}}),
-                    post_local_schedule(ProcID, PID, OnlyCommitted, Opts);
+                    post_local_schedule(ProcID, PID, OnlyCommitted, Req, Opts);
                 {redirect, Redirect} ->
                     ?event({process_is_remote, {redirect, Redirect}}),
                     case hb_opts:get(scheduler_follow_redirects, true, Opts) of
@@ -453,12 +550,17 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
                                 {redirect, Redirect},
                                 {msg, OnlyCommitted}
                             }),
-                            post_remote_schedule(
-                                ProcID,
-                                Redirect,
-                                OnlyCommitted,
-                                Opts
-                            );
+                            case departure(ProcID, OnlyCommitted, Req, Opts) of
+                                true ->
+                                    post_remote_schedule(
+                                        ProcID,
+                                        Redirect,
+                                        OnlyCommitted,
+                                        Opts
+                                    );
+                                redirect -> {ok, Redirect};
+                                {error, Refusal} -> {error, Refusal}
+                            end;
                         false -> {ok, Redirect}
                     end;
                 {error, Error} ->
@@ -478,11 +580,18 @@ do_post_schedule(Base, Req, ToSched, Opts) ->
 
 %% @doc Post schedule the message. `Req' by this point has been refined to only
 %% committed keys, and to only include the `target' message that is to be
-%% scheduled.
-post_local_schedule(ProcID, PID, Req, Opts) ->
+%% scheduled. `SchedReq' is the scheduling request it arrived in, which says
+%% where it came from (`schedule_source/2'). A verified message passes the
+%% node's `on/schedule' hook before anything is assigned or written.
+post_local_schedule(ProcID, PID, Req, SchedReq, Opts) ->
     % Should we verify the message again before scheduling?
     Verified =
-        case hb_opts:get(verify_assignments, true, Opts) of
+        case maps:get(schedule_verified_by_ingress, Opts, false) == true orelse
+                hb_opts:get(verify_assignments, true, Opts) of
+            % HTTP ingress verified this request a moment ago (`direct/3'):
+            % an atom key, which no configuration file or request can set.
+            true when map_get(schedule_verified_by_ingress, Opts) =:= true ->
+                noted_signers(length(hb_message:signers(Req, Opts)) > 0, Req, Opts);
             true ->
                 ?event(debug_scheduler_verify,
                     {verifying_message_before_scheduling, Req}
@@ -490,7 +599,7 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
                 Res = length(hb_message:signers(Req, Opts)) > 0
                     andalso hb_message:verify(Req, signers, Opts),
                 ?event(debug_scheduler_verify, {verified, Res}),
-                Res;
+                noted_signers(Res, Req, Opts);
             accept_unsigned ->
                 ?event(
                     debug_scheduler_verify,
@@ -500,7 +609,13 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
             false -> true
         end,
     ?event({verified, Verified}),
-    % Handle scheduling of the message if the message is valid.
+    % Handle scheduling of the message if the message is valid. A node whose
+    % disk is at its budget's hard mark takes no new message (`disk_room/0');
+    % a denied process is refused before anything else; a message that claims a
+    % process origin (`from-process') is admitted or refused here, never
+    % assigned bare (`dev_scheduler_admission'); then the node's policy says
+    % whether it schedules the process at all (`dev_scheduler_policy'); last,
+    % the node's `on/schedule' hook may refuse it (`schedule_hook/4').
     case {Verified, hb_ao:get(<<"type">>, Req, Opts)} of
         {false, _} ->
             {error,
@@ -510,14 +625,38 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
                     <<"reason">> => <<"Given message is invalid.">>
                 }
             };
-        {true, <<"Process">>} ->
+        {true, Type} ->
+            maybe
+                ok ?= disk_room(),
+                ok ?= dev_scheduler_policy:deny(ProcID, Opts),
+                {ok, Admitted} ?= dev_scheduler_admission:admit(ProcID, Req, Opts),
+                ok ?= dev_scheduler_policy:admit(ProcID, Type, Admitted, Opts),
+                true ?= schedule_hook(ProcID, Req, SchedReq, Opts),
+                schedule_valid(ProcID, PID, Type, Admitted, Opts)
+            end
+    end.
+
+%% A message whose signatures verified names keys, none of which is a process
+%% (`hb_signers'): remembered, so a delivery to one needs no lookup.
+noted_signers(true, Req, Opts) ->
+    hb_signers:note(Req, Opts),
+    true;
+noted_signers(Verified, _Req, _Opts) -> Verified.
+
+%% @doc Schedule a message that verified and was admitted.
+schedule_valid(ProcID, PID, Type, Req, Opts) ->
+    case Type of
+        <<"Process">> ->
             % A definition belongs with its assignments, in the scheduler's
             % store (the node's store when none is set).
             {ok, _} = dev_scheduler_cache:write_spawn(Req, Opts),
             ok = dev_scheduler_cache:flush(Opts),
-            case hb_opts:get(scheduler_publish_remote, true, Opts) of
+            Upload =
+                hb_opts:get(scheduler_publish_remote, true, Opts) =/= false
+                    andalso dev_scheduler_uploader:allowed(ProcID, Opts),
+            case Upload of
                 false -> ok;
-                _ ->
+                true ->
                     spawn(
                         fun() ->
                             {ok, Results} = hb_client_remote:upload(Req, Opts),
@@ -538,7 +677,7 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
                 }
             ),
             scheduled(dev_scheduler_server:schedule(PID, Req));
-        {true, _} ->
+        _ ->
             ?event(
                 {scheduling_message,
                     {proc_id, ProcID},
@@ -548,6 +687,64 @@ post_local_schedule(ProcID, PID, Req, Opts) ->
             ),
             % If Request is not a process, use the ID of Base as the PID
             scheduled(dev_scheduler_server:schedule(PID, Req))
+    end.
+
+%% @doc Run the node's `on/schedule' hook on a message about to be assigned
+%% (`lib_process:schedule_hook/4'). Returns `true' to go on, or
+%% `{error, Refusal}'.
+schedule_hook(ProcID, Msg, SchedReq, Opts) ->
+    lib_process:schedule_hook(ProcID, Msg, schedule_source(SchedReq, Opts), Opts).
+
+%% @doc An outbox delivery for a process another node schedules, with gas
+%% chains on (`gas_chain_mode'), is never proxied: it is sent back (307), so
+%% that its deliverer signs into it the gas its chain forwards to that node
+%% (`lib_gas_chain:stamp/4') and posts it there itself, the node's
+%% `on/schedule' hook drawing exactly that as it leaves
+%% (`lib_process_delivery:post_signed/5'). With chains off it is proxied and
+%% passes the hook here, marked `remote'. Anything else proxied is the remote
+%% scheduler's to charge.
+departure(ProcID, Msg, SchedReq, Opts) ->
+    case {schedule_source(SchedReq, Opts), hb_opts:get(gas_chain_mode, <<"off">>, Opts)} of
+        {#{ <<"source">> := <<"delivery">> }, Mode} when Mode =/= off, Mode =/= <<"off">> -> redirect;
+        {Source = #{ <<"source">> := <<"delivery">> }, _} ->
+            lib_process:schedule_hook(ProcID, Msg, Source#{ <<"remote">> => true }, Opts);
+        _ -> true
+    end.
+
+%% @doc Where a message to schedule came from, as the node's own code paths
+%% mark the scheduling request in its private keys, which no client can set
+%% (the HTTP server drops the private keys of what it is sent): `http' when
+%% the request was parsed from an HTTP request (`hb_http_server' sets
+%% `priv/http-request'; the hook is given the client's address as `priv/ip'
+%% and the scheduling request itself as `priv/request'); `delivery' when this node's deliverer posts a process's outbox
+%% message (`lib_process_delivery'), with the sending process it stamped and
+%% signed as `from-process'; `local' for anything else this node schedules
+%% itself, such as its own node processes. An HTTP request is `http' whatever
+%% else its private keys say.
+schedule_source(SchedReq, Opts) ->
+    case hb_private:get(<<"http-request">>, SchedReq, not_found, Opts) of
+        not_found ->
+            case hb_private:get(<<"schedule-source">>, SchedReq, not_found, Opts) of
+                <<"delivery">> ->
+                    case hb_private:get(<<"from-process">>, SchedReq, not_found, Opts) of
+                        not_found -> #{ <<"source">> => <<"delivery">> };
+                        From ->
+                            #{ <<"source">> => <<"delivery">>, <<"from-process">> => From }
+                    end;
+                _ -> #{ <<"source">> => <<"local">> }
+            end;
+        HTTPReq ->
+            IP =
+                case hb_private:get(<<"ip">>, SchedReq, not_found, Opts) of
+                    not_found -> hb_private:get(<<"ip">>, HTTPReq, not_found, Opts);
+                    Found -> Found
+                end,
+            Priv =
+                case IP of
+                    IP when is_binary(IP) -> #{ <<"request">> => SchedReq, <<"ip">> => IP };
+                    _ -> #{ <<"request">> => SchedReq }
+                end,
+            #{ <<"source">> => <<"http">>, <<"priv">> => Priv }
     end.
 
 %% @doc A refusal from the scheduling server (a message it has already
@@ -617,8 +814,18 @@ find_server(ProcID, Base, ToSched, Opts) ->
             end
     end.
 
-%% @doc Find the process message for a given process ID and base message.
+%% @doc Find the process message for a given process ID and base message, with
+%% only the keys that the process commits: a request can carry the process
+%% with keys of its own beside them.
 find_process_message(ProcID, Base, ToSched, Opts) ->
+    {ok, Process} =
+        hb_message:with_only_committed(
+            find_carried_process(ProcID, Base, ToSched, Opts),
+            Opts
+        ),
+    Process.
+
+find_carried_process(ProcID, Base, ToSched, Opts) ->
     % Find the process from the message.
     MaybeProcessMsg =
         hb_ao:get(
@@ -734,6 +941,16 @@ without_hint(Target) ->
         _ -> throw({invalid_operation_target, Target})
     end.
 
+%% @doc Check that the ID part of a target is a process ID and return the
+%% target, including any hint, for the server lookup.
+validate_target(Target) when ?IS_ID(Target) ->
+    hb_util:human_id(Target);
+validate_target(Target) ->
+    case binary:split(Target, <<"?">>) of
+        [ProcID, _Hint] when ?IS_ID(ProcID) -> Target;
+        _ -> throw({invalid_operation_target, Target})
+    end.
+
 %% @doc Use the SchedulerLocation to find the remote path and return a redirect.
 %% If there are multiple locations, try each one in turn until we find the first
 %% that matches.
@@ -768,6 +985,25 @@ find_remote_scheduler(ProcID, Scheduler, Variant, Opts) ->
             end
     end.
 
+%% @doc The slot of a process (`target') whose assignment carries message
+%% `id', from this node's scheduler index (`dev_scheduler_cache:find_assigned/4':
+%% the index row, checked against the assignment, up to the newest durable
+%% slot). A read: nothing is assigned. 404 when no assignment here carries it,
+%% which is every ID on a node that does not schedule the process.
+assigned(M1, M2, Opts) ->
+    ProcID = find_target_id(M1, M2, Opts),
+    case hb_maps:get(<<"id">>, M2, not_found, Opts) of
+        ID when is_binary(ID) ->
+            case dev_scheduler_cache:find_assigned(
+                    ProcID, [ID], dev_scheduler_cache:durable(ProcID), Opts) of
+                {ok, Slot, _} -> {ok, Slot};
+                _ ->
+                    {error, #{ <<"status">> => 404,
+                        <<"body">> => <<"No assignment here carries that message ID.">> }}
+            end;
+        _ -> {error, #{ <<"status">> => 400, <<"body">> => <<"`id' is required.">> }}
+    end.
+
 %% @doc Returns information about the current slot for a process.
 -spec slot(#{ _ => _ }, #{ _ => _ }, #{ _ => _ }) ->
     {ok, #{ _ => _ }} | {error, _}.
@@ -795,7 +1031,11 @@ slot(M1, M2, Opts) ->
             case hb_opts:get(scheduler_follow_redirects, true, Opts) of
                 false -> {ok, Redirect};
                 true -> remote_slot(ProcID, Redirect, Opts)
-            end
+            end;
+        {error, Error} ->
+            % No scheduler can be found: refuse cleanly, as schedule does.
+            ?event({error_finding_scheduler, {error, Error}}),
+            {error, Error}
     end.
 
 %% @doc Get the current slot from a remote scheduler.
@@ -807,7 +1047,7 @@ remote_slot(ProcID, Redirect, Opts) ->
         hb_ao:get(<<"variant">>, Redirect, <<"ao.N.1">>, Opts),
         ProcID,
         Node,
-        Opts
+        Opts#{ <<"http-client-validate-accessible">> => true }
     ).
 
 %% @doc Get the current slot from a remote scheduler, based on the variant of
@@ -916,7 +1156,12 @@ get_schedule(Base, Req, Opts) ->
                     end;
                 false ->
                     {ok, Redirect}
-            end
+            end;
+        {error, Error} ->
+            % No scheduler can be found (a location record that does not
+            % validate, say): refuse cleanly, as POST does, never a crash.
+            ?event({error_finding_scheduler, {error, Error}}),
+            {error, Error}
     end.
 
 %% @doc Get a schedule from a remote scheduler, but first read all of the 
@@ -1036,7 +1281,11 @@ do_get_remote_schedule(
         hb_http:get(
             Node,
             Path,
-            Opts#{ <<"http-client">> => httpc, <<"protocol">> => http2 }
+            Opts#{
+                <<"http-client">> => httpc,
+                <<"protocol">> => http2,
+                <<"http-client-validate-accessible">> => true
+            }
         )
     of
         {ok, Res} ->
@@ -1046,7 +1295,14 @@ do_get_remote_schedule(
                         case Variant of
                             <<"ao.N.1">> ->
                                 {ok, Checked} =
-                                    check_remote_schedule(ProcID, Proc, Res, Opts),
+                                    check_remote_schedule(
+                                        ProcID,
+                                        Proc,
+                                        From,
+                                        To,
+                                        Res,
+                                        Opts
+                                    ),
                                 cache_remote_schedule(Variant, ProcID, Checked, Opts),
                                 {ok, Checked};
                             <<"ao.TN.1">> ->
@@ -1059,14 +1315,25 @@ do_get_remote_schedule(
                                             Opts#{ <<"hashpath">> => ignore }
                                         )
                                     ),
-                                cache_remote_schedule(Variant, ProcID, JSONRes, Opts),
                                 ?event(debug_aos2, {json_res, {json, JSONRes}}),
-                                Filtered = filter_json_assignments(JSONRes, To, From, Opts),
-                                lib_scheduler_formats:aos2_to_assignments(
-                                    ProcID,
-                                    Filtered,
-                                    Opts
-                                )
+                                % Cache only the process's assignments in the
+                                % range asked for, once they convert.
+                                Filtered =
+                                    filter_json_assignments(
+                                        ProcID,
+                                        JSONRes,
+                                        To,
+                                        From,
+                                        Opts
+                                    ),
+                                Converted =
+                                    lib_scheduler_formats:aos2_to_assignments(
+                                        ProcID,
+                                        Filtered,
+                                        Opts
+                                    ),
+                                cache_remote_schedule(Variant, ProcID, Filtered, Opts),
+                                Converted
                         end,
                     % Add existing local assignments we read to the remote schedule.
                     % In order to do this, we need to first convert the remote
@@ -1170,10 +1437,12 @@ cache_remote_schedule(_, ProcID, Schedule, Opts) ->
     end.
 
 %% @doc Return a schedule from a remote scheduler with the assignments before
-%% the first that none of the process's schedulers signed. If we refuse an
-%% assignment, we log it, and set `continues' to `true' so that a client does
-%% not take the assignments returned as the whole schedule.
-check_remote_schedule(ProcID, Proc, Schedule, Opts) ->
+%% the first that none of the process's schedulers signed, or whose signed keys
+%% do not give the process and a slot in the range asked for. Each assignment
+%% keeps only its signed keys. If we refuse an assignment, we log it, and set
+%% `continues' to `true' so that a client does not take the assignments
+%% returned as the whole schedule.
+check_remote_schedule(ProcID, Proc, From, To, Schedule, Opts) ->
     Schedulers =
         parse_schedulers(
             hb_ao:get_first(
@@ -1204,12 +1473,18 @@ check_remote_schedule(ProcID, Proc, Schedule, Opts) ->
                         hb_message:verify(Assignment, [Scheduler], Opts)
                     end,
                     Schedulers
-                )
+                ) andalso is_slot(ProcID, From, To, Assignment, Opts)
             end,
             Assignments
         )
     of
-        {_, []} -> {ok, Schedule};
+        {Signed, []} ->
+            lib_scheduler_formats:assignments_to_bundle(
+                ProcID,
+                signed_keys(Signed, Opts),
+                hb_ao:get(<<"continues">>, Schedule, false, Opts),
+                Opts
+            );
         {Signed, [Refused | _]} ->
             ?event(warning,
                 {refusing_remote_assignment,
@@ -1220,11 +1495,25 @@ check_remote_schedule(ProcID, Proc, Schedule, Opts) ->
             ),
             lib_scheduler_formats:assignments_to_bundle(
                 ProcID,
-                Signed,
+                signed_keys(Signed, Opts),
                 true,
                 Opts
             )
     end.
+
+%% @doc Whether the signed keys of an assignment give the process, and a slot
+%% in the range asked for.
+is_slot(ProcID, From, To, Assignment, Opts) ->
+    case hb_message:with_only_committed(Assignment, Opts) of
+        {ok, #{ <<"process">> := ProcID, <<"slot">> := Slot }} ->
+            hb_util:int(Slot) >= From andalso
+                (To == undefined orelse hb_util:int(Slot) =< To);
+        _ -> false
+    end.
+
+%% @doc The signed keys of each assignment.
+signed_keys(Assignments, Opts) ->
+    [hb_util:ok(hb_message:with_only_committed(A, Opts)) || A <- Assignments].
 
 %% @doc Get the node URL from a redirect. If `hb_hostname:is_blocked/2'
 %% blocks the host of its `location', throw `blocked_host'.
@@ -1244,8 +1533,9 @@ node_from_redirect(Redirect, Opts) ->
         )#{path => <<"/">>}
     ).
 
-%% @doc Filter JSON assignment results from a remote legacy scheduler.
-filter_json_assignments(JSONRes, To, From, Opts) ->
+%% @doc Filter JSON assignment results from a remote legacy scheduler: keep the
+%% assignments of the process with a nonce in the range asked for.
+filter_json_assignments(ProcID, JSONRes, To, From, Opts) ->
     Edges = hb_maps:get(<<"edges">>, JSONRes, [], Opts),
     Filtered =
         lists:filter(
@@ -1263,7 +1553,9 @@ filter_json_assignments(JSONRes, To, From, Opts) ->
                 ),
                 Nonce = hd(Nonces),
                 ?event({filter, {nonce, Nonce}, {from, From}, {to, To}}),
-                Nonce >= From andalso Nonce =< To
+                [ProcID] ==
+                    [V || #{ <<"name">> := <<"Process">>, <<"value">> := V } <- Tags]
+                    andalso Nonce >= From andalso Nonce =< To
             end,
             Edges
         ),
@@ -1271,7 +1563,11 @@ filter_json_assignments(JSONRes, To, From, Opts) ->
     JSONRes#{ <<"edges">> => Filtered }.
 
 post_remote_schedule(RawProcID, Redirect, OnlyCommitted, Opts) ->
-    RemoteOpts = Opts#{ <<"http-client">> => httpc },
+    RemoteOpts =
+        Opts#{
+            <<"http-client">> => httpc,
+            <<"http-client-validate-accessible">> => true
+        },
     ProcID = without_hint(RawProcID),
     Node = node_from_redirect(Redirect, Opts),
     Variant = hb_ao:get(<<"variant">>, Redirect, <<"ao.N.1">>, Opts),
@@ -1369,7 +1665,11 @@ post_legacy_schedule(ProcID, OnlyCommitted, Node, Opts) ->
                 {path, {string, P}},
                 {process_id, {string, ProcID}}
             }),
-            LegacyOpts = Opts#{ <<"protocol">> => http2 },
+            LegacyOpts =
+                Opts#{
+                    <<"protocol">> => http2,
+                    <<"http-client-validate-accessible">> => true
+                },
             case hb_http:post(Node, PostMsg, LegacyOpts) of
                 {ok, PostRes} ->
                     ?event({remote_schedule_result, PostRes}),
@@ -1430,7 +1730,7 @@ find_target_id(Base, Req, ToSched, Opts) ->
         _ ->
             case hb_ao:get(<<"target">>, ToSched, not_found, Opts) of
                 not_found -> find_target_id(Base, Req, Opts);
-                Target -> hb_util:human_id(Target)
+                Target -> validate_target(Target)
             end
     end.
 find_target_id(Base, Req, Opts) ->
@@ -1438,7 +1738,7 @@ find_target_id(Base, Req, Opts) ->
     Res = case hb_ao:resolve(Req, <<"target">>, TempOpts) of
         {ok, Target} ->
             % ID found at Req/target
-            Target;
+            validate_target(Target);
         _ ->
             case hb_ao:resolve(Req, <<"type">>, TempOpts) of
                 {ok, <<"Process">>} ->
@@ -1507,18 +1807,48 @@ generate_local_schedule(Format, ProcID, From, To, Opts) ->
     ?event(generating_schedule_from_local_server),
     {Assignments, More} = get_local_assignments(ProcID, From, To, Opts),
     ?event({got_assignments, length(Assignments), {more, More}}),
-    % Determine and apply the formatting function to use for generation 
-    % of the response, based on the `Accept' header.
-    FormatterFun =
-        case uri_string:percent_decode(Format) of
-            <<"application/aos-2">> ->
-                fun lib_scheduler_formats:assignments_to_aos2/4;
-            _ ->
-                fun lib_scheduler_formats:assignments_to_bundle/4
+    case unreadable_slot(ProcID, From, To, length(Assignments), Opts) of
+        {unreadable, Slot} ->
+            % A slot this node scheduled that cannot be read now (the cold
+            % tier is away, or slow): never a short page that says the
+            % schedule ends there.
+            ?event(warning, {schedule_slot_unreadable, ProcID, Slot}),
+            {error, #{ <<"status">> => 503, <<"retry-after">> => 5,
+                       <<"body">> => <<"Slot ", (integer_to_binary(Slot))/binary,
+                                       " cannot be read now. Retry.">> }};
+        ok ->
+            % Determine and apply the formatting function to use for
+            % generation of the response, based on the `Accept' header.
+            FormatterFun =
+                case uri_string:percent_decode(Format) of
+                    <<"application/aos-2">> ->
+                        fun lib_scheduler_formats:assignments_to_aos2/4;
+                    _ ->
+                        fun lib_scheduler_formats:assignments_to_bundle/4
+                end,
+            Res = FormatterFun(ProcID, Assignments, More, Opts),
+            ?event({assignments_bundle_outbound, {format, Format}, {res, Res}}),
+            Res
+    end.
+
+%% @doc The first slot a page stopped short of, if it is one this node holds
+%% durably (at or below its head): a slot that exists and could not be read.
+unreadable_slot(ProcID, From, To, Read, Opts) ->
+    Next = From + Read,
+    Head =
+        case dev_scheduler_cache:latest(ProcID, Opts) of
+            {Latest, _} -> min(Latest, dev_scheduler_cache:durable(ProcID));
+            not_found -> -1
         end,
-    Res = FormatterFun(ProcID, Assignments, More, Opts),
-    ?event({assignments_bundle_outbound, {format, Format}, {res, Res}}),
-    Res.
+    Last =
+        case To of
+            undefined -> Head;
+            _ -> min(To, From + ?MAX_ASSIGNMENT_QUERY_LEN)
+        end,
+    case Next =< min(Last, Head) of
+        true -> {unreadable, Next};
+        false -> ok
+    end.
 
 %% @doc Get the assignments for a process, and whether the request was truncated.
 get_local_assignments(ProcID, From, undefined, Opts) ->
@@ -1676,6 +2006,8 @@ schedule_message_and_get_slot_test_parallel() ->
         end,
     Req = MkReq(),
     {ok, First} = hb_ao:resolve(Base, Req, #{}),
+    % The key that signed it is known not to be a process (`hb_signers').
+    ?assert(hb_signers:known(hb_util:human_id(ar_wallet:to_address(hb:wallet())), #{})),
     ?assertMatch({ok, _}, hb_ao:resolve(Base, MkReq(), #{})),
     % The same signed message again is refused, naming its slot.
     FirstSlot = hb_ao:get(<<"slot">>, First, #{}),
@@ -1776,8 +2108,12 @@ redirect_from_graphql() ->
             ]
         },
     {ok, Msg} = hb_cache:read(<<"0syT13r0s0tgPmIed95bJnuSqaD29HQNN8D3ElLSrsc">>, Opts),
+    % The legacynet scheduler's gateway location record (ao.TN.1) carries no
+    % nonce, and a nonce-less record is refused as a routing hint
+    % (dev_location:validate_gateway_location/3). The redirect is therefore a
+    % clean 404, not a location.
     ?assertMatch(
-        {ok, #{ <<"location">> := Location }} when is_binary(Location),
+        {error, #{ <<"status">> := 404 }},
         hb_ao:resolve(
             Msg,
             #{
@@ -1831,6 +2167,291 @@ get_local_schedule_test_parallel() ->
         },
         #{})
     ).
+
+%%% `on/schedule' hook tests
+
+%% @doc A hook handler that sends each request it is given to the test
+%% process, then answers `Reply(HookReq)'.
+recording_hook(Reply) ->
+    Self = self(),
+    #{
+        <<"device">> => #{
+            schedule =>
+                fun(_, HookReq, _) ->
+                    Self ! {schedule_hook, HookReq},
+                    Reply(HookReq)
+                end
+        }
+    }.
+
+hook_opts(Handler) -> #{ <<"on">> => #{ <<"schedule">> => Handler } }.
+
+%% The hook requests received so far, oldest first.
+hook_requests() ->
+    receive {schedule_hook, HookReq} -> [HookReq | hook_requests()]
+    after 0 -> []
+    end.
+
+hook_sched_req(Value) ->
+    #{
+        <<"path">> => <<"schedule">>,
+        <<"method">> => <<"POST">>,
+        <<"body">> =>
+            hb_message:commit(
+                #{ <<"type">> => <<"Message">>, <<"test-key">> => Value },
+                #{ <<"priv-wallet">> => hb:wallet() }
+            )
+    }.
+
+current_slot(Base) ->
+    {ok, #{ <<"current">> := Current }} =
+        hb_ao:resolve(
+            Base,
+            #{
+                <<"path">> => <<"slot">>,
+                <<"method">> => <<"GET">>,
+                <<"process">> => lib_process:process_id(Base, #{}, #{})
+            },
+            #{}
+        ),
+    hb_util:int(Current).
+
+%% @doc A hook that refuses: the request fails with the hook's status (403
+%% when it gives none), and nothing is assigned or written -- the slot does
+%% not move, and the same signed message is assigned, not refused as a
+%% duplicate, once no hook stands in its way.
+schedule_hook_refuses_test_parallel() ->
+    start(),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), #{}),
+    Before = current_slot(Base),
+    Req = hook_sched_req(<<"refused">>),
+    Refuse =
+        hook_opts(recording_hook(fun(_) ->
+            {error, #{ <<"status">> => 402, <<"body">> => <<"Payment required.">> }}
+        end)),
+    ?assertMatch({error, #{ <<"status">> := 402 }}, hb_ao:resolve(Base, Req, Refuse)),
+    [HookReq] = hook_requests(),
+    ?assertEqual(
+        hb_message:id(maps:get(<<"body">>, Req), signed, #{}),
+        hb_message:id(maps:get(<<"body">>, HookReq), signed, #{})
+    ),
+    ?assertEqual(
+        hb_util:human_id(lib_process:process_id(Base, #{}, #{})),
+        maps:get(<<"process">>, HookReq)
+    ),
+    ?assertEqual(<<"local">>, maps:get(<<"source">>, HookReq)),
+    ?assertNot(maps:is_key(<<"from-process">>, HookReq)),
+    ?assertEqual(<<"kernel">>, hb_private:get(<<"hook-caller">>, HookReq, #{})),
+    ?assertEqual(Before, current_slot(Base)),
+    Bare = hook_opts(recording_hook(fun(_) -> {error, <<"No.">>} end)),
+    ?assertMatch({error, #{ <<"status">> := 403 }}, hb_ao:resolve(Base, Req, Bare)),
+    ?assertEqual(Before, current_slot(Base)),
+    {ok, Assignment} = hb_ao:resolve(Base, Req, #{}),
+    ?assertEqual(Before + 1, hb_util:int(hb_ao:get(<<"slot">>, Assignment, #{}))),
+    ?assertEqual(Before + 1, current_slot(Base)).
+
+%% @doc A hook that allows: any result but an error is assigned, including a
+%% handler that fails (`{failure, _}').
+schedule_hook_allows_test_parallel() ->
+    start(),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), #{}),
+    lists:foreach(
+        fun({N, Reply}) ->
+            Before = current_slot(Base),
+            {ok, Assignment} =
+                hb_ao:resolve(
+                    Base,
+                    hook_sched_req(hb_util:bin(N)),
+                    hook_opts(recording_hook(Reply))
+                ),
+            ?assertEqual(Before + 1, hb_util:int(hb_ao:get(<<"slot">>, Assignment, #{}))),
+            ?assertMatch([#{ <<"source">> := <<"local">> }], hook_requests())
+        end,
+        [
+            {1, fun(HookReq) -> {ok, HookReq} end},
+            {2, fun(_) -> {ok, <<"anything">>} end},
+            {3, fun(_) -> {failure, <<"broken">>} end}
+        ]
+    ).
+
+%% @doc No `on/schedule' handler, even beside other hooks: the lookup finds
+%% nothing, and scheduling is as before.
+schedule_hook_absent_test_parallel() ->
+    start(),
+    Other = #{ <<"on">> => #{ <<"request">> => recording_hook(fun(R) -> {ok, R} end) } },
+    ?assertEqual([], hb_hook:find(<<"schedule">>, #{})),
+    ?assertEqual([], hb_hook:find(<<"schedule">>, Other)),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), Other),
+    Before = current_slot(Base),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"second">>), Other),
+    ?assertEqual(Before + 1, current_slot(Base)),
+    ?assertEqual([], hook_requests()).
+
+%% @doc A message that arrives through the HTTP request path is marked `http'
+%% (p4 has priced that request), whatever its tags say, and a refusal reaches
+%% the client with the hook's status and assigns nothing.
+http_schedule_hook_test_parallel_() ->
+    {timeout, 60, fun http_schedule_hook/0}.
+http_schedule_hook() ->
+    start(),
+    Refuse = atomics:new(1, []),
+    Hook =
+        recording_hook(fun(HookReq) ->
+            case atomics:get(Refuse, 1) of
+                0 -> {ok, HookReq};
+                1 -> {error, #{ <<"status">> => 402, <<"body">> => <<"Pay first.">> }}
+            end
+        end),
+    {N, Opts} = http_init(hook_opts(Hook)),
+    PMsg = hb_message:commit(test_process(Opts), Opts),
+    {ok, _} =
+        hb_http:post(
+            N,
+            hb_message:commit(
+                #{
+                    <<"path">> => <<"/~scheduler@1.0/schedule">>,
+                    <<"method">> => <<"POST">>,
+                    <<"body">> => PMsg
+                },
+                Opts
+            ),
+            Opts
+        ),
+    {ok, _} =
+        http_post_schedule_sign(
+            N,
+            #{ <<"source">> => <<"delivery">>, <<"schedule-source">> => <<"delivery">> },
+            PMsg,
+            Opts
+        ),
+    ?assertMatch(
+        [#{ <<"source">> := <<"http">> }, #{ <<"source">> := <<"http">> }],
+        hook_requests()
+    ),
+    atomics:put(Refuse, 1, 1),
+    ?assertMatch(
+        {error, #{ <<"status">> := 402 }},
+        http_post_schedule_sign(N, #{ <<"inner">> => <<"refused">> }, PMsg, Opts)
+    ),
+    ?assertMatch([#{ <<"source">> := <<"http">> }], hook_requests()),
+    ?assertMatch({ok, #{ <<"current">> := 1 }}, http_get_slot(N, PMsg)).
+
+%% @doc A handler's refusal of a delivery is always a 402, which its deliverer
+%% retries: a handler cannot make a deliverer drop (400, 413), redirect (307)
+%% or finish (200, 409) a message. Any other refusal keeps an error status,
+%% and one that gives a success status is a 403.
+schedule_hook_refusal_status_test_parallel() ->
+    start(),
+    Base = hb_message:commit(test_process(), #{ <<"priv-wallet">> => hb:wallet() }),
+    {ok, _} = hb_ao:resolve(Base, hook_sched_req(<<"first">>), #{}),
+    Refuse =
+        fun(Status) ->
+            hook_opts(recording_hook(fun(_) -> {error, #{ <<"status">> => Status }} end))
+        end,
+    Delivery =
+        fun(Value) ->
+            (hook_sched_req(Value))#{
+                <<"priv">> => #{ <<"schedule-source">> => <<"delivery">> }
+            }
+        end,
+    [
+        ?assertMatch({error, #{ <<"status">> := 402 }},
+            hb_ao:resolve(Base, Delivery(hb_util:bin(S)), Refuse(S)))
+    ||
+        S <- [200, 307, 400, 409, 413, 500]
+    ],
+    ?assertMatch({error, #{ <<"status">> := 403 }},
+        hb_ao:resolve(Base, hook_sched_req(<<"ok">>), Refuse(200))),
+    ?assertMatch({error, #{ <<"status">> := 403 }},
+        hb_ao:resolve(Base, hook_sched_req(<<"redirect">>), Refuse(307))),
+    ?assertMatch({error, #{ <<"status">> := 429 }},
+        hb_ao:resolve(Base, hook_sched_req(<<"busy">>), Refuse(429))),
+    hook_requests().
+
+%% @doc A request parsed from HTTP is `http' whatever else its private keys
+%% say, and gives the hook the client's address.
+schedule_source_test() ->
+    Both =
+        #{ <<"priv">> => #{
+            <<"http-request">> => #{},
+            <<"schedule-source">> => <<"delivery">>,
+            <<"from-process">> => <<"p">>,
+            <<"ip">> => <<"1.2.3.4">>
+        } },
+    ?assertEqual(
+        #{ <<"source">> => <<"http">>,
+            <<"priv">> => #{ <<"ip">> => <<"1.2.3.4">>, <<"request">> => Both } },
+        schedule_source(Both, #{})
+    ),
+    Inner =
+        #{ <<"priv">> => #{
+            <<"http-request">> => #{ <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">> } }
+        } },
+    ?assertEqual(
+        #{ <<"source">> => <<"http">>,
+            <<"priv">> => #{ <<"ip">> => <<"5.6.7.8">>, <<"request">> => Inner } },
+        schedule_source(Inner, #{})
+    ),
+    ?assertEqual(
+        #{ <<"source">> => <<"delivery">>, <<"from-process">> => <<"p">> },
+        schedule_source(
+            #{ <<"priv">> => #{
+                <<"schedule-source">> => <<"delivery">>, <<"from-process">> => <<"p">>
+            } },
+            #{}
+        )
+    ),
+    ?assertEqual(#{ <<"source">> => <<"local">> }, schedule_source(#{}, #{})).
+
+%% @doc An outbox delivery to a process on another scheduler passes the hook
+%% here, marked `remote', before this node proxies it, and is not sent when
+%% refused. Without following redirects the deliverer is given the location,
+%% and its post there passes the hook (`lib_process_delivery'). With gas
+%% chains on it is never proxied: the deliverer is given the location, to sign
+%% into the push the gas it forwards there.
+departing_delivery_hook_test_parallel() ->
+    start(),
+    RandAddr = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Proc =
+        hb_message:commit(
+            test_process(<<RandAddr/binary, "?hint=http://test.computer">>),
+            #{ <<"priv-wallet">> => hb:wallet() }
+        ),
+    ProcID = hb_util:human_id(lib_process:process_id(Proc, #{}, #{})),
+    Msg =
+        hb_message:commit(
+            #{ <<"target">> => ProcID, <<"type">> => <<"Message">>, <<"n">> => <<"1">> },
+            #{ <<"priv-wallet">> => hb:wallet() }
+        ),
+    Req = #{
+        <<"path">> => <<"schedule">>,
+        <<"method">> => <<"POST">>,
+        <<"body">> => Msg,
+        <<"priv">> => #{
+            <<"schedule-source">> => <<"delivery">>,
+            <<"from-process">> => <<"sender">>
+        }
+    },
+    Opts =
+        (hook_opts(recording_hook(fun(_) -> {error, #{ <<"status">> => 400 }} end)))#{
+            <<"scheduler-follow-hints">> => true,
+            <<"scheduler-follow-redirects">> => true
+        },
+    ?assertMatch({error, #{ <<"status">> := 402 }}, hb_ao:resolve(Proc, Req, Opts)),
+    ?assertMatch(
+        [#{ <<"source">> := <<"delivery">>, <<"remote">> := true,
+            <<"from-process">> := <<"sender">>, <<"process">> := ProcID }],
+        hook_requests()
+    ),
+    ?assertMatch({ok, #{ <<"location">> := _ }},
+        hb_ao:resolve(Proc, Req, Opts#{ <<"scheduler-follow-redirects">> => false })),
+    ?assertEqual([], hook_requests()),
+    ?assertMatch({ok, #{ <<"status">> := 307, <<"location">> := _ }},
+        hb_ao:resolve(Proc, Req, Opts#{ <<"gas-chain-mode">> => <<"enforce">> })),
+    ?assertEqual([], hook_requests()).
 
 %%% HTTP tests
 
@@ -1909,7 +2530,12 @@ http_get_schedule_redirect() ->
     start(),
     ProcID = <<"0syT13r0s0tgPmIed95bJnuSqaD29HQNN8D3ElLSrsc">>,
     Res = hb_http:get(N, <<"/", ProcID/binary, "/schedule">>, Opts),
-    ?assertMatch({ok, #{ <<"location">> := Location }} when is_binary(Location), Res).
+    % As redirect_from_graphql: the legacynet location record has no nonce,
+    % so there is no redirect to give. The GET refuses cleanly with a 404,
+    % never a 500. The slot endpoint refuses the same way.
+    ?assertMatch({error, #{ <<"status">> := 404 }}, Res),
+    ?assertMatch({error, #{ <<"status">> := 404 }},
+        hb_http:get(N, <<"/", ProcID/binary, "/slot">>, Opts)).
 
 http_post_schedule_test_parallel_() ->
     {timeout, 60, fun http_post_schedule/0}.
@@ -2205,6 +2831,86 @@ http_cache_remote_schedule() ->
     ?assertMatch({ok, _}, dev_scheduler_cache:read(ProcID, 0, Opts2)),
     ?assertEqual(not_found, dev_scheduler_cache:read(ProcID, 1, Opts2)).
 
+%% @doc As `http_cache_remote_schedule', with the scheduler signing under an
+%% Ed25519 key of its own (`scheduler-key-type'), which the process names: a
+%% replica takes the assignments that key signed, and stops at one another
+%% Ed25519 key signed.
+http_cache_remote_ed25519_schedule_test_parallel_() ->
+    {timeout, 30, fun http_cache_remote_ed25519_schedule/0}.
+http_cache_remote_ed25519_schedule() ->
+    SchedWallet = ar_wallet:new(?EDDSA_KEY_TYPE),
+    SchedAddr = hb_util:human_id(ar_wallet:to_address(SchedWallet)),
+    {SchedNode, SchedOpts} =
+        http_init(#{
+            <<"identities">> =>
+                #{ <<"scheduler">> => #{ <<"priv-wallet">> => SchedWallet } },
+            <<"scheduler-default-commitment-spec">> => <<"ans104@1.0">>
+        }),
+    {Node2, Opts2} =
+        http_init(
+            #{
+                <<"scheduler-async-remote-cache">> => false,
+                <<"hosts-block-internal">> => false
+            }
+        ),
+    PMsg = hb_message:commit(test_process(SchedAddr), SchedOpts),
+    ProcID = hb_util:human_id(hb_message:id(PMsg, all, SchedOpts)),
+    {ok, _} =
+        hb_ao:resolve(
+            PMsg,
+            #{
+                <<"path">> => <<"schedule">>,
+                <<"method">> => <<"POST">>,
+                <<"body">> => PMsg
+            },
+            SchedOpts
+        ),
+    {ok, Assignment} = dev_scheduler_cache:read(ProcID, 0, SchedOpts),
+    ?assertEqual([?EDDSA_SIGN_TYPE],
+        [ T || #{ <<"type">> := T } <- hb_maps:values(
+            hb_maps:get(<<"commitments">>, Assignment, #{}, SchedOpts), SchedOpts),
+            T =/= <<"unsigned-sha256">>, T =/= <<"hmac-sha256">> ]),
+    Forged =
+        hb_message:commit(
+            #{
+                <<"variant">> => <<"ao.N.1">>,
+                <<"process">> => ProcID,
+                <<"slot">> => 1
+            },
+            #{ <<"priv-wallet">> => ar_wallet:new(?EDDSA_KEY_TYPE) },
+            <<"ans104@1.0">>
+        ),
+    ok = dev_scheduler_cache:write(ProcID, Forged, SchedOpts),
+    ok = dev_scheduler_cache:set_durable(ProcID, 1),
+    % The scheduler key's own location record, signed by it.
+    Location =
+        hb_message:commit(
+            #{
+                <<"type">> => <<"location">>,
+                <<"url">> => SchedNode,
+                <<"nonce">> => 1,
+                <<"time-to-live">> => 60 * 60 * 1000
+            },
+            #{ <<"priv-wallet">> => SchedWallet },
+            <<"ans104@1.0">>
+        ),
+    {ok, _} = hb_http:post(Node2, <<"/~location@1.0/known">>, Location, #{}),
+    {ok, _} = hb_cache:write(PMsg, Opts2),
+    {ok, Schedule} = http_get_schedule(Node2, PMsg, 0, 1),
+    ?assertEqual(
+        {[<<"0">>], true},
+        {
+            hb_maps:keys(
+                hb_private:reset(
+                    hb_ao:get(<<"assignments">>, Schedule, Opts2)
+                )
+            ),
+            hb_ao:get(<<"continues">>, Schedule, Opts2)
+        }
+    ),
+    ?assertMatch({ok, _}, dev_scheduler_cache:read(ProcID, 0, Opts2)),
+    ?assertEqual(not_found, dev_scheduler_cache:read(ProcID, 1, Opts2)).
+
 %%% Benchmarks
 
 single_resolution(Opts) ->
@@ -2417,6 +3123,35 @@ spawn_with_json_store_config_test_() ->
                 hb_ao:resolve(Base, #{ <<"method">> => <<"POST">>,
                     <<"path">> => <<"schedule">>, <<"body">> => Msg }, Opts)
             end))
+    end}.
+
+%% @doc At the disk budget's hard mark a new message is refused with a 503
+%% and nothing is written; once there is room it is scheduled.
+disk_full_refuses_new_messages_test_() ->
+    {timeout, 60, fun() ->
+        start(),
+        Wallet = hb:wallet(),
+        Sched = hb_test_utils:test_store(hb_store_lmdb, <<"disk-full-sched">>),
+        Main = hb_test_utils:test_store(hb_store_lmdb, <<"disk-full-main">>),
+        Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Main],
+                  <<"scheduler-store">> => [Sched] },
+        ok = hb_store:start([Sched, Main], #{}, Opts),
+        Base = hb_message:commit(test_process(Opts), Opts),
+        Post = fun(M) ->
+            hb_ao:resolve(Base, #{ <<"method">> => <<"POST">>,
+                <<"path">> => <<"schedule">>, <<"body">> => M }, Opts)
+        end,
+        ?assertMatch({ok, _}, Post(Base)),
+        Msg = hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => <<"1">> }, Opts),
+        ProcID = hb_util:human_id(hb_message:id(Base, all, Opts)),
+        try
+            hb_store_budget:override(hard),
+            ?assertMatch({error, #{ <<"status">> := 503, <<"retry-after">> := 30 }}, Post(Msg)),
+            ?assertEqual(not_found, dev_scheduler_cache:read(ProcID, 1, Opts))
+        after
+            hb_store_budget:override(undefined)
+        end,
+        ?assertMatch({ok, _}, Post(Msg))
     end}.
 
 %% @doc Nothing is computed from, or served for, a slot whose assignment is

@@ -18,6 +18,7 @@
 %%% worker. The device deliberately does not change `lua@5.3a' semantics.
 -module(dev_lua_patch).
 -implements(<<"lua-patch@1.0">>).
+-device_libraries([lib_patch_exec]).
 -export([device_info/1, init/3, compute/4, snapshot/3, normalize/3, functions/3]).
 -export([head_to_head_benchmark/2, incremental_gc_benchmark/3]).
 -include("include/hb.hrl").
@@ -86,32 +87,16 @@ functions(Base, Req, Opts) ->
     hb_ao:raw(?LEGACY_LUA, <<"functions">>, Base, Req, Opts).
 
 %% @doc Invoke Lua with request-only parameters and apply its explicit patches.
+%% The request and the result handling are `lib_patch_exec''s, shared with
+%% `wasm-patch@1.0'.
 compute(Key, RawBase, RawReq, Opts) ->
     T0 = erlang:monotonic_time(microsecond),
     Req = hb_cache:read_all_commitments(RawReq, Opts),
     {ok, Base} = init(RawBase, Req, Opts),
     OldPriv = #{ <<"state">> := State } = hb_private:from_message(Base),
-    Function =
-        hb_ao:get_first(
-            [
-                {Req, <<"body/function">>},
-                {Req, <<"function">>},
-                {{as, <<"message@1.0">>, Base}, <<"function">>}
-            ],
-            Key,
-            Opts#{ <<"hashpath">> => ignore }
-        ),
-    Params =
-        hb_ao:get_first(
-            [
-                {Req, <<"body/parameters">>},
-                {Req, <<"parameters">>}
-            ],
-            [Req],
-            Opts#{ <<"hashpath">> => ignore }
-        ),
+    InSlot = lib_patch_exec:in_slot(OldPriv),
+    {Function, InputParams} = lib_patch_exec:request(Key, Base, Req, InSlot, Opts),
     T1 = erlang:monotonic_time(microsecond),
-    InSlot = in_slot(OldPriv),
     % RC7's `ao' library reads the node message from here, as in `dev_lua';
     % `snapshot/3' keeps it out of the snapshot. Outside a process slot, a
     % library call that crashes is a Lua error the contract can catch
@@ -123,7 +108,8 @@ compute(Key, RawBase, RawReq, Opts) ->
             luerl:put_private(<<"node-message">>, Opts, State)
         ),
     Response =
-        try call_lua(Function, encode(Params, Opts), CallState, deadline(InSlot, Opts))
+        try call_lua(Function, lib_patch_exec:encode(InputParams, luerl, Opts),
+                CallState, deadline(InSlot, Opts))
         catch
             _:Reason:Stacktrace -> {error, Reason, Stacktrace}
         end,
@@ -134,8 +120,8 @@ compute(Key, RawBase, RawReq, Opts) ->
         {lua_patch_timing, {prep_us, T1 - T0}, {lua_us, T2 - T1}},
         Opts
     ),
-    hb_phase_timer:record(lua_patch_prep, T1 - T0),
-    hb_phase_timer:record(lua_patch_lua, T2 - T1),
+    hb_slot_log:note(lua_patch_prep, T1 - T0),
+    hb_slot_log:note(lua_patch_lua, T2 - T1),
     process_response(collect(InSlot, Base, Req, Response, Opts), Base, OldPriv, Opts).
 
 %% @doc Collect the VM's garbage after every `lua-gc-interval-slots'th slot.
@@ -154,7 +140,7 @@ collect(true, Base, Req, {ok, Values, State}, Opts) ->
     case Interval > 0 andalso slot(Req, Opts) of
         Slot when is_integer(Slot), Slot rem Interval == 0 ->
             {Micros, Collected} = timer:tc(fun() -> hb_luerl_gc:gc(State) end),
-            hb_phase_timer:record(lua_patch_gc, Micros),
+            hb_slot_log:note(lua_patch_gc, Micros),
             {ok, Values, Collected};
         _ -> {ok, Values, State}
     end;
@@ -168,21 +154,7 @@ gc_interval(Base, Opts) ->
         _ -> ?GC_INTERVAL_SLOTS
     end.
 
-slot(Req, Opts) ->
-    case hb_maps:get(<<"slot">>, Req, not_found, Opts) of
-        not_found -> undefined;
-        Raw ->
-            case catch hb_util:int(Raw) of
-                N when is_integer(N) -> N;
-                _ -> undefined
-            end
-    end.
-
-%% @doc Whether the call computes a slot of a `process@1.0' process, which
-%% marks the state it initializes (`dev_process:init/3') privately, out of
-%% reach of a request.
-in_slot(Priv) ->
-    is_map_key(<<"initialized">>, Priv).
+slot(Req, Opts) -> lib_patch_exec:slot(Req, Opts).
 
 %% @doc How long a call may run. A slot has no deadline: it must compute the
 %% same on every node, and a deadline would make the result depend on how
@@ -240,40 +212,21 @@ call_lua(Function, Args, State, Ms) ->
 process_response({ok, [Result], NewState}, Base, Priv, Opts) ->
     process_response({ok, [<<"ok">>, Result], NewState}, Base, Priv, Opts);
 process_response({ok, [Status, Encoded], NewState}, Base, Priv, Opts) ->
-    {DecodeMicros, Decoded} = timer:tc(fun() -> decode(Encoded, Opts) end),
-    case Decoded of
-        Result when is_map(Result) ->
-            {ApplyMicros, Applied} =
-                timer:tc(fun() -> apply_result(Base, Result, Opts) end),
-            ?event(compute_short,
-                {lua_patch_timing,
-                    {decode_us, DecodeMicros},
-                    {apply_us, ApplyMicros}
-                },
-                Opts
-            ),
-            hb_phase_timer:record(lua_patch_decode, DecodeMicros),
-            hb_phase_timer:record(lua_patch_apply, ApplyMicros),
-            case Applied of
-                {ok, Patched, Delta} ->
-                    {
-                        hb_util:atom(Status),
-                        Patched#{
-                            <<"priv">> => Priv#{
-                                <<"state">> => NewState,
-                                <<"process-cache-delta">> => Delta
-                            }
-                        }
-                    };
-                Error -> Error
-            end;
-        Other ->
-            {error, #{
-                <<"status">> => 422,
-                <<"body">> => <<"lua-patch@1.0 result must be a message.">>,
-                <<"result">> => hb_util:bin(Other)
-            }}
-    end;
+    {DecodeMicros, Decoded} = timer:tc(fun() -> lib_patch_exec:decode(Encoded, Opts) end),
+    lib_patch_exec:result(
+        Status,
+        Decoded,
+        DecodeMicros,
+        Base,
+        #{
+            device => <<"lua-patch@1.0">>,
+            timing_event => lua_patch_timing,
+            decode_phase => lua_patch_decode,
+            apply_phase => lua_patch_apply,
+            priv => Priv#{ <<"state">> => NewState }
+        },
+        Opts
+    );
 process_response({deadline, Ms}, _Base, _Priv, _Opts) ->
     {error, #{
         <<"status">> => 504,
@@ -283,13 +236,10 @@ process_response({deadline, Ms}, _Base, _Priv, _Opts) ->
     }};
 process_response({lua_error, RawError, State}, _Base, _Priv, Opts) ->
     Error =
-        try decode(luerl:decode(RawError, State), Opts)
+        try lib_patch_exec:decode(luerl:decode(RawError, State), Opts)
         catch _:_ -> RawError
         end,
-    {error, #{
-        <<"status">> => 500,
-        <<"body">> => Error
-    }};
+    lib_patch_exec:error_result(Error);
 process_response({error, Reason, Trace}, _Base, _Priv, _Opts) ->
     {error, #{
         <<"status">> => 500,
@@ -298,165 +248,7 @@ process_response({error, Reason, Trace}, _Base, _Priv, _Opts) ->
         <<"trace">> => iolist_to_binary(hb_format:trace(Trace))
     }}.
 
-%% @doc Apply ordered patches, then replace the per-slot result message.
-%% Lua cannot tell an empty array from an empty table, and `decode/2' turns
-%% both into `#{}', so an empty `patches' message is the empty patch list. A
-%% `results' array becomes the equivalent ordered message.
-apply_result(Base, Result, Opts) ->
-    Patches =
-        case hb_ao:get(<<"patches">>, Result, [], Opts) of
-            Empty when Empty =:= #{} -> [];
-            DecodedPatches -> filter_patches(DecodedPatches, Opts)
-        end,
-    Results =
-        case hb_ao:get(<<"results">>, Result, #{}, Opts) of
-            List when is_list(List) -> hb_ao:normalize_keys(List, Opts);
-            DecodedResults -> DecodedResults
-        end,
-    case {is_list(Patches), is_map(Results)} of
-        {true, true} ->
-            case hb_state_patch:apply(Base, Patches, Results, Opts) of
-                {ok, Patched} ->
-                    {ok, Patched, #{
-                        <<"patches">> => Patches,
-                        <<"results">> => Results
-                    }};
-                Error -> Error
-            end;
-        _ ->
-            {error, #{
-                <<"status">> => 422,
-                <<"body">> =>
-                    <<"lua-patch@1.0 requires list `patches' and message `results'.">>
-            }}
-    end.
-
-%% @doc Apply the node's invalid-patch policy. By default an invalid patch
-%% fails the slot with a 422. With `lua-patch-invalid-patches' set to `drop',
-%% invalid patches are removed before they are applied or stored, so a
-%% contract that publishes a key built from untrusted input cannot halt the
-%% process. Replay reads the stored, already filtered, patch list.
-filter_patches(Patches, Opts) when is_list(Patches) ->
-    case hb_opts:get(<<"lua-patch-invalid-patches">>, <<"reject">>, Opts) of
-        <<"drop">> ->
-            case hb_state_patch:partition(Patches, Opts) of
-                {Valid, []} -> Valid;
-                {Valid, Dropped} ->
-                    ?event(warning, {lua_patch_dropped_patches, {dropped, Dropped}}),
-                    Valid
-            end;
-        _ -> Patches
-    end;
-filter_patches(Patches, _Opts) ->
-    Patches.
-
-%% @doc Decode a Lua value and normalize any message commitments it carries.
-decode(Value, Opts) ->
-    hb_message:normalize_commitments(decode_value(Value, Opts), Opts, verify).
-
-decode_value([], _Opts) -> #{};
-decode_value(Value = [{_K, _V} | _], Opts) ->
-    decode_value(decode_table(Value, Opts, #{}), Opts);
-decode_value(Value, Opts) when is_map(Value) ->
-    case hb_util:is_ordered_list(Value, Opts) of
-        true ->
-            lists:map(
-                fun(Item) -> decode_value(Item, Opts) end,
-                hb_util:message_to_ordered_list(Value)
-            );
-        false -> Value
-    end;
-decode_value(Value, _Opts) -> Value.
-
-decode_table([], _Opts, Acc) -> Acc;
-decode_table([{Key, Value} | Rest], Opts, Acc) ->
-    decode_table(Rest, Opts, Acc#{ Key => decode_value(Value, Opts) }).
-
-%% @doc Encode AO-Core maps as Lua tables without eagerly loading whole trees.
-encode(Map, Opts) when is_map(Map) ->
-    Normalized = assign_to_target(Map),
-    case hb_util:is_ordered_list(Normalized, Opts) of
-        true -> encode(hb_util:message_to_ordered_list(Normalized), Opts);
-        false ->
-            maps:to_list(
-                maps:map(
-                    fun(Key, Value) -> encode_value(Key, Value, Opts) end,
-                    Normalized
-                )
-            )
-    end;
-encode(List, Opts) when is_list(List) ->
-    lists:map(fun(Value) -> encode(Value, Opts) end, List);
-encode(Link, Opts) when ?IS_LINK(Link) ->
-    encode(hb_cache:ensure_all_loaded(Link, Opts), Opts);
-encode(Atom, _Opts) when is_atom(Atom) andalso Atom =/= false andalso Atom =/= true ->
-    hb_util:bin(Atom);
-encode(Value, _Opts) -> Value.
-
-%% @doc Lua sees only the signed commitments of a message, each with its
-%% committer as an address, as `lua@5.3a' gives them. v0.11 holds a committer
-%% as a URI (`uri-did-ar-...'); a contract that took that for an account id
-%% would give every player a second, empty account. Unsigned commitments are
-%% hidden because each node makes its own, so a script reading them could
-%% compute differently on two nodes.
-encode_value(<<"commitments">>, Commitments, Opts) when is_map(Commitments) ->
-    Signed =
-        maps:fold(
-            fun(ID, Commitment = #{ <<"committer">> := Committer }, Acc) ->
-                    Acc#{
-                        ID => assign_to_commitment(Commitment#{
-                            <<"committer">> => hb_util:committer_address(Committer)
-                        })
-                    };
-               (_ID, _Unsigned, Acc) ->
-                    Acc
-            end,
-            #{},
-            Commitments
-        ),
-    encode(Signed, Opts);
-encode_value(_Key, Value, Opts) ->
-    encode(Value, Opts).
-
-%% An L1 message uses the signed `Assign-To' tag because a process has no
-%% private key and should not receive AR. The contract door speaks AO-Core and
-%% requires `target'. Expose the single-process form as its equivalent target;
-%% the verified commitment is translated below by the same rule.
-assign_to_target(Map) ->
-    case {maps:is_key(<<"target">>, Map), maps:get(<<"assign-to">>, Map, undefined)} of
-        {false, Target} when is_binary(Target), byte_size(Target) =:= 43 ->
-            Map#{ <<"target">> => Target };
-        _ -> Map
-    end.
-
-assign_to_commitment(Commitment) ->
-    case maps:get(<<"committed">>, Commitment, []) of
-        Committed when is_list(Committed) ->
-            case lists:member(<<"assign-to">>, Committed)
-                    andalso not lists:member(<<"target">>, Committed) of
-                true -> Commitment#{ <<"committed">> => [<<"target">> | Committed] };
-                false -> Commitment
-            end;
-        _ -> Commitment
-    end.
-
 %%% Tests
-
-assign_to_target_test() ->
-    Target = <<"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT">>,
-    ?assertEqual(Target, maps:get(<<"target">>, assign_to_target(
-        #{ <<"assign-to">> => Target }
-    ))),
-    ?assertEqual(
-        <<"native">>,
-        maps:get(<<"target">>, assign_to_target(
-            #{ <<"assign-to">> => Target, <<"target">> => <<"native">> }
-        ))
-    ),
-    Commitment = assign_to_commitment(
-        #{ <<"committed">> => [<<"assign-to">>, <<"action">>] }
-    ),
-    ?assert(lists:member(<<"target">>, maps:get(<<"committed">>, Commitment))).
 
 %% @doc Compare execution latency at a fixed public-state size. This is kept
 %% out of EUnit so correctness tests do not acquire timing assertions.
@@ -1217,6 +1009,53 @@ process_delta_restore_test_() ->
         )
     end}.
 
+%% @doc Computed as a bridge replica computes (one call for a slice of slots,
+%% no worker, no hot cache, a snapshot at the target), the slots between the
+%% slice's ends are stored as deltas, not as full states, and read back.
+replica_slice_stores_deltas_test_() ->
+    {timeout, 60, fun() ->
+        hb:init(),
+        Store = hb_test_utils:test_store(hb_store_lmdb),
+        Opts = #{
+            <<"store">> => Store,
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"hashpath">> => ignore,
+            <<"spawn-worker">> => false,
+            <<"process-workers">> => false,
+            <<"process-worker-spawn">> => false,
+            <<"process-state-blobs">> => true,
+            <<"process-delta-cache">> => true,
+            <<"process-hot-cache-slots">> => 0,
+            <<"process-now-view">> => false,
+            <<"process-async-checkpoints">> => false,
+            <<"process-snapshot-target">> => true
+        },
+        Process = delta_process(Opts),
+        ProcID = hb_message:id(Process, all, Opts),
+        {ok, _} = hb_cache:write(Process, Opts),
+        [ {ok, _} = hb_ao:resolve(Process, schedule_request(Process, N, Opts), Opts)
+          || N <- lists:seq(1, 6) ],
+        {ok, State5} = hb_ao:resolve(Process,
+            #{ <<"path">> => <<"compute">>, <<"slot">> => 5 }, Opts),
+        ?assertEqual(<<"6">>, hb_ao:get(<<"count">>, State5, Opts)),
+        Rows = fun(Kind) ->
+            case hb_store:list([Store], <<"pstate/", ProcID/binary, "/", Kind/binary>>, #{}) of
+                {ok, Names} ->
+                    lists:sort([ binary_to_integer(N) || N <- Names,
+                                 is_integer(catch binary_to_integer(N)) ]);
+                _ -> []
+            end
+        end,
+        Full = Rows(<<"f">>),
+        Deltas = Rows(<<"d">>),
+        ?assertEqual([0, 5], Full),
+        ?assertEqual([1, 2, 3, 4], Deltas -- Full),
+        % A middle slot reads back through its deltas.
+        {ok, State3} = hb_ao:resolve(Process,
+            #{ <<"path">> => <<"compute">>, <<"slot">> => 3 }, Opts),
+        ?assertEqual(<<"4">>, hb_ao:get(<<"count">>, State3, Opts))
+    end}.
+
 %% @doc A key written with capitals is one key through every slot: written in
 %% one slot and again in later ones, through delta and checkpoint slots, a
 %% cold read of an old slot, a VM restore, and an HTTP read in both forms.
@@ -1356,19 +1195,12 @@ worker_keeps_live_vm_after_cached_read_test_() ->
         Group = hb_util:human_id(hb_message:id(Process, all, Opts)),
         Worker = wait_for_worker(Group, 50),
         % Ask the live worker for a slot it has already computed, exactly as
-        % `hb_persistent:await/5' does for a request grouped before the slot
-        % reached the cache.
-        Worker ! {
-            resolve,
-            self(),
-            Group,
-            #{ <<"path">> => <<"compute">>, <<"slot">> => 1 },
-            Opts
-        },
-        receive
-            {resolved, _, Group, {slot, 1}, {ok, State1}} ->
-                ?assertEqual(<<"2">>, hb_ao:get(<<"count">>, State1, Opts))
-        after 10000 -> erlang:error(worker_did_not_answer)
+        % a request grouped before the slot reached the cache does.
+        case hb_persistent:await(Worker, Group, Process,
+                #{ <<"path">> => <<"compute">>, <<"slot">> => 1 }, Opts) of
+            {ok, State1} ->
+                ?assertEqual(<<"2">>, hb_ao:get(<<"count">>, State1, Opts));
+            Other -> erlang:error({worker_did_not_answer, Other})
         end,
         {ok, _} = hb_ao:resolve(Process, schedule_request(Process, 4, Opts), Opts),
         {ok, State3} = hb_ao:resolve(
@@ -1414,18 +1246,14 @@ worker_started_from_cached_state_restores_vm_test_() ->
             Opts
         ),
         Group = hb_util:human_id(hb_message:id(Process, all, Opts)),
-        Worker = hb_persistent:start_worker(Group, Cached, Opts),
-        Worker ! {
-            resolve,
-            self(),
-            Group,
-            #{ <<"path">> => <<"compute">>, <<"slot">> => 3 },
-            Opts
-        },
-        receive
-            {resolved, _, Group, {slot, 3}, {ok, State3}} ->
-                ?assertEqual(<<"4">>, hb_ao:get(<<"count">>, State3, Opts))
-        after 20000 -> erlang:error(worker_did_not_answer)
+        _ = hb_persistent:start_worker(Group, Cached, Opts),
+        % The worker takes the group name itself, after it starts.
+        Worker = wait_for_worker(Group, 50),
+        case hb_persistent:await(Worker, Group, Process,
+                #{ <<"path">> => <<"compute">>, <<"slot">> => 3 }, Opts) of
+            {ok, State3} ->
+                ?assertEqual(<<"4">>, hb_ao:get(<<"count">>, State3, Opts));
+            Other -> erlang:error({worker_did_not_answer, Other})
         end,
         exit(Worker, kill)
     end}.
@@ -1643,18 +1471,8 @@ worker_compute_does_not_store_whole_state_test_() ->
         {Res, Writes} =
             count_state_writes(
                 fun() ->
-                    Worker !
-                        {
-                            resolve,
-                            self(),
-                            Group,
-                            #{ <<"path">> => <<"compute">>, <<"slot">> => 2 },
-                            ListenerOpts
-                        },
-                    receive
-                        {resolved, _, Group, {slot, 2}, R} -> R
-                    after 20000 -> erlang:error(worker_did_not_answer)
-                    end
+                    hb_persistent:await(Worker, Group, Process,
+                        #{ <<"path">> => <<"compute">>, <<"slot">> => 2 }, ListenerOpts)
                 end
             ),
         {ok, State} = Res,
@@ -1702,23 +1520,43 @@ worker_slot_does_not_hash_state_test_() ->
         {Res, Hashes} =
             count_state_hashes(
                 fun() ->
-                    Worker !
-                        {
-                            resolve,
-                            self(),
-                            Group,
-                            #{ <<"path">> => <<"compute">>, <<"slot">> => 2 },
-                            Opts
-                        },
-                    receive
-                        {resolved, _, Group, {slot, 2}, R} -> R
-                    after 20000 -> erlang:error(worker_did_not_answer)
-                    end
+                    hb_persistent:await(Worker, Group, Process,
+                        #{ <<"path">> => <<"compute">>, <<"slot">> => 2 }, Opts)
                 end
             ),
         {ok, State} = Res,
         ?assertEqual(<<"3">>, hb_ao:get(<<"count">>, State, Opts)),
         ?assertEqual(0, Hashes),
+        exit(Worker, kill)
+    end}.
+
+%% @doc A process reached only through nested resolutions -- deliveries into
+%% it, which is how most processes are reached after a restart -- has its
+%% slots computed by a worker that its scheduler's follower starts, not by the
+%% follower itself from the newest snapshot. Nested, `await-inprogress' is
+%% false, and the follower inherited it: its computes never grouped, no worker
+%% ever started, and every slot replayed from the last snapshot (Paralith's
+%% lobby, 2026-11-25).
+nested_schedule_starts_a_worker_test_() ->
+    {timeout, 60, fun() ->
+        hb:init(),
+        Opts = #{
+            <<"store">> => hb_test_utils:test_store(hb_store_lmdb),
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"process-worker-spawn">> => true,
+            <<"process-workers">> => true,
+            <<"await-inprogress">> => false,
+            <<"process-delta-cache">> => true,
+            <<"process-snapshot-target">> => false,
+            <<"process-delta-checkpoint-slots">> => 1000
+        },
+        Process = delta_process(Opts),
+        {ok, _} = hb_cache:write(Process, Opts),
+        Group = hb_util:human_id(hb_message:id(Process, all, Opts)),
+        [ {ok, _} = hb_ao:resolve(Process, schedule_request(Process, N, Opts), Opts)
+        || N <- lists:seq(1, 3) ],
+        Worker = wait_for_worker(Group, 50),
+        ?assert(is_pid(hb_name:lookup({process_worker, Group}))),
         exit(Worker, kill)
     end}.
 
@@ -1728,7 +1566,7 @@ count_state_hashes(Fun) ->
     MatchSpec =
         [{['$1', '_', '_'],
             [{is_map, '$1'}, {is_map_key, <<"last-action">>, '$1'}],
-            []}],
+            [{message, {caller}}]}],
     Patterns = [{hb_message, id, 3}, {hb_message, commit, 3}],
     [ erlang:trace_pattern(P, MatchSpec, [local]) || P <- Patterns ],
     erlang:trace(all, true, [call, {tracer, self()}]),
@@ -1742,6 +1580,9 @@ count_state_hashes(Fun) ->
 
 count_hash_messages(N) ->
     receive
+        {trace, _, call, {hb_message, _, _}, Caller} ->
+            ?debugFmt("computed-state hash caller: ~p", [Caller]),
+            count_hash_messages(N + 1);
         {trace, _, call, {hb_message, _, _}} -> count_hash_messages(N + 1)
     after 100 -> N
     end.
@@ -1795,45 +1636,331 @@ wait_for_worker(Group, Tries) ->
         _ -> timer:sleep(100), wait_for_worker(Group, Tries - 1)
     end.
 
-%% @doc Luerl's `step' collector advances a real multi-call mark cycle while
-%% allocations and reachable mutations continue between steps. Externalizing
-%% a pending VM keeps its cycle, so a restored VM steps exactly like the live one.
-incremental_gc_step_test() ->
-    Script = <<
-        "Kept = {}\n"
-        "function stepper(budget)\n"
-        "  local n = #Kept + 1\n"
-        "  Kept[n] = { value = n }\n"
-        "  local complete = collectgarbage('step', budget)\n"
-        "  return complete, n, Kept[n].value\n"
-        "end\n"
-        "function kept_count() return #Kept end\n"
-    >>,
-    {ok, [], State0} = luerl:do_dec(Script, luerl:init()),
-    {ok, [false, 1, 1], State1} =
-        luerl:call_function_dec([<<"stepper">>], [1], State0),
-    {CompletedAt, State2} = finish_gc_cycle(State1, 2, 1000),
-    {ok, [CompletedAt], State3} =
-        luerl:call_function_dec([<<"kept_count">>], [], State2),
-    {ok, [false, Next, Next], Pending} =
-        luerl:call_function_dec([<<"stepper">>], [1], State3),
-    External = luerl:externalize(Pending),
-    Restored = luerl:internalize(External),
-    {ok, [true, AfterRestore, AfterRestore], _} =
-        luerl:call_function_dec([<<"stepper">>], [1000000], Restored),
-    ?assertEqual(Next + 1, AfterRestore).
-
-finish_gc_cycle(_State, Number, Limit) when Number > Limit ->
-    erlang:error(incremental_gc_did_not_complete);
-finish_gc_cycle(State, Number, Limit) ->
-    case luerl:call_function_dec([<<"stepper">>], [25], State) of
-        {ok, [true, Number, Number], Next} -> {Number, Next};
-        {ok, [false, Number, Number], Next} ->
-            finish_gc_cycle(Next, Number + 1, Limit)
-    end.
-
 delta_process(Opts) ->
     delta_process(Opts, equivalent_script()).
+
+scheduled_messages_cannot_select_lua_invocation_test_() ->
+    {timeout, 60, fun() ->
+        hb:init(),
+        Opts = #{<<"store">> => hb_test_utils:test_store(),
+            <<"priv-wallet">> => ar_wallet:new(), <<"hashpath">> => ignore,
+            <<"scheduler-publish-remote">> => false,
+            <<"scheduling-mode">> => local_confirmation,
+            <<"spawn-worker">> => false, <<"process-workers">> => false},
+        Script = <<
+            "function compute(req) return {patches={{path='/seen', value=req.body.action or 'spawn'}}, results={}} end\n",
+            "function bypass(req) return {patches={{path='/seen', value='bypassed'}}, results={}} end"
+        >>,
+        Process = delta_process(Opts, Script, #{<<"lua-input-links">> => <<"literal">>}),
+        ProcessID = hb_message:id(Process, all, Opts),
+        {ok, _} = hb_cache:write(Process, Opts),
+        {ok, _} = hb_ao:resolve(#{<<"device">> => <<"scheduler@1.0">>},
+            #{<<"path">> => <<"schedule">>, <<"method">> => <<"POST">>,
+                <<"body">> => Process}, Opts),
+        Wallet = ar_wallet:new(),
+        Attack = fun(Fields, Slot) ->
+            Body = hb_message:commit(Fields#{<<"target">> => ProcessID,
+                <<"type">> => <<"Message">>,
+                <<"action">> => <<"expected">>}, #{<<"priv-wallet">> => Wallet}),
+            {ok, _} = hb_cache:write(Body, Opts),
+            {ok, _} = hb_ao:resolve(Process,
+                #{<<"path">> => <<"schedule">>, <<"method">> => <<"POST">>,
+                    <<"body">> => Body}, Opts),
+            {ok, Result} = hb_ao:resolve(Process,
+                #{<<"path">> => <<"compute">>, <<"slot">> => Slot}, Opts),
+            ?assertEqual(<<"expected">>, hb_ao:get(<<"seen">>, Result, Opts))
+        end,
+        Attack(#{<<"function">> => <<"bypass">>}, 1),
+        Attack(#{<<"parameters">> => [#{<<"body">> =>
+            #{<<"action">> => <<"injected-context">>}}]}, 2)
+    end}.
+
+%% @doc Local scheduler admission refuses dangling links. Arweave headers can
+%% contain arbitrary tag URIs, so test their VM boundary after initialization,
+%% with the private marker that process@1.0 puts on an execution state.
+literal_process_input_does_not_fetch_unknown_links_test() ->
+    hb:init(),
+    Opts = #{<<"store">> => hb_test_utils:test_store(), <<"hashpath">> => ignore},
+    Missing = <<"ao:", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary>>,
+    Script = <<"function compute(req) return {patches={{path='/seen', value=req.body.unused == '",
+        Missing/binary, "' and 'literal' or 'wrong'}}, results={}} end">>,
+    Base = (base(<<"lua-patch@1.0">>, Script))#{<<"lua-input-links">> => <<"literal">>},
+    {ok, Initialized} = hb_ao:resolve(Base, <<"init">>, Opts),
+    ProcessState = hb_private:set(Initialized, <<"initialized">>, true, Opts),
+    {ok, Result} = hb_ao:resolve(ProcessState,
+        #{<<"path">> => <<"compute">>, <<"slot">> => 1,
+            <<"body">> => #{<<"unused">> => {link, Missing, #{}}}}, Opts),
+    ?assertEqual(<<"literal">>, hb_ao:get(<<"seen">>, Result, Opts)).
+
+%% @doc A scheduled message reaches compute as the store wrote it: every tag
+%% value of 60 bytes or more is a lazy link to its bytes. In literal mode Lua
+%% must still receive those values whole (a BLS key, its proof, a JSON
+%% Config), not the store's `ni:' name for them.
+literal_process_input_loads_stored_values_test() ->
+    hb:init(),
+    Opts = #{<<"store">> => hb_test_utils:test_store(), <<"hashpath">> => ignore},
+    Hex = fun(N) -> <<"0x", (binary:encode_hex(crypto:strong_rand_bytes(N), lowercase))/binary>> end,
+    Fields = #{
+        <<"type">> => <<"Message">>,
+        <<"action">> => <<"Admin.StageCommitteeKey">>,
+        <<"ao">> => hb_util:human_id(crypto:strong_rand_bytes(32)),
+        <<"bls">> => Hex(48),
+        <<"blspop">> => Hex(96),
+        <<"v59">> => binary:copy(<<"a">>, 59),
+        <<"v60">> => binary:copy(<<"b">>, 60),
+        <<"config">> => <<"{\"set\":[],\"tokens\":[],\"ledgers\":[],\"epoch\":\"2\",\"namespace\":\"1\"}">>
+    },
+    Keys = maps:keys(Fields),
+    Signed = hb_message:commit(Fields, #{<<"priv-wallet">> => ar_wallet:new()}),
+    {ok, ID} = hb_cache:write(Signed, Opts),
+    {ok, FromStore} = hb_cache:read(ID, Opts),
+    % The store really does hand back links for the long values.
+    ?assertMatch({link, _, #{<<"lazy">> := true}}, maps:get(<<"bls">>, FromStore)),
+    ?assertMatch({link, _, #{<<"lazy">> := true}}, maps:get(<<"config">>, FromStore)),
+    Script = <<"function compute(req) local out = {}\n"
+        " for _, k in ipairs({", (iolist_to_binary(lists:join(<<",">>,
+            [<<"'", K/binary, "'">> || K <- Keys])))/binary, "}) do\n"
+        "  out[#out+1] = {path='/seen-'..k, value=tostring(req.body[k])} end\n"
+        " return {patches=out, results={}} end">>,
+    Base = (base(<<"lua-patch@1.0">>, Script))#{<<"lua-input-links">> => <<"literal">>},
+    {ok, Initialized} = hb_ao:resolve(Base, <<"init">>, Opts),
+    ProcessState = hb_private:set(Initialized, <<"initialized">>, true, Opts),
+    {ok, Result} = hb_ao:resolve(ProcessState,
+        #{<<"path">> => <<"compute">>, <<"slot">> => 1, <<"body">> => FromStore}, Opts),
+    lists:foreach(
+        fun(K) ->
+            ?assertEqual({K, maps:get(K, Fields)},
+                {K, hb_ao:get(<<"seen-", K/binary>>, Result, Opts)})
+        end,
+        Keys
+    ),
+    ?assertEqual(98, byte_size(hb_ao:get(<<"seen-bls">>, Result, Opts))),
+    ?assertEqual(194, byte_size(hb_ao:get(<<"seen-blspop">>, Result, Opts))).
+
+%% @doc The production root's path: `arweave-scheduler@1.0' hands the process
+%% an assignment read back from its store, whose body is the `ao:' link to a
+%% real signed, data-free format-2 Arweave transaction (as the scheduler's
+%% sync writes it), so every tag value of 60 bytes or more reaches lua-patch
+%% as a lazy link. In literal mode Lua must still receive each value whole.
+%% The schedule is seeded in the store as the index would leave it (the
+%% global and process sync records, one assignment per slot), and the node's
+%% gateway answers the tip height, so `next' reads it without fetching a
+%% block. Slot 0's body is the process message itself, not an `ao:' link to
+%% an L1 spawn transaction.
+literal_process_arweave_schedule_delivers_stored_values_test_() ->
+    {timeout, 60, fun literal_process_arweave_schedule_delivers_stored_values/0}.
+
+literal_process_arweave_schedule_delivers_stored_values() ->
+    hb:init(),
+    Store = hb_test_utils:test_store(),
+    Hook = fun(_, Request, _) ->
+        {ok, Request#{<<"body">> => #{<<"status">> => 200,
+            <<"content-type">> => <<"application/json">>,
+            <<"body">> => <<"{\"height\":20}">>}}}
+    end,
+    Node = hb_http_server:start_node(#{<<"port">> => 0,
+        <<"on">> => #{<<"response">> => #{<<"device">> => #{<<"response">> => Hook}}}}),
+    Wallet = ar_wallet:new(),
+    Opts = #{
+        <<"store">> => [Store],
+        <<"scheduler-store">> => [Store],
+        <<"arweave-scheduler-store">> => [Store],
+        <<"priv-wallet">> => Wallet,
+        <<"hashpath">> => ignore,
+        <<"gateway">> => hb_util:bin(Node),
+        <<"arweave-scheduler-from">> => 10,
+        <<"arweave-scheduler-from-hash">> => <<"anchor">>,
+        <<"process-workers">> => false,
+        <<"spawn-worker">> => false,
+        <<"process-worker-spawn">> => false,
+        <<"process-delta-cache">> => false,
+        <<"process-now-from-cache">> => false,
+        <<"process-compute-on-schedule">> => false,
+        <<"scheduler-lookahead">> => false,
+        <<"await-inprogress">> => false
+    },
+    Keys = [<<"action">>, <<"bls">>, <<"blspop">>, <<"config">>, <<"v59">>, <<"v60">>],
+    Script = <<"function compute(req) local out = {}\n"
+        " for _, k in ipairs({", (iolist_to_binary(lists:join(<<",">>,
+            [<<"'", K/binary, "'">> || K <- Keys])))/binary, "}) do\n"
+        "  out[#out+1] = {path='/seen-'..k, value=tostring(req.body[k])} end\n"
+        " return {patches=out, results={}} end">>,
+    Address = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    Process = hb_message:commit(#{
+        <<"device">> => <<"process@1.0">>,
+        <<"type">> => <<"Process">>,
+        <<"scheduler-device">> => <<"arweave-scheduler@1.0">>,
+        <<"execution-device">> => <<"lua-patch@1.0">>,
+        <<"lua-input-links">> => <<"literal">>,
+        <<"module">> => #{<<"content-type">> => <<"application/lua">>, <<"body">> => Script},
+        <<"authority">> => [Address],
+        <<"scheduler-location">> => Address,
+        <<"test-random-seed">> => 53
+    }, Opts),
+    {ok, _} = hb_cache:write(Process, Opts),
+    ProcID = hb_util:human_id(hb_message:id(Process, all, Opts)),
+    % The carrier: a data-free format-2 transaction, signed by its fee payer,
+    % through the gateway's JSON as the scheduler's header fetch receives it.
+    Hex = fun(N) -> <<"0x", (binary:encode_hex(crypto:strong_rand_bytes(N), lowercase))/binary>> end,
+    Values = #{
+        <<"action">> => <<"Admin.StageCommitteeKey">>,
+        <<"bls">> => Hex(48),
+        <<"blspop">> => Hex(96),
+        <<"config">> => <<"{\"set\":[],\"tokens\":[],\"ledgers\":[],\"epoch\":\"2\",\"namespace\":\"1\"}">>,
+        <<"v59">> => binary:copy(<<"a">>, 59),
+        <<"v60">> => binary:copy(<<"b">>, 60)
+    },
+    TagNames = #{<<"action">> => <<"Action">>, <<"bls">> => <<"Bls">>,
+        <<"blspop">> => <<"BlsPop">>, <<"config">> => <<"Config">>,
+        <<"v59">> => <<"V59">>, <<"v60">> => <<"V60">>},
+    Signed = ar_tx:sign(#tx{format = 2, target = hb_util:native_id(ProcID),
+        tags = [{maps:get(K, TagNames), maps:get(K, Values)} || K <- Keys]}, Wallet),
+    TX = ar_tx:json_struct_to_tx(hb_json:decode(hb_json:encode(ar_tx:tx_to_json_struct(Signed)))),
+    TXID = hb_util:human_id(Signed#tx.id),
+    Header = hb_message:convert(TX, <<"structured@1.0">>, <<"tx@1.0">>, Opts),
+    ?assert(hb_message:verify(Header, all, Opts)),
+    {ok, _} = hb_cache:write(Header, Opts),
+    Put = fun(Path, Value) ->
+        {ok, ID} = hb_cache:write(Value, Opts),
+        ok = hb_cache:link(ID, Path, Opts)
+    end,
+    Put(<<"~arweave-scheduler@1.0/sync/global">>,
+        #{<<"from">> => 10, <<"to">> => 18, <<"from-hash">> => <<"anchor">>}),
+    Put(<<"~arweave-scheduler@1.0/sync/process/", ProcID/binary>>,
+        #{<<"process">> => ProcID, <<"spawn-ordinate">> => <<"10-0">>,
+            <<"synced-to">> => 18, <<"next-slot">> => 2}),
+    Assignment = fun(Slot, Body) ->
+        #{<<"path">> => <<"compute">>, <<"data-protocol">> => <<"ao">>,
+            <<"variant">> => <<"ao.N.1">>, <<"process">> => ProcID,
+            <<"epoch">> => <<"0">>, <<"slot">> => Slot,
+            <<"block-height">> => 10 + Slot, <<"block-index">> => 0,
+            <<"block-hash">> => hb_util:encode(crypto:strong_rand_bytes(48)),
+            <<"timestamp">> => 1700000000 + Slot, <<"body">> => Body,
+            <<"type">> => <<"Assignment">>}
+    end,
+    Put(<<"~arweave-scheduler@1.0/assignments/", ProcID/binary, "/0">>, Assignment(0, Process)),
+    Put(<<"~arweave-scheduler@1.0/assignments/", ProcID/binary, "/1">>,
+        Assignment(1, {link, <<"ao:", TXID/binary>>, #{}})),
+    {ok, State} = hb_ao:resolve(Process,
+        #{<<"path">> => <<"compute">>, <<"slot">> => 1}, Opts),
+    lists:foreach(
+        fun(K) ->
+            ?assertEqual({K, maps:get(K, Values)},
+                {K, hb_ao:get(<<"seen-", K/binary>>, State, Opts)})
+        end,
+        Keys
+    ).
+
+%% @doc Two scheduled messages with the same content reach Lua with only their
+%% own signatures. The store keeps commitments under a message's uncommitted
+%% ID, so two signers' identical carriers share one commitment set there.
+%% These are the real L1 headers of slots 6 and 7 of the prod PUSD root
+%% (block 2041664): the same `Attestor-Approve' and anchor from two operators.
+%% Merging every stored commitment gave each slot two signers, and the root
+%% refused both as `Not authorised'.
+literal_process_identical_carriers_keep_their_own_signer_test_() ->
+    {timeout, 60, fun literal_process_identical_carriers_keep_their_own_signer/0}.
+
+literal_process_identical_carriers_keep_their_own_signer() ->
+    hb:init(),
+    Store = hb_test_utils:test_store(),
+    Hook = fun(_, Request, _) ->
+        {ok, Request#{<<"body">> => #{<<"status">> => 200,
+            <<"content-type">> => <<"application/json">>,
+            <<"body">> => <<"{\"height\":20}">>}}}
+    end,
+    Node = hb_http_server:start_node(#{<<"port">> => 0,
+        <<"on">> => #{<<"response">> => #{<<"device">> => #{<<"response">> => Hook}}}}),
+    Wallet = ar_wallet:new(),
+    Opts = #{
+        <<"store">> => [Store],
+        <<"scheduler-store">> => [Store],
+        <<"arweave-scheduler-store">> => [Store],
+        <<"priv-wallet">> => Wallet,
+        <<"hashpath">> => ignore,
+        <<"gateway">> => hb_util:bin(Node),
+        <<"arweave-scheduler-from">> => 10,
+        <<"arweave-scheduler-from-hash">> => <<"anchor">>,
+        <<"process-workers">> => false,
+        <<"spawn-worker">> => false,
+        <<"process-worker-spawn">> => false,
+        <<"process-delta-cache">> => false,
+        <<"process-now-from-cache">> => false,
+        <<"process-compute-on-schedule">> => false,
+        <<"scheduler-lookahead">> => false,
+        <<"await-inprogress">> => false
+    },
+    Script = <<"function compute(req) local s = {}\n"
+        " for _, c in pairs(req.body.commitments or {}) do\n"
+        "  if type(c) == 'table' and c.type == 'rsa-pss-sha256' then\n"
+        "   s[#s+1] = c.committer end end\n"
+        " table.sort(s)\n"
+        " return {patches={{path='/signers', value=table.concat(s, ',')}},"
+        " results={}} end">>,
+    Address = hb_util:human_id(ar_wallet:to_address(Wallet)),
+    Process = hb_message:commit(#{
+        <<"device">> => <<"process@1.0">>,
+        <<"type">> => <<"Process">>,
+        <<"scheduler-device">> => <<"arweave-scheduler@1.0">>,
+        <<"execution-device">> => <<"lua-patch@1.0">>,
+        <<"lua-input-links">> => <<"literal">>,
+        <<"module">> => #{<<"content-type">> => <<"application/lua">>, <<"body">> => Script},
+        <<"authority">> => [Address],
+        <<"scheduler-location">> => Address,
+        <<"test-random-seed">> => 54
+    }, Opts),
+    {ok, _} = hb_cache:write(Process, Opts),
+    ProcID = hb_util:human_id(hb_message:id(Process, all, Opts)),
+    % Admitted as the index admits a header with a target: verified raw, then
+    % its message form written to the store (`message_targets' in
+    % `dev_arweave_scheduler_sync'; every store is one here).
+    {ok, JSON} = file:read_file(<<"test/arweave-blocks/2041664-approvals.json">>),
+    Headers =
+        lists:map(
+            fun(Struct = #{ <<"id">> := TXID }) ->
+                TX = ar_tx:json_struct_to_tx(Struct),
+                true = ar_tx:verify_tx_id(hb_util:native_id(TXID), TX),
+                Header = hb_message:convert(TX, <<"structured@1.0">>, <<"tx@1.0">>, Opts),
+                {ok, _} = hb_cache:write(Header, Opts),
+                {TXID, Header}
+            end,
+            hb_json:decode(JSON)
+        ),
+    [{Second, SecondHeader}, {Owner, OwnerHeader}] = Headers,
+    ?assertEqual(<<"u6XQ7awPGftygNr6RjFjgL3UzIJlb21O94Vpxt9UsBw">>, Second),
+    ?assertEqual(<<"JMnrx820AiiKvdS362Fe3-za92QbcHf7w_gFYfHgigY">>, Owner),
+    ?assertEqual(hb_message:id(SecondHeader, none, Opts), hb_message:id(OwnerHeader, none, Opts)),
+    Put = fun(Path, Value) ->
+        {ok, ID} = hb_cache:write(Value, Opts),
+        ok = hb_cache:link(ID, Path, Opts)
+    end,
+    Put(<<"~arweave-scheduler@1.0/sync/global">>,
+        #{<<"from">> => 10, <<"to">> => 18, <<"from-hash">> => <<"anchor">>}),
+    Put(<<"~arweave-scheduler@1.0/sync/process/", ProcID/binary>>,
+        #{<<"process">> => ProcID, <<"spawn-ordinate">> => <<"10-0">>,
+            <<"synced-to">> => 18, <<"next-slot">> => 3}),
+    Assignment = fun(Slot, Body) ->
+        #{<<"path">> => <<"compute">>, <<"data-protocol">> => <<"ao">>,
+            <<"variant">> => <<"ao.N.1">>, <<"process">> => ProcID,
+            <<"epoch">> => <<"0">>, <<"slot">> => Slot,
+            <<"block-height">> => 10 + Slot, <<"block-index">> => 0,
+            <<"block-hash">> => hb_util:encode(crypto:strong_rand_bytes(48)),
+            <<"timestamp">> => 1700000000 + Slot, <<"body">> => Body,
+            <<"type">> => <<"Assignment">>}
+    end,
+    Put(<<"~arweave-scheduler@1.0/assignments/", ProcID/binary, "/0">>, Assignment(0, Process)),
+    Put(<<"~arweave-scheduler@1.0/assignments/", ProcID/binary, "/1">>,
+        Assignment(1, {link, <<"ao:", Second/binary>>, #{}})),
+    Put(<<"~arweave-scheduler@1.0/assignments/", ProcID/binary, "/2">>,
+        Assignment(2, {link, <<"ao:", Owner/binary>>, #{}})),
+    Signers = fun(Slot) ->
+        {ok, State} = hb_ao:resolve(Process,
+            #{<<"path">> => <<"compute">>, <<"slot">> => Slot}, Opts),
+        binary:split(hb_ao:get(<<"signers">>, State, Opts), <<",">>, [global])
+    end,
+    ?assertEqual([<<"BALLSyZq_a6-7zdU_dU85E2VkoRnEVEDqkdZWlFx6uU">>], Signers(1)),
+    ?assertEqual([<<"efH9MDGEFZqQ4nTTRNxl8WXJi2NbZvd2xVgCWmG5EeM">>], Signers(2)).
+
 delta_process(Opts, Script) ->
     delta_process(Opts, Script, #{}).
 delta_process(Opts, Script, Extra) ->

@@ -171,6 +171,32 @@ message to schedule."}`.
      no signers, or one that fails `message@1.0` `verify`, is rejected with
      `{status: 400, body: "Message is not valid.", reason: "Given message is
      invalid."}`.
+  3a. **Schedule hook.** If the node configures handlers for `on/schedule`
+     (`hb_hook`), they run on the verified message before anything is assigned
+     or written, for a process definition too. The hook request carries:
+     `body` (the committed subject message), `process` (the target process ID),
+     `source`, and `priv/hook-caller: kernel`. `source` is `http` when the
+     scheduling request came through the HTTP request path (then `priv/ip` is
+     the client's address and `priv/request` the scheduling request itself,
+     so a handler can tell who chose the process), `delivery` when this node's deliverer posts a
+     local process's outbox message (then `from-process` is the sending
+     process, which the deliverer stamped and signed), or `local` for anything
+     else the node schedules itself (its node processes, internal callers). It
+     is decided from private keys the node's own code sets on the scheduling
+     request, never from the message's tags, and a request parsed from HTTP is
+     `http` whatever else its private keys say. A handler result
+     `{error, Map}` refuses the message and nothing is assigned, written or
+     indexed, so the same signed message can be posted again later; any other
+     result proceeds. A refusal keeps `Map`'s `status` if it is 400–599, and
+     is 403 otherwise; a refused delivery is always 402, which its deliverer
+     retries, so a handler can never make a deliverer drop, redirect or finish
+     a message. With no handler the only cost is the hook lookup.
+
+     The hook also runs, with `source: delivery` and `remote: true`, on an
+     outbox delivery that leaves this node for another scheduler: when the
+     scheduler proxies it (the remote branch of step 2, before it is sent) and
+     when the deliverer posts it to a location a 307 named. Other proxied
+     messages do not pass it; their scheduler decides.
   4. **Assign** the next slot to the message: construct, commit, and persist the
      assignment of §5 (this is the only point at which `current` advances; see
      §6 for the serialization guarantee). If the subject is itself a
@@ -580,6 +606,7 @@ binary-body maps). The triggering conditions:
 | `POST`: subject message cannot be fully loaded | `{status: 404, body: "Cannot fully load message to schedule."}` |
 | `POST`: committed components fail validation | `{status: 400, body: "Message invalid: Committed components cannot be validated.", reason}` |
 | `POST`: subject fails the verification policy | `{status: 400, body: "Message is not valid.", reason: "Given message is invalid."}` |
+| `POST`: an `on/schedule` handler refuses the message | the handler's error map, with `status` 403 unless it gives one from 400 to 599; 402 for a delivery |
 | `POST`/read: no scheduler binding found for the process | `"No scheduler information provided."` |
 | `POST` to a legacy process without an ANS-104 signature | `{status: 422, body: "Process resides on legacy scheduler. Message must be signed with ANS-104."}` |
 | legacy POST: message cannot be encoded for the legacy scheduler | `{status: 422, body: "Incorrect encoding. Scheduler has variant: ao.TN.1"}` |

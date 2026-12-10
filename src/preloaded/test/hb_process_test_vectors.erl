@@ -5,6 +5,8 @@
 %%% Helpers used by other devices that utilize `~process@1.0'.
 -export([init/0, aos_process/0, aos_process/1, test_process/0, wasm_process/1]).
 -export([schedule_aos_call/2, schedule_aos_call/3]).
+-export([lua_process/2, lua_patch_process/2, schedule_test_message/4]).
+-export([pstate_slots/3]).
 
 init() -> application:ensure_all_started(hb).
 
@@ -111,6 +113,43 @@ lua_process(Script, Opts) ->
         ),
         Opts#{ <<"priv-wallet">> => Wallet }
     ).
+
+%% @doc Generate a process whose execution device is `lua-patch@1.0' (a
+%% delta process: `lib_process_cache' stores its slots as patches), running
+%% the given Lua script.
+lua_patch_process(Script, Opts) ->
+    Wallet = hb_opts:get(priv_wallet, hb:wallet(), Opts),
+    hb_message:commit(
+        hb_maps:merge(
+            hb_message:uncommitted(base_process(Opts), Opts),
+            #{
+                <<"execution-device">> => <<"lua-patch@1.0">>,
+                <<"module">> => #{
+                    <<"content-type">> => <<"application/lua">>,
+                    <<"body">> => Script
+                }
+            },
+            Opts
+        ),
+        Opts#{ <<"priv-wallet">> => Wallet }
+    ).
+
+%% @doc The slots of one kind of `pstate/' row (`d', `f', `s', `o', `x') a
+%% process holds in the first store of `Opts', ascending.
+pstate_slots(ProcID, Kind, Opts) ->
+    [Store | _] =
+        case hb_opts:get(<<"store">>, [], Opts) of
+            M when is_map(M) -> [M];
+            L -> L
+        end,
+    Prefix = <<"pstate/", (hb_util:human_id(ProcID))/binary, "/", Kind/binary>>,
+    % Checkpoints may be in their own environment (`hb_store_pstate').
+    case hb_store_pstate:list(Store, Prefix) of
+        {ok, Names} ->
+            lists:sort([ binary_to_integer(N) || N <- Names,
+                         is_integer(catch binary_to_integer(N)) ]);
+        _ -> []
+    end.
 
 %% @doc Generate a device that has a stack of two `dev_test's for 
 %% execution. This should generate a message state has doubled 
@@ -291,6 +330,36 @@ test_device_compute_test_parallel() ->
     ?event({computed_message, {res, Res}}),
     ?assertEqual(1, hb_ao:get(<<"results/assignment-slot">>, Res, Opts)),
     ?assertEqual([1,1,0,0], hb_ao:get(<<"already-seen">>, Res, Opts)).
+
+changed_state_is_not_cached_test_parallel() ->
+    Opts = test_opts(),
+    Base = test_process(Opts),
+    schedule_test_message(Base, <<"TEST TEXT 1">>, Opts),
+    schedule_test_message(Base, <<"TEST TEXT 2">>, Opts),
+    {ok, Slot0} = hb_ao:resolve(
+        Base,
+        #{ <<"path">> => <<"compute">>, <<"slot">> => 0 },
+        Opts
+    ),
+    {ok, Changed} = hb_ao:resolve(
+        Slot0,
+        #{ <<"path">> => <<"set">>, <<"test-extra">> => <<"caller-key">> },
+        Opts
+    ),
+    {ok, _} = hb_ao:resolve(
+        Changed,
+        #{ <<"path">> => <<"compute">>, <<"slot">> => 1 },
+        Opts
+    ),
+    {ok, Later} = hb_ao:resolve(
+        Base,
+        #{ <<"path">> => <<"compute">>, <<"slot">> => 1 },
+        Opts
+    ),
+    ?assertEqual(
+        not_found,
+        hb_maps:get(<<"test-extra">>, Later, not_found, Opts)
+    ).
 
 wasm_compute_test_parallel() ->
     Opts = test_opts(),
@@ -592,9 +661,6 @@ now_results_test_parallel_() ->
         ?assertEqual({ok, <<"4">>}, hb_ao:resolve(Base, <<"now/results/data">>, Opts))
     end}.
 
-%% @doc Run-9 soak: retention deletes a computed slot's row while the worker
-%% holds a later state. A read of that slot must recompute it from the nearest
-%% kept checkpoint, not answer that it is `already calculated' (an empty 400).
 %% @doc A lua@5.3a process publishes a mixed-case key (`balance-<address>',
 %% as PUSD does) on every slot. Its value stays the value: on prod e50c10a0d
 %% it became `[new, [old, ...]]' from the second write on.
@@ -612,7 +678,7 @@ compute_on_schedule_test_() ->
         }),
         Base =
             lua_process(
-                <<"function inc(base) base.count = (base.count or 0) + 1 return base end">>,
+                <<"function compute(base) base.count = (base.count or 0) + 1 return base end">>,
                 Opts
             ),
         Count = fun() ->
@@ -648,7 +714,7 @@ mixed_case_key_stays_a_value_test_() ->
         }),
         Base =
             lua_process(
-                <<"function inc(base) "
+                <<"function compute(base) "
                   "N = (N or 0) + 1 "
                   "base['balance-UEzu0jQBQIgGJnQ'] = tostring(N) "
                   "return base end">>,
@@ -667,6 +733,12 @@ mixed_case_key_stays_a_value_test_() ->
         ?assertEqual(<<"4">>, Now)
     end}.
 
+%% @doc Run-9 soak: retention deletes a computed slot's row while the worker
+%% holds a later state. A process's state only moves forward, so a read of
+%% that slot is a 410 -- not a replay from the nearest kept checkpoint or the
+%% start, and not `already calculated' (an empty 400) -- whether it is asked
+%% of the live state or of the definition, and nothing below the head is
+%% written back.
 read_below_retention_floor_test_() ->
     {timeout, 60, fun() ->
         Opts = test_opts(#{
@@ -679,7 +751,7 @@ read_below_retention_floor_test_() ->
         }),
         Base =
             lua_process(
-                <<"function inc(base) base.count = (base.count or 0) + 1 return base end">>,
+                <<"function compute(base) base.count = (base.count or 0) + 1 return base end">>,
                 Opts
             ),
         [ schedule_test_message(Base, <<"inc">>, #{ <<"path">> => <<"inc">> }, Opts)
@@ -687,16 +759,31 @@ read_below_retention_floor_test_() ->
         {ok, Head} =
             hb_ao:resolve(Base, #{ <<"path">> => <<"compute">>, <<"slot">> => 7 }, Opts),
         ?assertEqual(8, hb_ao:get(<<"count">>, Head, Opts)),
-        #{ deleted := Deleted } = hb_store_retention:retain(Opts),
+        % No age floor: only the newest checkpoints are kept, as the test needs.
+        #{ deleted := Deleted } =
+            hb_store_retention:retain(Opts#{ <<"store-retention-keep-seconds">> => 0,
+                <<"store-retention-keep-slots">> => 0 }),
         ?assert(Deleted > 0),
+        ProcID = hb_message:id(Base, all, Opts),
+        Kept = pstate_slots(ProcID, <<"f">>, Opts),
+        ?assertNot(lists:member(4, Kept)),
+        ?assertNot(lists:member(1, Kept)),
         % Read from the live state at slot 7, as the process worker does.
-        {ok, Old} =
-            hb_ao:resolve(Head, #{ <<"path">> => <<"compute">>, <<"slot">> => 4 }, Opts),
-        ?assertEqual(5, hb_ao:get(<<"count">>, Old, Opts)),
+        ?assertMatch(
+            {error, #{ <<"status">> := 410 }},
+            hb_ao:resolve(Head, #{ <<"path">> => <<"compute">>, <<"slot">> => 4 }, Opts)
+        ),
         % And from the definition, below every kept checkpoint.
-        {ok, First} =
-            hb_ao:resolve(Base, #{ <<"path">> => <<"compute">>, <<"slot">> => 1 }, Opts),
-        ?assertEqual(2, hb_ao:get(<<"count">>, First, Opts))
+        ?assertMatch(
+            {error, #{ <<"status">> := 410 }},
+            hb_ao:resolve(Base, #{ <<"path">> => <<"compute">>, <<"slot">> => 1 }, Opts)
+        ),
+        % Nothing was recomputed into the gap.
+        ?assertEqual(Kept, pstate_slots(ProcID, <<"f">>, Opts)),
+        % The kept head still reads back.
+        {ok, Again} =
+            hb_ao:resolve(Base, #{ <<"path">> => <<"compute">>, <<"slot">> => 7 }, Opts),
+        ?assertEqual(8, hb_ao:get(<<"count">>, Again, Opts))
     end}.
 
 %% @doc A slot whose execution returns an error is skipped: the error
@@ -722,6 +809,10 @@ error_slot_is_skipped_test_parallel() ->
                 end
                 function text(base)
                     return "x"
+                end
+                function compute(base, assignment)
+                    local handlers = { inc = inc, fail = fail, throw = throw, text = text }
+                    return handlers[assignment.body.path](base)
                 end
                 """
             >>,
@@ -759,22 +850,26 @@ error_slot_is_skipped_test_parallel() ->
     ),
     % A compute server that does not answer is a failure of this node, not an
     % error of the process, so the slot is not stored.
+    RemoteOpts = Opts#{
+        <<"delegated-compute-peer">> => <<"http://localhost:1">>,
+        <<"process-compute-on-schedule">> => false
+    },
     Delegated =
         hb_message:commit(
             hb_maps:merge(
-                hb_message:uncommitted(base_process(Opts), Opts),
+                hb_message:uncommitted(base_process(RemoteOpts), RemoteOpts),
                 #{ <<"execution-device">> => <<"delegated-compute@1.0">> },
-                Opts
+                RemoteOpts
             ),
-            Opts
+            RemoteOpts
         ),
-    schedule_test_message(Delegated, <<"one">>, Opts),
+    schedule_test_message(Delegated, <<"one">>, RemoteOpts),
     ?assertMatch(
         {failure, _},
         hb_ao:resolve(
             Delegated,
             #{ <<"path">> => <<"compute">>, <<"slot">> => 0 },
-            Opts#{ <<"delegated-compute-peer">> => <<"http://localhost:1">> }
+            RemoteOpts
         )
     ).
 

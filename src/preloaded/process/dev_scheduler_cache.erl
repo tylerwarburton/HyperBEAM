@@ -1,6 +1,7 @@
 %%% @doc A module that provides a cache for scheduler assignments and locations.
 -module(dev_scheduler_cache).
--export([write/3, write_spawn/2, read/3, flush/1]).
+-export([write/3, write_spawn/2, read/3, flush/1, flush_async/1, flush_async/3,
+         batch/2, hold/2]).
 -export([list/2, latest/2]).
 -export([signature_ids/2, write_message_slot/4, find_assigned/4]).
 -export([set_durable/2, clear_durable/1, durable/1, read_durable/3]).
@@ -24,6 +25,8 @@ opts(Opts) ->
 
 %% @doc Cache an assignment under the process whose schedule was requested.
 %% The assignment's own process field cannot select the cache namespace.
+%% The assignment and its message are written packed, one row each
+%% (`hb_cache', `cache-pack'), unless `scheduler-pack-messages' is false.
 write(ProcID, RawAssignment, RawOpts) ->
     Assignment = hb_cache:ensure_all_loaded(RawAssignment, RawOpts),
     Opts = opts(RawOpts),
@@ -36,7 +39,8 @@ write(ProcID, RawAssignment, RawOpts) ->
             {assignment, Assignment}
         }
     ),
-    case hb_cache:write(Assignment, Opts) of
+    Pack = hb_opts:get(<<"scheduler-pack-messages">>, true, Opts) =/= false,
+    case hb_cache:write(Assignment, Opts#{ <<"cache-pack">> => Pack }) of
         {ok, _UnsignedID} ->
             % Link the slot on the process to the signed message.
             ok = hb_cache:link(
@@ -55,11 +59,48 @@ write(ProcID, RawAssignment, RawOpts) ->
             {error, Reason}
     end.
 
+%% @doc Run `Fun' with its writes to the scheduler store held and made as one
+%% (`hb_store:batch/3'): a journaled store takes them in one writer call. A
+%% held write cannot be read back inside `Fun'. A refused batch raises.
+batch(Fun, RawOpts) ->
+    Opts = opts(RawOpts),
+    hb_store:batch(hb_opts:get(store, no_viable_store, Opts), Fun, Opts).
+
+%% @doc `batch/2' without making the writes: `{Result, Commit}', where
+%% `Commit()' makes them, from any process (`hb_store:hold/3').
+hold(Fun, RawOpts) ->
+    Opts = opts(RawOpts),
+    hb_store:hold(hb_opts:get(store, no_viable_store, Opts), Fun, Opts).
+
 %% @doc Commit the writes that the scheduler store holds in memory, such that
 %% they survive a halt of the node.
 flush(RawOpts) ->
     Opts = opts(RawOpts),
     hb_store:flush(hb_opts:get(store, no_viable_store, Opts), Opts).
+
+%% @doc Flush without waiting: the caller is sent `{flushed, Ref, Result}',
+%% `Result' being `ok' or `{error, Reason}'. Flushes asked for by many
+%% callers at once share the store's commits (see `hb_store_offsite_journal').
+flush_async(Opts) ->
+    Ref = make_ref(),
+    _ = flush_async(self(), Ref, Opts),
+    Ref.
+
+%% @doc Flush in the background, then send `{flushed, Ref, Result}' to
+%% `Caller'.
+flush_async(Caller, Ref, Opts) ->
+    spawn(
+        fun() ->
+            Result =
+                try flush(Opts) of
+                    ok -> ok;
+                    Other -> {error, Other}
+                catch Class:Reason -> {error, {Class, Reason}}
+                end,
+            Caller ! {flushed, Ref, Result}
+        end
+    ),
+    Ref.
 
 %% @doc Write the initial assignment message to the cache.
 write_spawn(RawInitMessage, Opts) ->
@@ -113,7 +154,21 @@ read(ProcID, Slot, RawOpts) ->
             {store, Store}
         }
     ),
-    case hb_cache:read(P1, Opts) of
+    % A slot this node no longer holds is read from the cold tier: its own
+    % folder on the share, the other nodes' (verified), then Arweave
+    % (`hb_store_cold'). It is verified against the process's definition,
+    % which is in the node's stores: a foreign process's never is in the
+    % scheduler's, and every slot of it was refused (`[scheduler]').
+    Found =
+        case hb_cache:read(P1, Opts) of
+            {error, not_found} ->
+                case hb_store_cold:read_assignment(ProcID, hb_util:int(Slot), RawOpts) of
+                    {ok, Cold} -> {ok, Cold};
+                    not_found -> {error, not_found}
+                end;
+            Local -> Local
+        end,
+    case Found of
         {ok, RawAssignment} ->
             % The scheduler relies on each assignment carrying its unsigned
             % commitment ID, which `hb_cache:read' does not add.
@@ -164,21 +219,35 @@ signature_ids(Msg, Opts) ->
            is_map(Comm), is_map_key(<<"committer">>, Comm) ]).
 
 %% @doc Index the slot under each of the message's signature IDs, in the
-%% scheduler's store. The scheduler writes the rows right after the
-%% assignment, and the store's commits keep write order, so what is on disk
-%% after a crash is a prefix: an assignment without its rows can only be one
-%% of the last written.
+%% scheduler's store, and the IDs under the slot (`slot-ids', what the cold
+%% tier moves into `hb_store_dedupe' when it deletes the slot locally: the
+%% IDs exactly as written, never derived again). The scheduler writes the
+%% rows right after the assignment, and the store's commits keep write order,
+%% so what is on disk after a crash is a prefix: an assignment without its
+%% rows can only be one of the last written.
 write_message_slot(_ProcID, [], _Slot, _RawOpts) -> ok;
 write_message_slot(ProcID, IDs, Slot, RawOpts) ->
     Opts = opts(RawOpts),
     ok = hb_store:write(
         hb_opts:get(store, no_viable_store, Opts),
         maps:from_list(
-            [ {message_slot_path(ProcID, ID), hb_util:bin(Slot)} || ID <- IDs ]),
+            [ {slot_ids_path(ProcID, Slot), term_to_binary(lists:usort(IDs))} |
+              [ {message_slot_path(ProcID, ID), hb_util:bin(Slot)} || ID <- IDs ] ]),
         Opts#{ <<"store-failure">> => throw }).
 
+slot_ids_path(ProcID, Slot) ->
+    hb_path:to_binary([
+        ?SCHEDULER_CACHE_PREFIX,
+        <<"slot-ids">>,
+        hb_util:human_id(ProcID),
+        hb_util:bin(Slot)
+    ]).
+
 %% @doc The slot at or below `Current' that already carries one of the
-%% signature IDs: `{ok, Slot, ID}', or `not_found'. A row is read by its exact
+%% signature IDs: `{ok, Slot, ID}', or `not_found'; or `{unavailable, Why}'
+%% when the IDs may belong to a slot the cold tier moved off local disk and
+%% its copy cannot be read (`hb_store_cold:seen/4'): the message must wait,
+%% never be assigned twice. A row is read by its exact
 %% key (one `get', which sees the writes not yet flushed too; never a prefix
 %% scan, which commits pending writes first). A row is trusted only if that
 %% slot's assignment carries the ID, so a row whose assignment never landed
@@ -187,8 +256,14 @@ find_assigned(ProcID, IDs, Current, RawOpts) ->
     Opts = opts(RawOpts),
     Store = hb_opts:get(store, no_viable_store, Opts),
     find_assigned(ProcID, IDs, Current, Store, Opts#{ <<"store-failure">> => throw }).
-find_assigned(_ProcID, [], _Current, _Store, _Opts) -> not_found;
-find_assigned(ProcID, [ID | IDs], Current, Store, Opts) ->
+find_assigned(ProcID, IDs, Current, Store, Opts) ->
+    case find_local(ProcID, IDs, Current, Store, Opts) of
+        not_found -> hb_store_cold:seen(Store, hb_util:human_id(ProcID), IDs, Opts);
+        Found -> Found
+    end.
+
+find_local(_ProcID, [], _Current, _Store, _Opts) -> not_found;
+find_local(ProcID, [ID | IDs], Current, Store, Opts) ->
     Req = #{ <<"read">> => message_slot_path(ProcID, ID), <<"exact">> => true },
     case hb_store:read(Store, Req, Opts) of
         {ok, SlotBin} ->
@@ -200,14 +275,15 @@ find_assigned(ProcID, [ID | IDs], Current, Store, Opts) ->
                             lists:member(ID,
                                 signature_ids(
                                     hb_maps:get(<<"body">>, Assignment, #{}, Opts),
-                                    Opts));
+                                    Opts)
+                                ++ dev_scheduler_admission:ids(Assignment, Opts));
                         not_found -> false
                     end,
             case Carries of
                 true -> {ok, Slot, ID};
-                false -> find_assigned(ProcID, IDs, Current, Store, Opts)
+                false -> find_local(ProcID, IDs, Current, Store, Opts)
             end;
-        _ -> find_assigned(ProcID, IDs, Current, Store, Opts)
+        _ -> find_local(ProcID, IDs, Current, Store, Opts)
     end.
 
 message_slot_path(ProcID, ID) ->
@@ -729,3 +805,26 @@ spawn_carries_referenced_image_test() ->
     {ok, Read} = hb_cache:read(ImageID, #{ <<"store">> => [Irr] }),
     ?assertEqual(hb_maps:get(<<"data">>, Image, Opts),
                  hb_maps:get(<<"data">>, hb_cache:ensure_all_loaded(Read, #{ <<"store">> => [Irr] }), Opts)).
+
+%% @doc A foreign process's slot that this node no longer holds is read from a
+%% peer's cold folder and verified against the process's definition, which is
+%% in the node's stores and never in the scheduler's: every such slot was
+%% refused (`[scheduler]'), RSA or Ed25519 scheduled alike.
+cold_foreign_slot_verified_test_() ->
+    {timeout, 120, fun() ->
+        lists:foreach(fun(KeyType) ->
+            Peer = #{ opts := POpts, p := P } = hb_store_cold:test_env("cache-peer", KeyType),
+            hb_store_cold:assign(Peer, lists:seq(0, 19), 3600000),
+            ok = hb_store_cold:tick(POpts),
+            Me = #{ opts := MOpts0 } = hb_store_cold:test_env("cache-reader", ?RSA_KEY_TYPE),
+            {ok, Proc} = hb_cache:read(P, POpts),
+            {ok, _} = hb_cache:write(hb_cache:ensure_all_loaded(Proc, POpts),
+                MOpts0#{ <<"store">> => [maps:get(main, Me)] }),
+            Cold = maps:get(<<"cold-tier">>, MOpts0),
+            MOpts = MOpts0#{ <<"cold-tier">> => Cold#{ <<"peers">> =>
+                [#{ <<"node">> => <<"peer">>,
+                    <<"path">> => list_to_binary(hb_store_cold:share(POpts)) }] } },
+            {ok, A} = read(P, 2, MOpts),
+            ?assertEqual(2, hb_util:int(hb_ao:get(<<"slot">>, A, MOpts)))
+        end, [?RSA_KEY_TYPE, ?EDDSA_KEY_TYPE])
+    end}.

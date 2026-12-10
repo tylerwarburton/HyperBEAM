@@ -63,7 +63,8 @@ build_info() ->
 
 %% @doc Get/set the node message. If the request is a `POST', we check that the
 %% request is signed by the owner of the node. If not, we return the node message
-%% as-is, aside all keys that are private (according to `hb_private').
+%% over the defaults that `hb_opts:get' falls back to, aside all keys that are
+%% private (according to `hb_private').
 -spec info(#{ _ => _ }, #{ _ => _ }, map()) -> term().
 info(_, Request, NodeMsg) ->
     {ErlStatus, Res} = case hb_ao:get(<<"method">>, Request, NodeMsg) of
@@ -82,8 +83,16 @@ info(_, Request, NodeMsg) ->
             end;
         _ ->
             ?event({get_config_req, Request, NodeMsg}),
-            DynamicKeys = add_dynamic_keys(NodeMsg),
-            {ok, filter_node_msg(DynamicKeys, NodeMsg)}
+            DynamicKeys =
+                add_dynamic_keys(
+                    hb_maps:merge(hb_opts:default_message_with_env(), NodeMsg)
+                ),
+            {ok,
+                lib_meta:without_credentials(
+                    filter_node_msg(DynamicKeys, NodeMsg),
+                    NodeMsg
+                )
+            }
     end,
     {ErlStatus, Res#{ <<"cache-control">> => <<"no-store">> }}.
 
@@ -137,26 +146,36 @@ update_node_message(Request, NodeMsg) ->
             ?event({set_node_message_fail, Request}),
             {error, #{ <<"body">> => not_authorized }};
         {ok, Authorized} ->
-            case adopt_node_message(Authorized, NodeMsg) of
-                {ok, NewNodeMsg} ->
-                    NewH = hb_opts:get(node_history, [], NewNodeMsg),
-                    {ok,
-                        #{
-                            <<"body">> =>
-                                iolist_to_binary(
-                                    io_lib:format(
-                                        "Node message updated. History: ~p"
-                                            "updates.",
-                                        [length(NewH)]
-                                    )
-                                ),
-                            <<"history-length">> => length(NewH)
-                        }
-                    };
-                {error, Reason} ->
-                    ?event({set_node_message_fail, Request, Reason}),
-                    {error, #{ <<"body">> => Reason }}
-            end
+            % An admin's update applies once for each of its `created' times.
+            lib_meta:ratcheted_apply(
+                <<"~meta@1.0/info">>,
+                <<"admin">>,
+                Authorized,
+                fun() -> adopt_authorized(Request, Authorized, NodeMsg) end,
+                NodeMsg
+            )
+    end.
+
+adopt_authorized(Request, Authorized, NodeMsg) ->
+    case adopt_node_message(Authorized, NodeMsg) of
+        {ok, NewNodeMsg} ->
+            NewH = hb_opts:get(node_history, [], NewNodeMsg),
+            {ok,
+                #{
+                    <<"body">> =>
+                        iolist_to_binary(
+                            io_lib:format(
+                                "Node message updated. History: ~p"
+                                    "updates.",
+                                [length(NewH)]
+                            )
+                        ),
+                    <<"history-length">> => length(NewH)
+                }
+            };
+        {error, Reason} ->
+            ?event({set_node_message_fail, Request, Reason}),
+            {error, #{ <<"body">> => Reason }}
     end.
 
 %% @doc Attempt to adopt changes to a node message.
@@ -498,7 +517,18 @@ uninitialized_node_test() ->
     Node = hb_http_server:start_node(#{ <<"initialized">> => false }),
     {error, Res} = hb_http:get(Node, <<"/key1?1.key1=value1">>, #{}),
     ?event({res, Res}),
-    ?assertEqual(<<"Node must be initialized before use.">>, Res).
+    ?assertEqual(<<"Node must be initialized before use.">>, Res),
+    % An uncommitted `path` header cannot select another request.
+    ?assertEqual(
+        {error, <<"Node must be initialized before use.">>},
+        hb_http:request(
+            <<"GET">>,
+            Node,
+            <<"/~meta@1.0/info">>,
+            #{ <<"path">> => <<"/~message@1.0/id?1.a=1">> },
+            #{}
+        )
+    ).
 
 %% @doc Test that a permanent node message cannot be changed.
 permanent_node_message_test() ->
@@ -717,3 +747,39 @@ buildinfo_test() ->
         {ok, maps:get(<<"build-time">>, BuildInfo)},
         hb_http:get(Node, <<"/~meta@1.0/build/build-time">>, #{})
     ).
+
+%% @doc `scheduler-key-type' makes the node's scheduling key at
+%% `scheduler-key-location' on first start, of that type, and reads the same
+%% key after; a key file of another type, or an unknown type, stops the node.
+%% Unset, the node has no scheduling key of its own.
+scheduler_key_type_test() ->
+    Dir = <<"cache-TEST/scheduler-key-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary>>,
+    Ed = <<Dir/binary, "/ed25519.json">>,
+    Opts = #{ <<"scheduler-key-type">> => <<"ed25519">>, <<"scheduler-key-location">> => Ed,
+        <<"scheduler-default-commitment-spec">> => <<"ans104@1.0">> },
+    Wallet = hb:scheduler_wallet(Opts),
+    ?assertEqual(?EDDSA_SIGN_TYPE, maps:get(<<"type">>, Wallet)),
+    ?assertEqual(Wallet, ar_wallet:load_keyfile(Ed)),
+    ?assertEqual(undefined, hb:scheduler_wallet(#{})),
+    ?assertThrow({scheduler_key_type_mismatch, _, _, _},
+        hb:scheduler_wallet(Opts#{ <<"scheduler-key-type">> => <<"rsa4096">> })),
+    ?assertThrow({unsupported_scheduler_key_type, <<"secp256k1">>},
+        hb:scheduler_wallet(Opts#{ <<"scheduler-key-type">> => <<"secp256k1">> })).
+
+%% @doc An Ed25519 scheduling key under a default commitment spec that cannot
+%% sign with it (HTTP message signatures, given or by default) stops the node
+%% at start, before any key file is made; an RSA one runs under either.
+scheduler_key_type_needs_its_codec_test() ->
+    Dir = <<"cache-TEST/scheduler-key-", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary>>,
+    Ed = <<Dir/binary, "/ed25519.json">>,
+    Opts = #{ <<"scheduler-key-type">> => <<"ed25519">>, <<"scheduler-key-location">> => Ed },
+    ?assertThrow({scheduler_key_cannot_sign, {scheduler_key_type, <<"ed25519">>},
+            {scheduler_default_commitment_spec, <<"httpsig@1.0">>}, _},
+        hb:scheduler_wallet(Opts#{ <<"scheduler-default-commitment-spec">> => <<"httpsig@1.0">> })),
+    ?assertThrow({scheduler_key_cannot_sign, _, _, _}, hb:scheduler_wallet(Opts)),
+    ?assertNot(filelib:is_file(Ed)),
+    Rsa = <<Dir/binary, "/rsa.json">>,
+    ?assertMatch(#{ <<"type">> := ?RSA_SIGN_TYPE },
+        hb:scheduler_wallet(#{ <<"scheduler-key-type">> => <<"rsa4096">>,
+            <<"scheduler-key-location">> => Rsa,
+            <<"scheduler-default-commitment-spec">> => <<"httpsig@1.0">> })).

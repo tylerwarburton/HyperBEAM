@@ -44,7 +44,21 @@
 %% which are `message@1.0' core functions, and Lua public utility functions.
 device_info(Base) ->
     #{
-        default => fun compute/4,
+        default =>
+            fun(Key, Msg, Req, Opts) ->
+                KeyForm =
+                    fun(K) ->
+                        Norm = hb_ao:normalize_key(K),
+                        try hb_util:to_lower(hb_util_string:dash_chars(Norm))
+                        catch error:_ -> Norm
+                        end
+                    end,
+                BaseKeys = lists:map(KeyForm, maps:keys(Msg)),
+                case lists:member(KeyForm(Key), BaseKeys) of
+                    true -> hb_ao:raw(<<"message@1.0">>, Key, Msg, Req, Opts);
+                    false -> compute(Key, Msg, Req, Opts)
+                end
+            end,
         excludes =>
             [
                 <<"id">>,
@@ -58,7 +72,18 @@ device_info(Base) ->
                 <<"encode">>,
                 <<"decode">>
             ] ++
-            maps:keys(Base)
+            [
+                Key
+            ||
+                Key <-
+                    [
+                        <<"init">>,
+                        <<"snapshot">>,
+                        <<"normalize">>,
+                        <<"functions">>
+                    ],
+                is_map_key(Key, Base)
+            ]
     }.
 
 %% @doc Initialize the device state, loading the script into memory if it is 
@@ -360,36 +385,45 @@ compute(Key, RawBase, RawReq, Opts) ->
     OldPriv = #{ <<"state">> := State } = hb_private:from_message(Base),
     % TODO: looks like the script is injected in multiple places, does the 
     % script need to be passed?
-    % Get the Lua function to call from the base message.
+    % Get the Lua function to call. Inside a process slot (`dev_process'
+    % marks the state privately) the request is a scheduled message: input
+    % to the contract, never the choice of entry point or its arguments.
+    ReqSources =
+        case is_map_key(<<"initialized">>, OldPriv) of
+            true -> fun(_Keys) -> [] end;
+            false -> fun(Keys) -> [{Req, K} || K <- Keys] end
+        end,
     Function =
         hb_ao:get_first(
-            [
-                {Req, <<"body/function">>},
-                {Req, <<"function">>},
-                {{as, <<"message@1.0">>, Base}, <<"function">>}
-            ],
+            ReqSources([<<"body/function">>, <<"function">>]) ++
+                [{{as, <<"message@1.0">>, Base}, <<"function">>}],
             Key,
             Opts#{ <<"hashpath">> => ignore }
         ),
     ?event(debug_lua, function_found),
     case luerl:get_table_keys_dec([Function], State) of
         {ok, nil, _} -> {error, not_found};
-        _ -> call_function(Function, Base, Req, OldPriv, State, Opts)
+        _ ->
+            call_function(
+                Function,
+                ReqSources([<<"parameters">>]),
+                Base, Req, OldPriv, State, Opts
+            )
     end.
 
 %% @doc Call a function of the Lua state with the parameters that the request
-%% or the base gives, or else with the base and the request.
-call_function(Function, Base, Req, OldPriv, State, Opts) ->
+%% (outside a slot) or the base gives, or else with the base and the request.
+call_function(Function, ReqParams, Base, Req, OldPriv, State, Opts) ->
+    % The default arguments carry no private keys from the base or the request.
+    % A message in the request's `body', as a process's assignment carries,
+    % gives no arguments: they would replace the base, the process's state.
     Params =
         hb_ao:get_first(
-            [
-                {Req, <<"body/parameters">>},
-                {Req, <<"parameters">>},
-                {{as, <<"message@1.0">>, Base}, <<"parameters">>}
-            ],
+            ReqParams ++
+                [{{as, <<"message@1.0">>, Base}, <<"parameters">>}],
             [
                 hb_private:reset(Base),
-                Req,
+                hb_private:reset(Req),
                 #{}
             ],
             Opts#{ <<"hashpath">> => ignore }
@@ -1279,6 +1313,50 @@ invoke_non_compute_key_test() ->
         hb_ao:resolve(Base, <<"no_function">>, #{})
     ).
 
+fresh_base_keys_test() ->
+    Node = hb_http_server:start_node(#{ <<"priv-wallet">> => ar_wallet:new() }),
+    Keys =
+        [
+            <<"k", (integer_to_binary(rand:uniform(1 bsl 60)))/binary>>
+        ||
+            _ <- lists:seq(1, 3)
+        ],
+    Path =
+        iolist_to_binary(
+            [
+                <<"/~lua@5.3a">>,
+                [[<<"&">>, Key, <<"=v">>] || Key <- Keys],
+                <<"/">>,
+                hd(Keys)
+            ]
+        ),
+    Res = hb_http:get(Node, Path, #{}),
+    lists:foreach(
+        fun(Key) -> ?assertError(badarg, binary_to_existing_atom(Key)) end,
+        Keys
+    ),
+    ?assertEqual({ok, <<"v">>}, Res).
+
+%% @doc A Lua function reads the request without its private keys.
+request_private_keys_test() ->
+    Script = <<
+        "function has_priv(base, req)\n"
+        "  return tostring(req.priv ~= nil)\n"
+        "end\n"
+    >>,
+    Base = #{
+        <<"device">> => <<"lua@5.3a">>,
+        <<"module">> => #{
+            <<"content-type">> => <<"application/lua">>,
+            <<"body">> => Script
+        }
+    },
+    Req = #{
+        <<"path">> => <<"has_priv">>,
+        <<"priv">> => #{ <<"cookie">> => <<"marker">> }
+    },
+    ?assertEqual({ok, <<"false">>}, hb_ao:resolve(Base, Req, #{})).
+
 %% @doc Use a Lua module as a hook on the HTTP server via `~meta@1.0'.
 lua_http_hook_test() ->
     {ok, Module} = file:read_file("test/test.lua"),
@@ -1487,7 +1565,10 @@ aos_authority_not_trusted_test() ->
                         <<"action">> => <<"Eval">>,
                         <<"from-process">> => <<"1234">>
                     },
-                    Opts
+                    % A stranger's: the node's own wallet is a policy signer,
+                    % and the door refuses its unreadable stamp (400) before
+                    % the process could (`dev_scheduler_admission').
+                    #{ <<"priv-wallet">> => ar_wallet:new() }
                 )
         },
         Opts
@@ -1496,6 +1577,62 @@ aos_authority_not_trusted_test() ->
     {ok, _} = hb_ao:resolve(Process, Message, Opts#{ <<"hashpath">> => ignore }),
     {ok, Results} = hb_ao:resolve(Process, <<"now/results/output/data">>, Opts),
     ?assertEqual(<<"Message is not trusted.">>, Results).
+
+%% @doc A scheduled message is input to the contract: it cannot choose which
+%% Lua global a slot runs, nor replace the arguments it runs with.
+scheduled_messages_cannot_select_lua_invocation_test_() ->
+    {timeout, 60, fun() ->
+        hb:init(),
+        Wallet = ar_wallet:new(),
+        Opts = #{<<"store">> => hb_test_utils:test_store(),
+            <<"priv-wallet">> => Wallet, <<"hashpath">> => ignore,
+            <<"scheduler-publish-remote">> => false,
+            <<"scheduling-mode">> => local_confirmation,
+            <<"spawn-worker">> => false, <<"process-workers">> => false},
+        Script = <<
+            "function compute(base, req)\n"
+            "  base.seen = req.body and req.body.action or 'spawn'\n"
+            "  return base\n"
+            "end\n"
+            "function bypass(base, req) base.seen = 'bypassed' return base end\n"
+        >>,
+        Process = hb_message:commit(
+            #{
+                <<"device">> => <<"process@1.0">>,
+                <<"type">> => <<"Process">>,
+                <<"scheduler-device">> => <<"scheduler@1.0">>,
+                <<"execution-device">> => <<"lua@5.3a">>,
+                <<"module">> => #{
+                    <<"content-type">> => <<"application/lua">>,
+                    <<"body">> => Script
+                },
+                <<"scheduler-location">> =>
+                    hb_util:human_id(ar_wallet:to_address(Wallet))
+            },
+            Opts
+        ),
+        ProcessID = hb_message:id(Process, all, Opts),
+        {ok, _} = hb_cache:write(Process, Opts),
+        {ok, _} = hb_ao:resolve(#{<<"device">> => <<"scheduler@1.0">>},
+            #{<<"path">> => <<"schedule">>, <<"method">> => <<"POST">>,
+                <<"body">> => Process}, Opts),
+        Sender = ar_wallet:new(),
+        Attack = fun(Fields, Slot) ->
+            Body = hb_message:commit(Fields#{<<"target">> => ProcessID,
+                <<"type">> => <<"Message">>,
+                <<"action">> => <<"expected">>}, #{<<"priv-wallet">> => Sender}),
+            {ok, _} = hb_cache:write(Body, Opts),
+            {ok, _} = hb_ao:resolve(Process,
+                #{<<"path">> => <<"schedule">>, <<"method">> => <<"POST">>,
+                    <<"body">> => Body}, Opts),
+            {ok, Result} = hb_ao:resolve(Process,
+                #{<<"path">> => <<"compute">>, <<"slot">> => Slot}, Opts),
+            ?assertEqual(<<"expected">>, hb_ao:get(<<"seen">>, Result, Opts))
+        end,
+        Attack(#{<<"function">> => <<"bypass">>}, 1),
+        Attack(#{<<"parameters">> => [#{<<"body">> =>
+            #{<<"action">> => <<"injected-context">>}}]}, 2)
+    end}.
 
 %% @doc Benchmark the performance of Lua executions.
 aos_process_benchmark_test_() ->

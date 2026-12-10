@@ -81,6 +81,18 @@ collect_mf(_Registry, Callback) ->
             Phases
         )
     ),
+    % The node's delivery backlog: sums and maxima over every process, never
+    % a series per process (`lib_process_delivery:metrics/0').
+    lists:foreach(
+        fun({Name, Help, Value}) -> Callback(create_gauge(Name, Help, Value)) end,
+        try
+            {ok, Gauges} =
+                hb_ao:raw(<<"process@1.0">>, #{}, #{ <<"path">> => <<"deliveries">> },
+                    #{ <<"process-delivery-metrics">> => true }),
+            Gauges
+        catch _:_ -> []
+        end
+    ),
     ProcessPhases = hb_phase_timer:read_processes(),
     Callback(
         prometheus_model_helpers:create_mf(
@@ -135,6 +147,8 @@ collect_metrics(hackney_pool_in_use, Value) ->
 collect_metrics(hackney_pool_free, Value) ->
     prometheus_model_helpers:gauge_metrics([{[], Value}]);
 collect_metrics(hackney_pool_queue, Value) ->
+    prometheus_model_helpers:gauge_metrics([{[], Value}]);
+collect_metrics(_Gauge, Value) when is_number(Value) ->
     prometheus_model_helpers:gauge_metrics([{[], Value}]).
 
 %%====================================================================

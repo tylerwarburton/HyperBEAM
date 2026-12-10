@@ -4,7 +4,7 @@
 %%% an AO process.
 -module(dev_delegated_compute).
 -specification("../../../specs/delegated-compute@1.0.md").
--device_libraries([lib_process, lib_scheduler_formats]).
+-device_libraries([lib_gas_chain, lib_gas_ledger, lib_process, lib_process_cache, lib_process_delivery, lib_scheduler_formats]).
 -export([init/3, compute/3, normalize/3, snapshot/3]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -38,10 +38,58 @@ normalize(Base, _Req, Opts) ->
                 false -> hb_ao:set(Base, #{ <<"snapshot">> => unset }, Opts);
                 true ->
                     maybe
-                        {ok, _} ?= load_state(Snapshot, Opts),
+                        {ok, Checkpoint} ?= importable_checkpoint(
+                            Base, Snapshot, Opts
+                        ),
+                        {ok, _} ?= load_state(Checkpoint, Opts),
                         hb_ao:set(Base, #{ <<"snapshot">> => unset }, Opts)
                     end
             end
+    end.
+
+%% @doc Return the checkpoint if an import authority signed it, it targets the
+%% process, and it is not older than the process's latest slot.
+importable_checkpoint(Base, Snapshot, Opts) ->
+    Authorities =
+        [
+            hb_committer:uri(Authority, Opts)
+        ||
+            Authority <- hb_opts:get(genesis_wasm_import_authorities, [], Opts)
+        ],
+    ProcID = lib_process:process_id(Base, #{}, Opts),
+    maybe
+        true ?=
+            lists:any(
+                fun(Signer) -> lists:member(Signer, Authorities) end,
+                hb_message:signers(Snapshot, Opts)
+            ),
+        {ok, Checkpoint} =
+            hb_message:with_only_committed(
+                hb_message:with_only_committers(Snapshot, Authorities, Opts),
+                any,
+                Opts
+            ),
+        true ?= hb_message:verify(Checkpoint, all, Opts),
+        ProcID ?= hb_maps:get(<<"process">>, Checkpoint, Opts),
+        {ok, Slot} ?=
+            hb_util:safe_int(
+                hb_maps:get(<<"nonce">>, Checkpoint, not_found, Opts)
+            ),
+        true ?=
+            case lib_process_cache:latest(ProcID, Opts) of
+                {ok, Latest, _} when Slot < Latest -> false;
+                _ -> true
+            end,
+        {ok, Checkpoint}
+    else
+        _ ->
+            {error, #{
+                <<"status">> => 400,
+                <<"body">> =>
+                    <<"Checkpoint is not signed by an import authority, is not "
+                        "the process's checkpoint, or is older than its latest "
+                        "slot.">>
+            }}
     end.
 
 %% @doc Attempt to load a snapshot into the delegated compute server.
@@ -95,14 +143,52 @@ compute(Base, Req, Opts) ->
     {Slot, Res} =
         case Type of
             <<"Assignment">> ->
+                AssignmentSlot = hb_ao:get(<<"slot">>, Req, Opts),
                 {
-                    hb_ao:get(<<"slot">>, Req, Opts),
-                    do_compute(ProcessID, Req, Opts)
+                    AssignmentSlot,
+                    case is_assignment(
+                        Base, Req, ProcessID, AssignmentSlot, Opts
+                    ) of
+                        true -> do_compute(ProcessID, Req, Opts);
+                        false ->
+                            {failure, #{
+                                <<"status">> => 403,
+                                <<"reason">> =>
+                                    <<"Assignment is not signed by the "
+                                        "process's scheduler.">>
+                            }}
+                    end
                 };
             _ ->
                 {dryrun, do_dryrun(ProcessID, Req, Opts)}
         end,
     handle_relay_response(Base, Req, Opts, Res, OutputPrefix, ProcessID, Slot).
+
+%% @doc Return whether the signed keys of the assignment give the process and
+%% slot, and the process's scheduler signed it.
+is_assignment(Base, Req, ProcessID, Slot, Opts) ->
+    Proc = hb_maps:get(<<"process">>, Base, Base, Opts),
+    SchedulerDevice =
+        hb_util:ok(hb_device_load:reference(<<"scheduler@1.0">>, Opts)),
+    Schedulers =
+        apply(SchedulerDevice, parse_schedulers, [
+            hb_ao:get_first(
+                [{Proc, <<"scheduler">>}, {Proc, <<"scheduler-location">>}],
+                [],
+                Opts
+            )
+        ]),
+    case hb_message:with_only_committed(Req, Opts) of
+        {ok, #{ <<"process">> := ProcessID, <<"slot">> := SignedSlot }} ->
+            hb_util:safe_int(SignedSlot) == hb_util:safe_int(Slot) andalso
+                lists:any(
+                    fun(Scheduler) ->
+                        hb_message:verify(Req, [Scheduler], Opts)
+                    end,
+                    Schedulers
+                );
+        _ -> false
+    end.
 
 %% @doc Execute computation on a remote machine via relay and the JSON-Iface.
 do_compute(ProcID, Req, Opts) ->

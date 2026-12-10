@@ -87,7 +87,6 @@ admit_request(State, Raw, NodeMsg) ->
         {true, true} ->
             PricingMsg = State#{ <<"device">> => PricingDevice },
             LedgerMsg = State#{ <<"device">> => LedgerDevice },
-            Signers = hb_message:signers(Request, NodeMsg),
             PricingReq = #{
                 <<"path">> => <<"estimate">>,
                 <<"request">> => Request,
@@ -107,84 +106,24 @@ admit_request(State, Raw, NodeMsg) ->
                     % The device has estimated the cost of the request to be
                     % zero, so we proceed.
                     {ok, Raw#{ <<"body">> => Messages }};
-                {ok, _} when length(Signers) > 1 ->
-                    % The request has multiple signers, so there is no single
-                    % account to charge. We don't proceed.
-                    {error, #{
-                        <<"status">> => 422,
-                        <<"body">> =>
-                            <<"Cannot charge a request with multiple signers.">>
-                    }};
+                {error, Refusal = #{ <<"status">> := Status }}
+                        when is_integer(Status), Status >= 400, Status < 500 ->
+                    % The pricing device refuses the request for a reason it
+                    % states (a retired process: 410): the caller is told.
+                    {error, Refusal};
                 {ok, Price} ->
-                    % The device has estimated the cost of the request. We check
-                    % the user's balance to see if they have enough funds to
-                    % service the request.
-                    BalanceReq = #{
-                        <<"path">> => <<"balance">>,
-                        <<"target">> =>
-                            case Signers of
-                                [Signer] -> Signer;
-                                [] -> <<"unknown">>
-                            end,
-                        <<"request">> => Request
-                    },
-                    LedgerReq = ledger_request(LedgerDevice, BalanceReq),
-                    ?event(payment, {p4_pre_pricing_estimate, Price}),
-                    case hb_ao:resolve(LedgerMsg, LedgerReq, NodeMsg) of
-                        {ok, Sufficient} when
-                                Sufficient =:= true orelse
-                                Sufficient =:= <<"infinity">> ->
-                            % The ledger device has confirmed that the user has
-                            % enough funds for the request, so we proceed.
-                            ?event(payment,
-                                {p4_pre_ledger_response,
-                                    {balance_check, guaranteed}
-                                }
-                            ),
-                            {ok, Raw#{ <<"body">> => Messages }};
-                        {ok, Balance} when Balance >= Price ->
-                            % The user has enough funds to service the request,
-                            % so we proceed.
-                            ?event(payment,
-                                {p4_pre_ledger_response,
-                                    {balance_check, sufficient}
-                                }
-                            ),
-                            {ok, Raw#{ <<"body">> => Messages }};
-                        {ok, Balance} ->
-                            % The user does not have enough funds to service
-                            % the request, so we don't proceed.
-                            ?event(payment,
-                                {insufficient_funds,
-                                    {balance, Balance},
-                                    {price, Price}
-                                }
-                            ),
-                            {error, #{
-                                <<"status">> => 402,
-                                <<"body">> => <<"Insufficient funds">>,
-                                <<"price">> => Price,
-                                <<"balance">> => Balance
-                            }};
-                        {error, Error} ->
-                            % The ledger device is unable to process the request,
-                            % so we don't proceed.
-                            ?event(payment,
-                                {pre_ledger_validation,
-                                    {error, Error},
-                                    {base, LedgerMsg},
-                                    {req, LedgerReq}
-                                }
-                            ),
-                            {error, #{
-                                <<"status">> => 500,
-                                <<"body">> => <<"Error checking ledger balance.">>
-                            }}
-                    end;
+                    % Only a priced request needs its payers. They are
+                    % verified once, here, and handed on with the request in
+                    % `priv/p4-payers' to the ledger and to the response
+                    % hook, which no HTTP request can set.
+                    Signers = payers(Request, NodeMsg),
+                    Paying = hb_private:set(Request, <<"p4-payers">>, Signers, NodeMsg),
+                    admit_priced(Price, Signers, Paying, Raw, Messages, LedgerMsg,
+                        LedgerDevice, NodeMsg);
                 {ErrType, Err} ->
                     % The device is unable to estimate the cost of the request,
                     % so we don't proceed.
-                    ?event({p4_pricing_error, {type, ErrType}}),
+                    ?event({p4_pricing_error, {type, ErrType}, {error, Err}}),
                     {error,
                         #{
                             <<"type">> => ErrType,
@@ -193,6 +132,65 @@ admit_request(State, Raw, NodeMsg) ->
                         }
                     }
             end
+    end.
+
+%% A request with several signers has no single account to charge, and is
+%% refused. Otherwise the ledger is asked whether its signer can pay.
+admit_priced(_Price, [_, _ | _], _Request, _Raw, _Messages, _LedgerMsg, _LedgerDevice, _NodeMsg) ->
+    {error, #{
+        <<"status">> => 422,
+        <<"body">> => <<"Cannot charge a request with multiple signers.">>
+    }};
+admit_priced(Price, Signers, Request, Raw, Messages, LedgerMsg, LedgerDevice, NodeMsg) ->
+    % We check the user's balance to see if they have enough funds to service
+    % the request.
+    BalanceReq = #{
+        <<"path">> => <<"balance">>,
+        <<"target">> =>
+            case Signers of
+                [Signer] -> Signer;
+                [] -> <<"unknown">>
+            end,
+        <<"request">> => Request
+    },
+    LedgerReq = ledger_request(LedgerDevice, BalanceReq),
+    ?event(payment, {p4_pre_pricing_estimate, Price}),
+    Admitted = {ok, Raw#{ <<"body">> => Messages, <<"request">> => Request }},
+    case hb_ao:resolve(LedgerMsg, LedgerReq, NodeMsg) of
+        {ok, Sufficient} when Sufficient =:= true orelse Sufficient =:= <<"infinity">> ->
+            % The ledger device has confirmed that the user has enough funds
+            % for the request, so we proceed.
+            ?event(payment, {p4_pre_ledger_response, {balance_check, guaranteed}}),
+            Admitted;
+        {ok, Balance} when Balance >= Price ->
+            % The user has enough funds to service the request, so we proceed.
+            ?event(payment, {p4_pre_ledger_response, {balance_check, sufficient}}),
+            Admitted;
+        {ok, Balance} ->
+            % The user does not have enough funds to service the request, so
+            % we don't proceed.
+            ?event(payment, {insufficient_funds, {balance, Balance}, {price, Price}}),
+            {error, #{
+                <<"status">> => 402,
+                <<"body">> => <<"Insufficient funds">>,
+                <<"price">> => Price,
+                <<"balance">> => Balance
+            }};
+        {error, Refusal = #{ <<"status">> := Status }}
+                when is_integer(Status), Status >= 400, Status < 500 ->
+            % The ledger refuses the request for a reason it states, such as a
+            % replayed signed control: the caller is told that reason.
+            ?event(payment, {p4_pre_ledger_refusal, Refusal}),
+            {error, Refusal};
+        {error, Error} ->
+            % The ledger device is unable to process the request, so we don't
+            % proceed.
+            ?event(payment,
+                {pre_ledger_validation, {error, Error}, {base, LedgerMsg}, {req, LedgerReq}}),
+            {error, #{
+                <<"status">> => 500,
+                <<"body">> => <<"Error checking ledger balance.">>
+            }}
     end.
 
 %% @doc Postprocess the request after it has been fulfilled. Only the node's
@@ -227,12 +225,18 @@ charge_response(State, RawResponse, NodeMsg) ->
         true ->
             PricingMsg = State#{ <<"device">> => PricingDevice },
             LedgerMsg = State#{ <<"device">> => LedgerDevice },
-            PricingReq = #{
-                <<"path">> => <<"price">>,
-                <<"request">> => Request,
-                <<"body">> => Response,
-                <<"priv">> => ?HOOK_PRIV
-            },
+            % The HTTP status of the result, when the server gives it, so that
+            % a pricing device can leave a refused request unpriced.
+            PricingReq =
+                maps:merge(
+                    #{
+                        <<"path">> => <<"price">>,
+                        <<"request">> => Request,
+                        <<"body">> => Response,
+                        <<"priv">> => ?HOOK_PRIV
+                    },
+                    maps:with([<<"status">>], RawResponse)
+                ),
             ?event({post_pricing_request, PricingReq}),
             PricingRes =
                 case hb_ao:resolve(PricingMsg, PricingReq, NodeMsg) of
@@ -257,11 +261,11 @@ charge_response(State, RawResponse, NodeMsg) ->
                     ChargeReq =
                         ledger_request(
                             LedgerDevice,
-                            #{
+                            (ledger_target(LedgerMsg, NodeMsg))#{
                                 <<"path">> => <<"charge">>,
                                 <<"quantity">> => Price,
                                 <<"account">> =>
-                                    case hb_message:signers(Request, NodeMsg) of
+                                    case request_payers(Request, NodeMsg) of
                                         [Signer] -> Signer;
                                         Multiple -> Multiple
                                     end,
@@ -283,7 +287,14 @@ charge_response(State, RawResponse, NodeMsg) ->
                                 <<"request">> => Request
                             }
                         ),
-                    LedgerReq = hb_message:commit(ChargeReq, NodeMsg),
+                    % A ledger in this VM is called as the kernel, as the
+                    % hooks are; only a ledger that is a process (a Lua
+                    % ledger that pushes the charge) needs it signed.
+                    LedgerReq =
+                        case signs_charge(LedgerDevice, State, NodeMsg) of
+                            true -> hb_message:commit(ChargeReq, NodeMsg);
+                            false -> ChargeReq#{ <<"priv">> => ?HOOK_PRIV }
+                        end,
                     ?event(payment,
                         {post_charge,
                             {msg, LedgerMsg},
@@ -335,17 +346,113 @@ balance(_, Req, NodeMsg) ->
             end
     end.
 
+%% @doc The signers of a request whose signature covers its `path': a signer
+%% pays only for a path that it signed.
+path_signers(Request, NodeMsg) ->
+    [
+        Signer
+    ||
+        Signer <- hb_message:signers(Request, NodeMsg),
+        lists:member(
+            <<"path">>,
+            hb_message:committed(
+                Request,
+                #{ <<"committers">> => [Signer] },
+                NodeMsg
+            )
+        )
+    ].
+
 %% @doc A hook-only key runs only when the node's lifecycle hook calls it. The
 %% server marks the hook request in a private key. A request over HTTP cannot
 %% carry private keys.
 is_hook_caller(Raw, NodeMsg) ->
     hb_private:get(<<"hook-caller">>, Raw, NodeMsg) =:= <<"kernel">>.
 
+%% @doc The accounts that a request is charged to: the committers of its
+%% commitments that are made with a private key and verify. A commitment's
+%% `committer' is whatever its sender wrote, and an `hmac-*' commitment is
+%% keyed by a secret rather than a key pair, so neither an unverified nor an
+%% HMAC commitment names a payer. The algorithm is read from `type' or `alg'.
+payers(Request, NodeMsg) when is_map(Request) ->
+    Signed =
+        case maps:get(<<"commitments">>, Request, #{}) of
+            Commitments when is_map(Commitments) ->
+                Request#{
+                    <<"commitments">> =>
+                        maps:filter(
+                            fun(_ID, C) -> is_signature(C) end,
+                            Commitments
+                        )
+                };
+            _ -> Request#{ <<"commitments">> => #{} }
+        end,
+    [
+        Signer
+    ||
+        Signer <- path_signers(Signed, NodeMsg),
+        verifies(Signed, Signer, NodeMsg)
+    ];
+payers(_Request, _NodeMsg) ->
+    [].
+
+%% @doc The payers of a request this p4 admitted: verified once, by the
+%% request hook, and carried in `priv/p4-payers'.
+request_payers(Request, NodeMsg) ->
+    case hb_private:get(<<"p4-payers">>, Request, not_found, NodeMsg) of
+        Payers when is_list(Payers) -> Payers;
+        _ -> payers(Request, NodeMsg)
+    end.
+
+verifies(Msg, Signer, NodeMsg) ->
+    try hb_message:verify(Msg, [Signer], NodeMsg) =:= true
+    catch _:_ -> false
+    end.
+
+%% @doc Whether a commitment is made with a private key: RSA-PSS, ECDSA,
+%% Ed25519/EdDSA, or ANS-104's Ethereum and Solana signature types.
+is_signature(Commitment) when is_map(Commitment) ->
+    Alg =
+        maps:get(
+            <<"type">>,
+            Commitment,
+            maps:get(<<"alg">>, Commitment, undefined)
+        ),
+    is_binary(Alg) andalso is_signature_alg(string:lowercase(Alg));
+is_signature(_) ->
+    false.
+
+is_signature_alg(<<"rsa-pss-", _/binary>>) -> true;
+is_signature_alg(<<"ecdsa-", _/binary>>) -> true;
+is_signature_alg(<<"ed25519", _/binary>>) -> true;
+is_signature_alg(<<"eddsa", _/binary>>) -> true;
+is_signature_alg(<<"ethereum">>) -> true;
+is_signature_alg(<<"typed_ethereum">>) -> true;
+is_signature_alg(<<"solana">>) -> true;
+is_signature_alg(_) -> false.
+
 refuse_caller() ->
     {error, #{
         <<"status">> => 401,
         <<"body">> => <<"Unauthorized caller.">>
     }}.
+
+%% @doc The ledger's own ID, if its device gives one. A charge gives it as its
+%% `target', so that no other ledger takes the charge.
+ledger_target(LedgerMsg, NodeMsg) ->
+    case hb_ao:resolve(LedgerMsg, <<"target">>, NodeMsg) of
+        {ok, Target} -> #{ <<"target">> => Target };
+        _ -> #{}
+    end.
+%% @doc Whether p4 signs its charge with the node's key. A signature is how a
+%% ledger outside this VM trusts the charge, and it costs an RSA signature
+%% per charged request, so p4 signs only for a Lua ledger (a script that
+%% sends the charge to a ledger process) or when the handler sets
+%% `charge-commit' to `true'. Any other ledger is called with
+%% `priv/hook-caller => kernel', which an HTTP request cannot carry.
+signs_charge(<<"lua@", _/binary>>, _State, _NodeMsg) -> true;
+signs_charge(_LedgerDevice, State, NodeMsg) ->
+    lists:member(hb_ao:get(<<"charge-commit">>, State, false, NodeMsg), [true, <<"true">>]).
 
 %% @doc Prepare a request for the ledger. A `lua@5.3a' ledger reads an
 %% Arweave committer as its address, so we convert the accounts in the request
@@ -690,7 +797,10 @@ hyper_token_ledger() ->
     Res = hb_http:get(Node, SignedReq, #{}),
     ?event({expected_failure, Res}),
     ?assertMatch({error, _}, Res),
-    % We then move 50 tokens from Alice to Bob.
+    % We then move 50 tokens from Alice to Bob. The transfer gives the ledger's
+    % signed ID as its `target'.
+    {ok, LedgerID} =
+        hb_http:get(Node, <<LedgerPath/binary, "/id?committers=all">>, #{}),
     {ok, TopupRes} =
         hb_http:post(
             Node,
@@ -701,6 +811,7 @@ hyper_token_ledger() ->
                         hb_message:commit(
                             #{
                                 <<"path">> => <<"transfer">>,
+                                <<"target">> => LedgerID,
                                 <<"quantity">> => 50,
                                 <<"recipient">> => BobAddress
                             },
@@ -729,3 +840,266 @@ hyper_token_ledger() ->
     % Finally, we check the balance of the operator. It should be 2 tokens,
     % the amount that was charged from Alice.
     ?assertMatch(2, hb_ao:get(OperatorAddress, Balances, #{})).
+
+%% @doc A commitment names a payer only if it is a private-key signature that
+%% verifies. `hb_message:signers/2' reads the `committer' field as written.
+payers_need_verified_signature_test() ->
+    Attacker = ar_wallet:new(),
+    Victim = ar_wallet:new(),
+    VictimURI = hb_test_utils:committer(Victim),
+    Opts = #{ <<"priv-wallet">> => Attacker },
+    Signed = hb_message:commit(#{ <<"path">> => <<"/x">> }, Opts),
+    ?assertEqual(
+        [hb_test_utils:committer(Attacker)],
+        payers(Signed, Opts)
+    ),
+    #{ <<"commitments">> := Comms } = Signed,
+    Rewrite =
+        fun(Changes) ->
+            Signed#{
+                <<"commitments">> =>
+                    maps:map(
+                        fun(_, C = #{ <<"committer">> := _ }) ->
+                                maps:merge(C, Changes);
+                           (_, C) -> C
+                        end,
+                        Comms
+                    )
+            }
+        end,
+    % A signature whose committer is rewritten to the victim names the victim
+    % to `signers', but does not verify.
+    Forged = Rewrite(#{ <<"committer">> => VictimURI }),
+    ?assert(lists:member(VictimURI, hb_message:signers(Forged, Opts))),
+    ?assertEqual([], payers(Forged, Opts)),
+    % The same, relabelled as an HMAC: never a payer.
+    ForgedHMAC =
+        Rewrite(#{ <<"committer">> => VictimURI, <<"type">> => <<"hmac-sha256">> }),
+    ?assert(lists:member(VictimURI, hb_message:signers(ForgedHMAC, Opts))),
+    ?assertEqual([], payers(ForgedHMAC, Opts)),
+    % An HMAC keyed by the victim's public key verifies, but on this branch its
+    % committer is the secret's own `hmac:secret:' URI, not the victim. Either
+    % way it is not a payer.
+    #{ <<"owner">> := VictimPub } = Victim,
+    SecretID = hb_util:human_id(hb_crypto:sha256(VictimPub)),
+    HMAC =
+        hb_message:commit(
+            #{ <<"path">> => <<"/x">> },
+            Opts,
+            #{
+                <<"type">> => <<"hmac-sha256">>,
+                <<"committer">> =>
+                    #{
+                        <<"device">> => <<"hmac@1.0">>,
+                        <<"body">> => <<"secret:", SecretID/binary>>,
+                        <<"priv">> => #{ <<"secret">> => VictimPub }
+                    }
+            }
+        ),
+    HMACSigners = hb_message:signers(HMAC, Opts),
+    ?assertNot(lists:member(VictimURI, HMACSigners)),
+    ?assertEqual([<<"hmac:secret:", SecretID/binary>>], HMACSigners),
+    ?assertEqual([], payers(HMAC, Opts)),
+    % A commitment that gives its algorithm as `alg' is read too.
+    ?assert(is_signature(#{ <<"alg">> => <<"rsa-pss-sha512">> })),
+    ?assert(is_signature(#{ <<"type">> => <<"ethereum">> })),
+    ?assertNot(is_signature(#{ <<"alg">> => <<"hmac-sha256">> })),
+    ?assertNot(is_signature(#{})).
+
+%% @doc Over HTTP, a request that only an HMAC commitment keyed by the
+%% victim's public key signs cannot spend the victim's account: on this branch
+%% the node refuses it at ingress (it cannot verify a secret it does not hold),
+%% and `payers/2' would not name the victim if it got that far.
+hmac_request_is_not_charged_to_victim_test() ->
+    Victim = ar_wallet:new(),
+    VictimURI = hb_test_utils:committer(Victim),
+    Processor =
+        #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => <<"simple-pay@1.0">>,
+            <<"pricing-device">> => <<"simple-pay@1.0">>
+        },
+    Node = hb_http_server:start_node(
+        #{
+            <<"simple-pay-ledger">> => #{ VictimURI => 100 },
+            <<"simple-pay-price">> => 10,
+            <<"operator">> => hb:address(),
+            <<"on">> => #{
+                <<"request">> => Processor,
+                <<"response">> => Processor
+            }
+        }
+    ),
+    #{ <<"owner">> := VictimPub } = Victim,
+    SecretID = hb_util:human_id(hb_crypto:sha256(VictimPub)),
+    HMACReq =
+        hb_message:commit(
+            #{ <<"path">> => <<"/~scheduler@1.0">> },
+            #{ <<"priv-wallet">> => ar_wallet:new() },
+            #{
+                <<"type">> => <<"hmac-sha256">>,
+                <<"committer">> =>
+                    #{
+                        <<"device">> => <<"hmac@1.0">>,
+                        <<"body">> => <<"secret:", SecretID/binary>>,
+                        <<"priv">> => #{ <<"secret">> => VictimPub }
+                    }
+            }
+        ),
+    ?assertMatch({error, _}, hb_http:get(Node, HMACReq, #{})),
+    % The victim's own signed balance query shows nothing was spent.
+    ?assertEqual(
+        {ok, 100},
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{ <<"path">> => <<"/~p4@1.0/balance">> },
+                #{ <<"priv-wallet">> => Victim }
+            ),
+            #{}
+        )
+    ).
+
+%% @doc The ledger sees the caller's IP in the request's private keys, and the
+%% pricing device sees the HTTP status of the result.
+ip_and_status_reach_devices_test() ->
+    Parent = self(),
+    Wallet = ar_wallet:new(),
+    Device =
+        #{
+            <<"estimate">> => fun(_, _, _) -> {ok, 1} end,
+            <<"price">> =>
+                fun(_, Req, Opts) ->
+                    Parent ! {price, hb_maps:get(<<"status">>, Req, none, Opts)},
+                    {ok, 0}
+                end,
+            <<"balance">> =>
+                fun(_, Req, Opts) ->
+                    Request = hb_maps:get(<<"request">>, Req, #{}, Opts),
+                    Parent ! {ip, hb_private:get(<<"ip">>, Request, none, Opts)},
+                    {ok, true}
+                end
+        },
+    Processor =
+        #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => Device,
+            <<"pricing-device">> => Device
+        },
+    Node = hb_http_server:start_node(
+        #{ <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor } }
+    ),
+    {ok, _} =
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{
+                    <<"path">> => <<"//greeting">>,
+                    <<"greeting">> => <<"Hello, world!">>
+                },
+                #{ <<"priv-wallet">> => Wallet }
+            ),
+            #{}
+        ),
+    receive {ip, IP} -> ?assertEqual(<<"127.0.0.1">>, IP)
+    after 1000 -> ?assert(false)
+    end,
+    receive {price, Status} -> ?assertEqual(200, Status)
+    after 1000 -> ?assert(false)
+    end,
+    {Refused, _} =
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{ <<"path">> => <<"/~p4@1.0/request">> },
+                #{ <<"priv-wallet">> => Wallet }
+            ),
+            #{}
+        ),
+    ?assertNotEqual(ok, Refused),
+    receive {ip, _} -> ok after 1000 -> ?assert(false) end,
+    receive {price, Status2} -> ?assert(Status2 >= 400)
+    after 1000 -> ?assert(false)
+    end.
+
+%% @doc A ledger in this VM is called as the kernel and the charge is not
+%% signed; `charge-commit' (or a Lua ledger, `hyper_token_ledger_test_')
+%% makes p4 sign it.
+charge_signed_only_for_remote_ledgers_test() ->
+    Parent = self(),
+    Wallet = ar_wallet:new(),
+    Device =
+        #{
+            <<"estimate">> => fun(_, _, _) -> {ok, 1} end,
+            <<"balance">> => fun(_, _, _) -> {ok, true} end,
+            <<"charge">> =>
+                fun(_, Req, Opts) ->
+                    Parent !
+                        {charge,
+                            hb_private:get(<<"hook-caller">>, Req, none, Opts),
+                            hb_message:signers(Req, Opts)},
+                    {ok, true}
+                end
+        },
+    Charge =
+        fun(Extra) ->
+            Processor =
+                Extra#{
+                    <<"device">> => <<"p4@1.0">>,
+                    <<"ledger-device">> => Device,
+                    <<"pricing-device">> => Device
+                },
+            Node = hb_http_server:start_node(
+                #{ <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor } }
+            ),
+            {ok, _} =
+                hb_http:get(
+                    Node,
+                    hb_message:commit(
+                        #{ <<"path">> => <<"//greeting">>, <<"greeting">> => <<"hi">> },
+                        #{ <<"priv-wallet">> => Wallet }
+                    ),
+                    #{}
+                ),
+            receive {charge, Caller, Signers} -> {Caller, Signers}
+            after 2000 -> timeout
+            end
+        end,
+    ?assertEqual({<<"kernel">>, []}, Charge(#{})),
+    ?assertMatch({none, [_]}, Charge(#{ <<"charge-commit">> => true })).
+
+%% @doc p4 finds a priced request's payers once, and hands them on in
+%% `priv/p4-payers' to the ledger's balance check and to its charge.
+payers_handed_on_test() ->
+    Parent = self(),
+    Wallet = ar_wallet:new(),
+    Payers = fun(Req, Opts) -> hb_private:get(<<"p4-payers">>, hb_maps:get(<<"request">>, Req, #{}, Opts), none, Opts) end,
+    Device =
+        #{
+            <<"estimate">> => fun(_, _, _) -> {ok, 1} end,
+            <<"balance">> =>
+                fun(_, Req, Opts) -> Parent ! {balance, Payers(Req, Opts)}, {ok, true} end,
+            <<"charge">> =>
+                fun(_, Req, Opts) -> Parent ! {charge, Payers(Req, Opts)}, {ok, true} end
+        },
+    Processor =
+        #{
+            <<"device">> => <<"p4@1.0">>,
+            <<"ledger-device">> => Device,
+            <<"pricing-device">> => Device
+        },
+    Node = hb_http_server:start_node(
+        #{ <<"on">> => #{ <<"request">> => Processor, <<"response">> => Processor } }
+    ),
+    {ok, _} =
+        hb_http:get(
+            Node,
+            hb_message:commit(
+                #{ <<"path">> => <<"//greeting">>, <<"greeting">> => <<"hi">> },
+                #{ <<"priv-wallet">> => Wallet }
+            ),
+            #{}
+        ),
+    Expected = [hb_test_utils:committer(Wallet)],
+    receive {balance, B} -> ?assertEqual(Expected, B) after 2000 -> ?assert(false) end,
+    receive {charge, C} -> ?assertEqual(Expected, C) after 2000 -> ?assert(false) end.

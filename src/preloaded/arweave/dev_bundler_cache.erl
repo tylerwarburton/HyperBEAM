@@ -19,7 +19,18 @@
     load_items/2,
     load_items/4,
     load_items/5,
-    list_item_ids/1
+    list_item_ids/1,
+    item_state/2,
+    spent/2,
+    spent/3,
+    spend/4,
+    balance/2,
+    balances/1,
+    charge/6,
+    refund/6,
+    paid/2,
+    credit/4,
+    prune/2
 ]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -75,6 +86,13 @@ tx_id(TX, Opts) when is_map(TX) ->
 
 write_tx(TX, Items, Opts) when is_map(TX) ->
     {ok, _} = hb_cache:write(TX, Opts),
+    % The bundle's items, so retention drops their rows without listing
+    % every item the bundler ever took.
+    ok = write_pseudopath(tx_items_path(tx_id(TX, Opts)),
+        iolist_to_binary(lists:join(<<",">>, [ item_id(I, Opts) || I <- Items ])),
+        Opts),
+    ok = write_pseudopath(posted_at_path(tx_id(TX, Opts)),
+        integer_to_binary(erlang:system_time(second)), Opts),
     set_tx_status(TX, <<"posted">>, Opts),
     lists:foreach(
         fun(Item) ->
@@ -84,8 +102,205 @@ write_tx(TX, Items, Opts) when is_map(TX) ->
     ),
     ok.
 
+%% @doc Mark a bundle seeded, and when: a caller that re-posts items unmined
+%% after a timeout counts it from here, not from when the item was queued.
 complete_tx(TX, Opts) ->
+    ok = write_pseudopath(seeded_at_path(tx_id(TX, Opts)),
+        integer_to_binary(erlang:system_time(second)), Opts),
     set_tx_status(TX, <<"complete">>, Opts).
+
+%% @doc Where the bundler is with an item: `queued' (in no posted bundle yet),
+%% `{posted, PostedAt}' (its bundle's transaction is posted, chunks still
+%% seeding), `{complete, SeededAt}' or `not_found'. Times are seconds; 0 for
+%% a bundle written before they were recorded.
+item_state(ItemID, Opts) ->
+    case read_pseudopath(item_path(ItemID, Opts), Opts) of
+        not_found -> not_found;
+        {ok, <<>>} -> queued;
+        {ok, TXID} ->
+            case get_tx_status(TXID, Opts) of
+                <<"complete">> -> {complete, seconds(seeded_at_path(TXID), Opts)};
+                _ -> {posted, seconds(posted_at_path(TXID), Opts)}
+            end
+    end.
+
+seeded_at_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"seeded-at">>]).
+
+posted_at_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"posted-at">>]).
+
+seconds(Path, Opts) ->
+    case read_pseudopath(Path, Opts) of
+        {ok, At} -> binary_to_integer(At);
+        not_found -> 0
+    end.
+
+tx_items_path(TXID) ->
+    hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>, TXID, <<"items">>]).
+
+%%% Spend: bundled bytes taken per signer per UTC day.
+
+spend_path(Day) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>, Day]).
+spend_path(Day, Signer) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>, Day, Signer]).
+
+%% @doc The bytes counted against `Signer' on `Day'.
+spent(Day, Signer, Opts) ->
+    case read_pseudopath(spend_path(Day, Signer), Opts) of
+        {ok, Bytes} -> binary_to_integer(Bytes);
+        not_found -> 0
+    end.
+
+%% @doc Every signer's bytes on `Day', as `[{Signer, Bytes}]'.
+spent(Day, Opts) ->
+    [ {Signer, spent(Day, Signer, Opts)} || Signer <- hb_cache:list(spend_path(Day), Opts) ].
+
+%% @doc Set `Signer''s count for `Day'. Only the bundler server calls this.
+spend(Day, Signer, Bytes, Opts) ->
+    write_pseudopath(spend_path(Day, Signer), integer_to_binary(Bytes), Opts).
+
+%%% Ledger: each signer's balance in winston, the transfers credited, and
+%%% the items paid for. A charge or a credit is one write of every row it
+%%% changes, so a crash keeps all of it or none: a transfer is never credited
+%%% twice, and an item is never charged twice. Retention keeps the paid rows:
+%%% a signed item stays public, so anyone can post it again years later.
+
+balance_path(Signer) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"balance">>, Signer]).
+credited_path(TXID) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"credit">>, TXID]).
+paid_path(ItemID) -> hb_path:to_binary([?BUNDLER_PREFIX, <<"paid">>, ItemID]).
+
+%% @doc Whether item `ItemID' has been paid for. A refunded item has not.
+paid(ItemID, Opts) ->
+    case read_pseudopath(paid_path(ItemID), Opts) of
+        {ok, <<>>} -> false;
+        {ok, _} -> true;
+        not_found -> false
+    end.
+
+%% @doc A signer's balance in winston; 0 for one never credited.
+balance(Signer, Opts) ->
+    case read_pseudopath(balance_path(Signer), Opts) of
+        {ok, W} -> binary_to_integer(W);
+        not_found -> 0
+    end.
+
+%% @doc Every signer with a balance, as `[{Signer, Winston}]'.
+balances(Opts) ->
+    [ {S, balance(S, Opts)} || S <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"balance">>]), Opts) ].
+
+%% @doc Charge `Price' winston to `Signer' for item `ItemID', and count
+%% `Size' bytes against it on `Day': `ok'; `already' for an item paid for
+%% before, however long ago; or `{unpaid, Balance, Price}'. Only `ok' changes
+%% anything. Only the bundler's ledger process calls this.
+charge(Signer, ItemID, Price, Day, Size, Opts) ->
+    case paid(ItemID, Opts) of
+        true -> already;
+        false ->
+            Balance = balance(Signer, Opts),
+            case Balance >= Price of
+                false -> {unpaid, Balance, Price};
+                true ->
+                    write_rows(#{
+                        balance_path(Signer) => integer_to_binary(Balance - Price),
+                        spend_path(Day, Signer) => integer_to_binary(spent(Day, Signer, Opts) + Size),
+                        paid_path(ItemID) => Signer
+                    }, Opts)
+            end
+    end.
+
+%% @doc Undo `charge/6' for an item the bundler did not take (its cache write
+%% failed): `ok', or `not_paid' with nothing changed. A re-post is then
+%% charged afresh. Only the bundler's ledger process calls this.
+refund(Signer, ItemID, Price, Day, Size, Opts) ->
+    case paid(ItemID, Opts) of
+        false -> not_paid;
+        true ->
+            write_rows(#{
+                balance_path(Signer) => integer_to_binary(balance(Signer, Opts) + Price),
+                spend_path(Day, Signer) => integer_to_binary(max(0, spent(Day, Signer, Opts) - Size)),
+                paid_path(ItemID) => <<>>
+            }, Opts)
+    end.
+
+%% @doc Credit `Winston' to `Signer' for transfer `TXID', once: `ok', or
+%% `already'. Only the bundler's ledger process calls this.
+credit(TXID, Signer, Winston, Opts) ->
+    case read_pseudopath(credited_path(TXID), Opts) of
+        {ok, _} -> already;
+        not_found ->
+            write_rows(#{
+                balance_path(Signer) => integer_to_binary(balance(Signer, Opts) + Winston),
+                credited_path(TXID) => Signer
+            }, Opts)
+    end.
+
+write_rows(Rows, Opts) ->
+    hb_store:write(hb_opts:get(store, no_viable_store, Opts), Rows, Opts).
+
+%%% Retention.
+
+%% @doc Delete the records of every bundle seeded before `Before' (seconds):
+%% first its items' rows, each only while it still names that bundle, then
+%% the bundle's own rows; and the spend counts of days before it. A bundle
+%% written before its item list was kept is matched by one scan of the
+%% items. Content-addressed copies of items and bundles stay: other messages
+%% may share their rows. Needs a writable LMDB store and an `elmdb' with
+%% `delete_batch/2'; without either nothing is deleted.
+prune(Before, Opts) ->
+    case deletable_db(Opts) of
+        {error, Reason} -> {error, Reason};
+        {ok, DB} ->
+            Old = [ TXID || TXID <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"tx">>]), Opts),
+                    get_tx_status(TXID, Opts) =:= <<"complete">>,
+                    seeded_at(TXID, Opts) < Before ],
+            Listed = [ {TXID, Items} || TXID <- Old,
+                    {ok, Items} <- [read_pseudopath(tx_items_path(TXID), Opts)] ],
+            Legacy = Old -- [ TXID || {TXID, _} <- Listed ],
+            Named = [ {ItemID, TXID} || {TXID, Items} <- Listed,
+                    ItemID <- binary:split(Items, <<",">>, [global, trim_all]) ]
+                ++ case Legacy of
+                    [] -> [];
+                    _ -> [ {ItemID, TXID} || ItemID <- list_item_ids(Opts),
+                            {ok, TXID} <- [read_pseudopath(item_path(ItemID, Opts), Opts)],
+                            lists:member(TXID, Legacy) ]
+                end,
+            ItemKeys = [ item_path(ItemID, Opts) || {ItemID, TXID} <- Named,
+                    read_pseudopath(item_path(ItemID, Opts), Opts) =:= {ok, TXID} ],
+            TXKeys = lists:append([ [tx_items_path(T), posted_at_path(T), seeded_at_path(T), tx_path(T, Opts)] || T <- Old ]),
+            BeforeDay = day(Before),
+            SpendKeys = [ spend_path(Day, Signer)
+                || Day <- hb_cache:list(hb_path:to_binary([?BUNDLER_PREFIX, <<"spend">>]), Opts),
+                   Day < BeforeDay,
+                   Signer <- hb_cache:list(spend_path(Day), Opts) ],
+            ok = delete(DB, ItemKeys),
+            ok = delete(DB, TXKeys ++ SpendKeys),
+            {ok, #{ bundles => length(Old), items => length(ItemKeys),
+                    spend_rows => length(SpendKeys) }}
+    end.
+
+seeded_at(TXID, Opts) -> seconds(seeded_at_path(TXID), Opts).
+
+day(Seconds) ->
+    {{Y, M, D}, _} = calendar:system_time_to_universal_time(Seconds, second),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
+
+%% The database the bundler's rows are written to: the node's first writable
+%% LMDB store (`hb_store_retention:store/1').
+deletable_db(Opts) ->
+    _ = code:ensure_loaded(elmdb),
+    case erlang:function_exported(elmdb, delete_batch, 2) of
+        false -> {error, elmdb_has_no_delete_batch};
+        true ->
+            try {ok, maps:get(<<"db">>, hb_store:find(hb_store_retention:store(Opts)))}
+            catch _:Reason -> {error, {no_writable_lmdb_store, Reason}}
+            end
+    end.
+
+delete(_DB, []) -> ok;
+delete(DB, Keys) ->
+    {Now, Rest} = lists:split(min(1000, length(Keys)), Keys),
+    {ok, _} = elmdb:delete_batch(DB, Now),
+    delete(DB, Rest).
 
 %% @doc Set the status of a bundle TX.
 set_tx_status(TX, Status, Opts) ->
@@ -225,16 +440,107 @@ basic_cache_test() ->
     ok = write_item(Item, Opts),
     ItemID = item_id(Item, Opts),
     ?assertEqual(<<>>, get_item_bundle(Item, Opts)),
+    ?assertEqual(queued, item_state(ItemID, Opts)),
     TX = new_tx(1, Opts),
     ok = write_tx(TX, [Item], Opts),
     TXID = tx_id(TX, Opts),
     ?assertEqual(TXID, get_item_bundle(Item, Opts)),
     ?assertEqual(<<"posted">>, get_tx_status(TX, Opts)),
+    ?assertMatch({posted, _}, item_state(ItemID, Opts)),
+    Before = erlang:system_time(second),
     ok = complete_tx(TX, Opts),
     ?assertEqual(<<"complete">>, get_tx_status(TX, Opts)),
+    {complete, SeededAt} = item_state(ItemID, Opts),
+    ?assert(SeededAt >= Before),
+    ?assertEqual(not_found,
+        item_state(hb_util:human_id(crypto:strong_rand_bytes(32)), Opts)),
     ?assertEqual(TX, read_cache(TXID, <<"tx@1.0">>, Opts)),
     ?assertEqual(Item, read_cache(ItemID, <<"ans104@1.0">>, Opts)),
     ok.
+
+%% @doc Retention drops a seeded bundle's rows once it is old enough, and the
+%% rows of the items that still name it; an item that moved to a newer
+%% bundle, and a bundle still seeding, keep theirs. A bundle written before
+%% item lists were kept is matched by a scan. Old spend days go; today stays.
+prune_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    ok = hb_store:start([Store], #{}, #{}),
+    Opts = #{<<"store">> => [Store]},
+    [I1, I2, I3, I4] = [ new_data_item(N, 10, Opts) || N <- [1, 2, 3, 4] ],
+    [ ok = write_item(I, Opts) || I <- [I1, I2, I3, I4] ],
+    [TX1, TX2, TX3] = [ new_tx(N, Opts) || N <- [1, 2, 3] ],
+    ok = write_tx(TX1, [I1, I2], Opts),
+    ok = complete_tx(TX1, Opts),
+    ok = write_tx(TX2, [I3], Opts),
+    % I2 went up again in TX3, which is still seeding.
+    ok = write_tx(TX3, [I2], Opts),
+    % A complete bundle with no item list: written before lists were kept.
+    Legacy = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    ok = write_pseudopath(item_path(I4, Opts), Legacy, Opts),
+    ok = set_tx_status(Legacy, <<"complete">>, Opts),
+    ok = spend(<<"2020-01-01">>, <<"old-signer">>, 5, Opts),
+    Now = erlang:system_time(second),
+    ok = spend(day(Now), <<"signer">>, 7, Opts),
+    % Nothing is old enough yet but the legacy bundle (seeded at 0).
+    {ok, #{ bundles := 1, items := 1, spend_rows := 1 }} = prune(Now - 100, Opts),
+    ?assertEqual(not_found, item_state(item_id(I4, Opts), Opts)),
+    ?assertMatch({complete, _}, item_state(item_id(I1, Opts), Opts)),
+    {ok, #{ bundles := 1, items := 1, spend_rows := 0 }} = prune(Now + 10, Opts),
+    ?assertEqual(not_found, item_state(item_id(I1, Opts), Opts)),
+    ?assertMatch({posted, _}, item_state(item_id(I2, Opts), Opts)),
+    ?assertMatch({posted, _}, item_state(item_id(I3, Opts), Opts)),
+    ?assertEqual(not_found, get_tx_status(TX1, Opts)),
+    ?assertEqual(<<"posted">>, get_tx_status(TX3, Opts)),
+    ?assertEqual(lists:sort([item_id(I2, Opts), item_id(I3, Opts)]),
+        lists:sort(list_item_ids(Opts))),
+    ?assertEqual([{<<"signer">>, 7}], spent(day(Now), Opts)),
+    ?assertEqual([], spent(<<"2020-01-01">>, Opts)),
+    % Again: nothing left to drop.
+    {ok, #{ bundles := 0, items := 0, spend_rows := 0 }} = prune(Now + 10, Opts),
+    % An item paid for stays paid for once its bundle's rows are gone.
+    ok = credit(<<"t1">>, <<"signer">>, 100, Opts),
+    ok = charge(<<"signer">>, item_id(I3, Opts), 10, day(Now), 10, Opts),
+    ok = complete_tx(TX2, Opts),
+    {ok, #{ bundles := 1, items := 1 }} = prune(Now + 10, Opts),
+    ?assertEqual(not_found, item_state(item_id(I3, Opts), Opts)),
+    ?assertEqual(already, charge(<<"signer">>, item_id(I3, Opts), 10, day(Now), 10, Opts)),
+    ?assertEqual(90, balance(<<"signer">>, Opts)).
+
+
+%% @doc A balance starts at nothing, is credited once per transfer, and a
+%% charge it cannot cover changes nothing. An item is charged once, ever; a
+%% refund puts back its price and bytes, and it can be charged again.
+ledger_test() ->
+    Opts = #{<<"store">> => [hb_test_utils:test_store(hb_store_lmdb)]},
+    S = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    [I1, I2, I3] = [ hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- [1, 2, 3] ],
+    Day = <<"2026-12-04">>,
+    ?assertEqual({unpaid, 0, 1}, charge(S, I1, 1, Day, 10, Opts)),
+    ?assertNot(paid(I1, Opts)),
+    ok = credit(<<"t1">>, S, 1000, Opts),
+    ?assertEqual(already, credit(<<"t1">>, S, 1000, Opts)),
+    ok = charge(S, I1, 400, Day, 10, Opts),
+    ?assert(paid(I1, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    % The same item again, by anyone, on any day: nothing changes.
+    ?assertEqual(already, charge(S, I1, 400, Day, 10, Opts)),
+    ?assertEqual(already, charge(<<"other">>, I1, 1, <<"2027-01-01">>, 10, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    ?assertEqual({unpaid, 600, 700}, charge(S, I2, 700, Day, 10, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    % A refund puts it all back, once; then the item is charged afresh.
+    ok = charge(S, I3, 100, Day, 5, Opts),
+    ok = refund(S, I3, 100, Day, 5, Opts),
+    ?assertEqual(not_paid, refund(S, I3, 100, Day, 5, Opts)),
+    ?assertNot(paid(I3, Opts)),
+    ?assertEqual(600, balance(S, Opts)),
+    ?assertEqual(10, spent(Day, S, Opts)),
+    ok = charge(S, I3, 100, Day, 5, Opts),
+    ?assertEqual(500, balance(S, Opts)),
+    ?assertEqual([{S, 500}], balances(Opts)).
 
 load_unbundled_items_test() ->
     Opts = #{<<"store">> => hb_test_utils:test_store()},
@@ -375,6 +681,7 @@ bundler_optimistic_cache_test() ->
     L4Item2ID  = hb_util:encode(ar_bundles:id(L4Item2,  signed)),
     % Start a real node with LMDB and POST the serialized bundle wrapper over HTTP.
     Node = hb_http_server:start_node(#{
+        <<"bundler-accept">> => <<"anyone">>,
         <<"priv-wallet">> => Wallet,
         <<"store">> => hb_test_utils:test_store(hb_store_lmdb)
     }),

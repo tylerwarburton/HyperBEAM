@@ -52,9 +52,10 @@
 %%% We reply to the client with the result as follows:
 %%%
 %%% 1. The HTTP status of the reply is the result's `status' key, if it is an
-%%%    integer from 100 to 599, or the binary encoding of one. Otherwise, it is
-%%%    the code that `hb_http:status_code/2' gives for the result's Erlang
-%%%    status. We do not add a `status' key to the reply.
+%%%    integer from 200 to 599, or the binary encoding of one. A reply is never
+%%%    informational. Otherwise, it is the code that `hb_http:status_code/2'
+%%%    gives for the result's Erlang status. We do not add a `status' key to the
+%%%    reply.
 %%% 2. If the result is a literal or a list, we send it as the `body' of a
 %%%    message, with `ao-result' set to `body'.
 %%% 3. We find the codec of the reply from the request's `accept', read as RFC
@@ -81,9 +82,13 @@
 %%%    body, and the result's own `content-type' as its `content-type', so a
 %%%    stored page or image is served as itself. A `content-type' of the result
 %%%    of the form `application/x.ao.<name>' is sent in a body part instead. If
-%%%    the request does not have `accept-bundle: true', we add the node's index
-%%%    page to the reply as its `body' and `content-type'. We only do this if
-%%%    the message has neither key, as a value or as a link.
+%%%    the most preferred range of the request's `accept' is `text/html', as a
+%%%    browser's is, and the request does not have `accept-bundle: true', we
+%%%    add the node's index page to the reply as its `body' and `content-type'.
+%%%    We only do this if the message has neither key, as a value or as a
+%%%    link, and the node has `generate-index' set, as it does by default. A
+%%%    request that prefers any other range, such as `*/*' or `text/*', gets
+%%%    the reply as it is.
 %%% 6. A reply in any other codec sends the result as its body, encoded by the
 %%%    codec, with the type and subtype of the range as its `content-type': a
 %%%    request for `application/json' gets `application/json'. The codec
@@ -108,16 +113,24 @@
 -export([update_opts/2, set_default_opts/1, set_proc_server_id/1]).
 -export([static/3, static/4]).
 -export([start_node/0, start_node/1]).
+-export([install_tls/2]).
 -export([resolve_request/3, error_reply/4, commit_reply/3]).
 -include_lib("eunit/include/eunit.hrl").
 -include("include/hb.hrl").
 
 -define(DEFAULT_FILTER_KEYS, [<<"content-length">>]).
+%% A request's phase-timer class, start and last mark (`http_phase/1').
+-define(HTTP_PHASE, {?MODULE, http_phase}).
 %% The HTTP methods that keep their own Prometheus label value.
 -define(METRIC_METHODS, [
     <<"GET">>, <<"HEAD">>, <<"POST">>, <<"PUT">>,
     <<"DELETE">>, <<"OPTIONS">>, <<"PATCH">>
 ]).
+%% A 128 MiB body bound leaves room for the bundler's default 100 MB items.
+-define(DEFAULT_MAX_BODY, 128 * 1024 * 1024).
+%% Read at most this many body fragments before any hook runs, so that a body
+%% sent as many tiny fragments has a bounded cost.
+-define(MAX_BODY_FRAGMENTS, 1_048_576).
 %% Define the max size we can return in 500 error details field.
 -define(DEFAULT_ERROR_DETAILS_MAX_SIZE, 32*1024).
 %% At most this many media ranges in `accept' are considered.
@@ -173,14 +186,29 @@ start_application() ->
         ),
     maybe_greeter(Loaded, PrivWallet),
     {ok, Listener} = start(
-        Loaded#{
-            <<"priv-wallet">> => PrivWallet,
-            <<"store">> => UpdatedStoreOpts,
-            <<"port">> => hb_opts:get(port, 8734, Loaded)
-        }
+        with_scheduler_identity(
+            Loaded#{
+                <<"priv-wallet">> => PrivWallet,
+                <<"store">> => UpdatedStoreOpts,
+                <<"port">> => hb_opts:get(port, 8734, Loaded)
+            },
+            hb:scheduler_wallet(Loaded)
+        )
     ),
     ServerID = hb_util:human_id(ar_wallet:to_address(PrivWallet)),
     {ok, Listener, ServerID}.
+
+%% @doc Add the node's own scheduling key, if it has one, as its `scheduler'
+%% identity: `hb_opts:as/2' finds it by that name or by its address, so a
+%% process that names the address is scheduled, and its assignments and
+%% pushes signed, with that key.
+with_scheduler_identity(Opts, undefined) -> Opts;
+with_scheduler_identity(Opts, Wallet) ->
+    Identities = hb_opts:get(identities, #{}, Opts),
+    Opts#{
+        <<"identities">> =>
+            Identities#{ <<"scheduler">> => #{ <<"priv-wallet">> => Wallet } }
+    }.
 start(Opts) ->
     application:ensure_all_started([
         kernel,
@@ -337,6 +365,97 @@ print_greeter(Config, PrivWallet) ->
         ]
     ).
 
+%% @doc A node with a durable delivery store delivers the outbox of every
+%% process it schedules itself, and answers a push with receipts
+%% (`lib_process_delivery'). It says so at `/~meta@1.0/info/outbox-delivery',
+%% which clients read to decide whether a push is a delivery or a wait.
+%% The test is `lib_process_cache:delivery_store/1''s: a writable LMDB store.
+advertise_delivery(NodeMsg) ->
+    Stores =
+        case hb_opts:get(<<"store">>, [], NodeMsg) of
+            M when is_map(M) -> [M];
+            L when is_list(L) -> L;
+            _ -> []
+        end,
+    Durable =
+        [ S || S = #{ <<"store-module">> := hb_store_lmdb } <- hb_store:normalize_stores(Stores),
+               not is_map_key(<<"access">>, S),
+               maps:get(<<"read-only">>, S, false) =/= true ],
+    case Durable of
+        [] -> NodeMsg;
+        _ -> NodeMsg#{ <<"outbox-delivery">> => <<"durable">> }
+    end.
+
+%% @doc Once the node is up, start a deliverer for every process it schedules
+%% that is owed an outbox delivery from before the restart
+%% (`process@1.0/deliveries'). It runs in the background and never fails the
+%% start.
+start_delivery_sweep(NodeMsg) ->
+    spawn(fun() ->
+        timer:sleep(1000),
+        try
+            hb_ao:raw(
+                <<"process@1.0">>,
+                #{},
+                #{ <<"path">> => <<"deliveries">> },
+                NodeMsg#{ <<"process-delivery-sweep">> => true }
+            )
+        catch Class:Reason ->
+            ?event(warning, {delivery_sweep_failed, {class, Class}, {reason, Reason}})
+        end
+    end).
+
+%% @doc Once the node is up, start the server and uploader of every process
+%% that joined the fingerprinted set and is owed a window
+%% (`scheduler@1.0/fingerprints'): a restart between a durable mark and its
+%% wake must not leave the process's verifiers waiting. In the background,
+%% never failing the start.
+start_fingerprint_sweep(NodeMsg) ->
+    spawn(fun() ->
+        timer:sleep(1000),
+        try
+            hb_ao:raw(
+                <<"scheduler@1.0">>,
+                #{},
+                #{ <<"path">> => <<"fingerprints">> },
+                NodeMsg#{ <<"scheduler-fingerprint-sweep">> => true }
+            )
+        catch Class:Reason ->
+            ?event(warning, {fingerprint_sweep_failed, {class, Class}, {reason, Reason}})
+        end
+    end).
+
+%% @doc Keep the node's Arweave index at the confirmed tip in the background,
+%% and every process in `arweave-scheduler-follow-processes' computed to its
+%% head (`arweave-scheduler@1.0/follow').
+%% Without it the index advances only when something reads a schedule, one sync
+%% budget per read, so a node nobody happens to query falls hours behind and its
+%% `/now' serves an old state. Runs only when an anchor is pinned. It goes
+%% through the device, as the sweep does, because preloaded device modules are
+%% not loaded yet when the node starts.
+start_arweave_follow(NodeMsg) ->
+    Interval = hb_util:int(
+        hb_opts:get(arweave_scheduler_follow_ms, 30000, NodeMsg)),
+    case hb_opts:get(arweave_scheduler_from_hash, not_found, NodeMsg) of
+        not_found -> ok;
+        _ when Interval =< 0 -> ok;
+        _ -> spawn(fun() -> arweave_follow(Interval, NodeMsg) end)
+    end.
+
+arweave_follow(Interval, NodeMsg) ->
+    timer:sleep(Interval),
+    try
+        hb_ao:raw(
+            <<"arweave-scheduler@1.0">>,
+            #{},
+            #{ <<"path">> => <<"follow">> },
+            NodeMsg
+        )
+    catch Class:Reason ->
+        ?event(warning, {arweave_follow_failed, {class, Class}, {reason, Reason}})
+    end,
+    arweave_follow(Interval, NodeMsg).
+
 %% @doc Trigger the creation of a new HTTP server node. Accepts a `NodeMsg'
 %% message, which is used to configure the server. This function executed the
 %% `start' hook on the node, giving it the opportunity to modify the `NodeMsg'
@@ -358,9 +477,14 @@ new_server(RawNodeMsg) ->
                 % Then start store retention, if it is on.
                 % Store modules as atoms, whatever the config format gave.
                 NodeMsgIrr =
-                    hb_store_irreplaceable:node_message(
-                        hb_store:normalize_opts(NodeMsgAfterHook)),
+                    advertise_delivery(
+                        hb_store_irreplaceable:node_message(
+                            hb_store:normalize_opts(NodeMsgAfterHook))),
                 _ = hb_store_retention:maybe_start(NodeMsgIrr),
+                _ = hb_store_cold:maybe_start(NodeMsgIrr),
+                _ = start_delivery_sweep(NodeMsgIrr),
+                _ = start_fingerprint_sweep(NodeMsgIrr),
+                _ = start_arweave_follow(NodeMsgIrr),
                 NodeMsgIrr;
             Unexpected ->
                 ?event(http,
@@ -375,7 +499,7 @@ new_server(RawNodeMsg) ->
                 )
         end,
     % Put server ID into node message so it's possible to update current server
-    hb_http:start(),
+    hb_http:start(NodeMsg),
     init_prometheus(),
     Wallet = hb_opts:get(priv_wallet, no_wallet, NodeMsg),
     ServerID = hb_util:human_id(ar_wallet:to_address(Wallet)),
@@ -428,7 +552,10 @@ new_server(RawNodeMsg) ->
                 ),
                 ProtoOpts
         end,
-    TLSOpts = prepare_tls(TLS, Wallet, ServerID, NodeMsg),
+    TLSOpts = case TLS of
+        #{ <<"port">> := _ } -> stop_tls(ServerID), [];
+        _ -> prepare_tls(TLS, Wallet, ServerID, NodeMsg)
+    end,
     admission_start(ServerID, NodeMsg),
     {Port, Listener} = try
         case case {Protocol, TLSOpts} of
@@ -450,6 +577,11 @@ new_server(RawNodeMsg) ->
     % that the OS assigned a different port. This happens, for example, when we
     % use port 0.
     set_opts(NodeMsg#{ <<"port">> => Port }),
+    case TLS of
+        #{ <<"port">> := _ } ->
+            tls_request(NodeMsgWithID, ServerID);
+        _ -> ok
+    end,
     ?event(http,
         {http_server_started,
             {listener, Listener},
@@ -465,7 +597,7 @@ new_server(RawNodeMsg) ->
 prepare_tls(false, _Wallet, ServerID, _NodeMsg) ->
     stop_tls(ServerID),
     [];
-prepare_tls(TLS, Wallet, ServerID, NodeMsg) ->
+prepare_tls(TLS, _Wallet, ServerID, NodeMsg) ->
     ACME = hb_maps:get(<<"acme">>, TLS, #{}, NodeMsg),
     stop_tls(ServerID),
     try
@@ -486,33 +618,53 @@ prepare_tls(TLS, Wallet, ServerID, NodeMsg) ->
             {false, <<"dns-01">>} -> ok;
             _ -> error('invalid-acme-challenge-type')
         end,
-        PrivateTLS = #{
-            <<"server-id">> => ServerID,
-            <<"lifecycle-capability">> => make_ref()
-        },
-        Private = #{ <<"tls">> => PrivateTLS },
-        Request = hb_private:set(
-            #{ <<"path">> => <<"obtain">> }, Private, NodeMsg
-        ),
-        ResolveOpts = hb_private:set(NodeMsg, Private, NodeMsg),
-        {ok, BootstrapResult} = hb_ao:resolve(
-            #{ <<"device">> => <<"tls@1.0">> },
-            Request,
-            ResolveOpts#{
-                <<"only">> => local,
-                <<"hashpath">> => ignore,
-                <<"cache-control">> => [<<"no-cache">>, <<"no-store">>]
-            }
-        ),
+        {ok, BootstrapResult} = tls_request(NodeMsg, ServerID),
         Chain = hb_maps:get(
             <<"certificate-chain">>, BootstrapResult, not_found, NodeMsg
         ),
-        {ok, TLSOpts} = hb_tls:socket_options(Wallet, Chain),
+        {ok, TLSWallet} = hb_tls:wallet(NodeMsg),
+        {ok, TLSOpts} = hb_tls:socket_options(TLSWallet, Chain),
         TLSOpts
     catch
         Class:Reason:Stack ->
             stop_tls(ServerID),
             erlang:raise(Class, Reason, Stack)
+    end.
+
+%% @doc Give the TLS device a private, one-call listener lifecycle capability.
+tls_request(NodeMsg, ServerID) ->
+    Private = #{ <<"tls">> => #{
+        <<"server-id">> => ServerID,
+        <<"lifecycle-capability">> => make_ref()
+    } },
+    hb_ao:resolve(
+        #{ <<"device">> => <<"tls@1.0">> },
+        hb_private:set(#{ <<"path">> => <<"obtain">> }, Private, NodeMsg),
+        (hb_private:set(NodeMsg, Private, NodeMsg))#{
+            <<"only">> => local,
+            <<"hashpath">> => ignore,
+            <<"cache-control">> => [<<"no-cache">>, <<"no-store">>]
+        }
+    ).
+
+%% @doc Add or update HTTPS against the existing node's request pipeline.
+%% The admission listener and its live node options remain authoritative.
+install_tls(Opts, Chain) ->
+    ServerID = hb_opts:get(http_server, no_server, Opts),
+    Ref = {tls, ServerID},
+    TLS = hb_tls:config(Opts),
+    {ok, Wallet} = hb_tls:wallet(Opts),
+    case catch ranch:get_port(Ref) of
+        Port when is_integer(Port) -> hb_tls:install(Ref, Wallet, Chain);
+        _ ->
+            {ok, TLSOpts} = hb_tls:socket_options(Wallet, Chain),
+            case start_http2(Ref,
+                    ranch:get_protocol_options(ServerID),
+                    Opts#{ <<"port">> => maps:get(<<"port">>, TLS) },
+                    TLSOpts) of
+                {ok, _, _} -> ok;
+                {error, _} = Error -> Error
+            end
     end.
 
 challenge_node(ACME, ServerID, NodeMsg) ->
@@ -532,7 +684,14 @@ challenge_node(ACME, ServerID, NodeMsg) ->
     ).
 
 listener_protocol_options(ServerID, NodeMsg) ->
-    Dispatcher = cowboy_router:compile([{'_', [{'_', ?MODULE, ServerID}]}]),
+    % A listener starting anew is read from its environment first.
+    forget_node_msg(ServerID),
+    MaxBody = hb_util:int(
+        hb_opts:get(http_max_body, ?DEFAULT_MAX_BODY, NodeMsg)
+    ),
+    Dispatcher = cowboy_router:compile(
+        [{'_', [{'_', ?MODULE, {ServerID, MaxBody}}]}]
+    ),
     #{
         env => #{ dispatch => Dispatcher, node_msg => NodeMsg },
         stream_handlers => [cowboy_stream_h],
@@ -540,6 +699,14 @@ listener_protocol_options(ServerID, NodeMsg) ->
         max_concurrent_streams =>
             hb_opts:get(max_concurrent_streams, 100, NodeMsg),
         idle_timeout => hb_opts:get(idle_timeout, 300000, NodeMsg),
+        % How long an HTTP/1.1 connection with no request in flight is kept
+        % open for the next one. Cowboy's own default closes it after 5 s,
+        % while clients pool a socket for up to 180 s: a write sent on a
+        % socket the node is closing fails with "other side closed", and the
+        % client cannot tell whether it was scheduled (an ambiguous write;
+        % behind nginx, a 502). The node keeps it longer than any client
+        % pool, so the client is always the side that closes.
+        request_timeout => hb_opts:get(http_request_timeout, 300000, NodeMsg),
         proxy_header => hb_opts:get(http_proxy_protocol, false, NodeMsg),
         % `httpsig@1.0' sends a header for each key of a message whose value
         % is at most 4096 bytes. Percent-encoding can triple the length of
@@ -558,6 +725,7 @@ stop_tls(ServerID) ->
         undefined -> ok
     end,
     cowboy:stop_listener({tls_http_01, ServerID}),
+    cowboy:stop_listener({tls, ServerID}),
     ok.
 
 start_http3(ServerID, ProtoOpts, NodeMsg) ->
@@ -649,6 +817,7 @@ start_http2(ServerID, ProtoOpts, NodeMsg, TLSOpts) ->
                 }
             ),
             cowboy:set_env(ServerID, node_msg, #{}),
+            forget_node_msg(ServerID),
             cowboy:stop_listener(ServerID),
             start_http2(ServerID, ProtoOpts, NodeMsg, TLSOpts);
         {error, Reason} ->
@@ -657,20 +826,114 @@ start_http2(ServerID, ProtoOpts, NodeMsg, TLSOpts) ->
 
 %%% Request/response lifecycle.
 
-%% @doc Entrypoint for all HTTP requests. Receives the Cowboy request option and
-%% the server ID, which can be used to lookup the node message.
-init(Req, ServerID) ->
+%% @doc Entrypoint for all HTTP requests. Receives the Cowboy request option
+%% and the dispatch state: the server ID, which looks up the node message, and
+%% the body bound that the listener read when it started.
+init(Req, {ServerID, MaxBody}) ->
+    % When the request arrived, for the message trace (`hb_msg_trace').
+    hb_msg_trace:arrived(),
+    http_phase_start(Req),
     case {cowboy_req:method(Req), ServerID} of
         {<<"OPTIONS">>, {tls_http_01, _}} ->
-            {ok, Body} = read_body(Req),
-            handle_request(Req, Body, ServerID);
+            request_body(Req, ServerID, MaxBody);
         {<<"OPTIONS">>, _} -> cors_reply(Req, ServerID);
         {Method, _} ->
             case admit(Method, ServerID) of
-                ok ->
-                    {ok, Body} = read_body(Req),
-                    handle_request(Req, Body, ServerID);
+                ok -> request_body(Req, ServerID, MaxBody);
                 full -> overloaded_reply(Req)
+            end
+    end.
+
+%%% Per-request phase timers (`hb_phase_timer'): each request's time from
+%%% arrival to its body read (`body'), parsed and verified (`parse'), resolved
+%%% (`resolve') and its reply encoded and sent (`reply'), and the whole
+%%% (`total'), by the class of its path. A request that fails records only
+%%% the phases it finished. Recorded as `{http, Class, Phase}', read as
+%%% `http_<class>_<phase>'. A request is its own Erlang process, so its
+%%% start and last mark live in the process dictionary (`?HTTP_PHASE').
+
+http_phase_start(Req) ->
+    case hb_phase_timer:enabled() of
+        true ->
+            Now = erlang:monotonic_time(microsecond),
+            put(?HTTP_PHASE, {http_class(cowboy_req:path(Req)), Now, Now});
+        false -> ok
+    end.
+
+http_phase(Phase) ->
+    case get(?HTTP_PHASE) of
+        {Class, Start, Last} ->
+            Now = erlang:monotonic_time(microsecond),
+            hb_phase_timer:record_node({http, Class, Phase}, Now - Last),
+            put(?HTTP_PHASE, {Class, Start, Now});
+        _ -> ok
+    end.
+
+http_phase_end() ->
+    case erase(?HTTP_PHASE) of
+        {Class, Start, Last} ->
+            hb_phase_timer:record_node({http, Class, total}, Last - Start);
+        _ -> ok
+    end.
+
+%% The class of a request path: what the swarm and the clients mostly send.
+http_class(Path) when is_binary(Path) ->
+    case binary:match(Path, [<<"/schedule">>, <<"/compute">>, <<"/now">>,
+            <<"/push">>, <<"/slot">>]) of
+        {Pos, Len} ->
+            case binary:part(Path, Pos, Len) of
+                <<"/schedule">> -> schedule;
+                <<"/compute">> -> compute;
+                <<"/now">> -> now;
+                <<"/push">> -> push;
+                <<"/slot">> -> slot
+            end;
+        nomatch -> other
+    end;
+http_class(_) -> other.
+
+%% @doc Read and handle a request body within the node's limits.
+request_body(Req, ServerID, MaxBody) ->
+    case read_body(Req, MaxBody) of
+        {ok, Body} ->
+            hb_msg_trace:body_read(),
+            http_phase(body),
+            handle_request(Req, Body, ServerID);
+        {too_large, Req2} ->
+            {ok, cowboy_req:reply(
+                413, #{}, <<"Request body too large.">>, Req2
+            ), no_state};
+        {too_many_fragments, Req2} ->
+            {ok, cowboy_req:reply(
+                413, #{}, <<"Request body has too many fragments.">>, Req2
+            ), no_state}
+    end.
+
+%% @doc Helper to grab the full body of an HTTP request within the byte and
+%% fragment bounds, even if it is chunked.
+read_body(Req, Max) ->
+    case cowboy_req:body_length(Req) of
+        Length when is_integer(Length), Length > Max -> {too_large, Req};
+        _ -> read_body(Req, Max, 0, 0, [])
+    end.
+read_body(Req, _Max, _Size, Fragments, _Acc)
+        when Fragments >= ?MAX_BODY_FRAGMENTS ->
+    {too_many_fragments, Req};
+read_body(Req0, Max, Size, Fragments, Acc) ->
+    % Read one fragment at a time so Cowboy's buffer cannot hide the count.
+    case cowboy_req:read_body(Req0, #{ length => 1 }) of
+        {ok, Data, Req} ->
+            case Size + byte_size(Data) =< Max of
+                true -> {ok, iolist_to_binary(lists:reverse([Data | Acc]))};
+                false -> {too_large, Req}
+            end;
+        {more, Data, Req} ->
+            NewSize = Size + byte_size(Data),
+            case NewSize =< Max of
+                true -> read_body(
+                    Req, Max, NewSize, Fragments + 1, [Data | Acc]
+                );
+                false -> {too_large, Req}
             end
     end.
 
@@ -749,14 +1012,6 @@ overloaded_reply(Req) ->
     ),
     {ok, Req2, no_state}.
 
-%% @doc Helper to grab the full body of a HTTP request, even if it's chunked.
-read_body(Req) -> read_body(Req, <<>>).
-read_body(Req0, Acc) ->
-    case cowboy_req:read_body(Req0) of
-        {ok, Data, _Req} -> {ok, << Acc/binary, Data/binary >>};
-        {more, Data, Req} -> read_body(Req, << Acc/binary, Data/binary >>)
-    end.
-
 %% @doc Reply to CORS preflight requests.
 cors_reply(Req, _ServerID) ->
     Req2 = cowboy_req:reply(204, #{
@@ -787,6 +1042,7 @@ handle_request(RawReq, Body, ServerID) ->
     % Parse the HTTP request into HyerBEAM's message format.
     try req_to_tabm_singleton(Req, Body, NodeMsg) of
         ReqSingleton ->
+            http_phase(parse),
             try
                 ?event(http,
                     {parsed_singleton,
@@ -799,7 +1055,14 @@ handle_request(RawReq, Body, ServerID) ->
                         ReqSingleton,
                         NodeMsg
                     ),
-                reply(Req, Request, Res, NodeMsg)
+                http_phase(resolve),
+                Replied = reply(Req, Request, Res, NodeMsg),
+                http_phase(reply),
+                http_phase_end(),
+                % A signed request is a row of the message trace: arrival,
+                % body read, reply sent (`hb_msg_trace:replied/1').
+                hb_msg_trace:replied(ReqSingleton),
+                Replied
             catch
                 Type:Details:Stacktrace ->
                     handle_error(
@@ -833,10 +1096,12 @@ handle_request(RawReq, Body, ServerID) ->
 %% that does not receive the request through Cowboy must decode and verify the
 %% singleton before it calls this function.
 resolve_request(Path, Singleton, NodeMsg) ->
+    [RequestPath | _] =
+        binary:split(hb_maps:get(<<"path">>, Singleton, Path, NodeMsg), <<"?">>),
     maybe
         true ?=
             hb_opts:get(initialized, false, NodeMsg) =/= false orelse
-                Path == <<"/~meta@1.0/info">> orelse
+                RequestPath == <<"/~meta@1.0/info">> orelse
                 {Singleton,
                     {error, <<"Node must be initialized before use.">>}},
         Msgs =
@@ -862,33 +1127,141 @@ resolve_request(Path, Singleton, NodeMsg) ->
                     }
                 }},
         % Resolve the request message without the node's key material, and
-        % with `http_extra_opts' overriding the node defaults.
+        % with `http_extra_opts' overriding the node defaults. A client's
+        % `cache-control' may not make the node store a result.
         HTTPOpts =
-            maps:without(
+            (maps:without(
                 ?NODE_KEY_OPTS,
                 hb_maps:merge(
                     get_opts(NodeMsg),
                     hb_opts:get(http_extra_opts, #{}, NodeMsg),
                     NodeMsg
                 )
-            ),
+            ))#{ <<"request-cache-store">> => false },
+        ResolveOpts = (read_opts(Request, HTTPOpts))#{ <<"force-message">> => true },
+        % A `now' read of a published key is answered from the process's
+        % published-key view when it can be (`view_read/3'): the same
+        % result, without resolving the process.
         {ErlStatus, Res} =
-            hb_ao:resolve_many(
-                PreProcessedMsgs,
-                (read_opts(Request, HTTPOpts))#{ <<"force-message">> => true }
-            ),
+            case view_read(RequestPath, Request, ResolveOpts) of
+                {ok, _} = Viewed -> Viewed;
+                _ ->
+                    case direct_schedule(RequestPath, Singleton, Request, ResolveOpts) of
+                        {ok, _} = Scheduled -> Scheduled;
+                        % Refused by the scheduler's own door or the
+                        % `on/schedule' hook: the generic path would run both
+                        % again and refuse the same message a second time.
+                        {error, _} = Refused -> Refused;
+                        _ -> hb_ao:resolve_many(PreProcessedMsgs, ResolveOpts)
+                    end
+            end,
         % The result keeps its Erlang status unless the `response' hook returns
-        % an error.
+        % an error. The hook is given the HTTP status of the result, so that a
+        % payment hook can tell a refused request from a served one.
         {_, {ok, #{ <<"body">> := Body }}} ?=
             {Request,
                 resolve_hook(
                     <<"response">>,
                     Request,
                     Res,
+                    #{ <<"status">> => result_status(ErlStatus, Res, NodeMsg) },
                     get_opts(NodeMsg)
                 )},
         {Request, {ErlStatus, Body}}
     end.
+
+%% @doc A `now' read of a published key from the process's published-key view
+%% (`hb_process_view'), or `miss'. It never resolves the process and never
+%% waits for a slot being computed: it answers from the newest stored slot.
+%% A GET whose reply is not signed takes the value alone. A GET whose reply
+%% the node signs (`force-signed', or the request's `accept-signature') takes
+%% the value with the slot it is from, marked so that `encode_reply/4' signs
+%% the path, the slot and the value: resolving the process for the hashpath
+%% of its whole state instead cost 420-770k reductions a read on the public
+%% node (2026-12-05), against ~90k without, and the reply that it produced
+%% carried no signature.
+view_read(Path, Request, ResolveOpts) ->
+    case hb_opts:get(hashpath, update, ResolveOpts) == ignore of
+        true -> hb_process_view:read(Path, Request, ResolveOpts);
+        false ->
+            IsGet = hb_maps:get(<<"method">>, Request, <<"GET">>, ResolveOpts) == <<"GET">>,
+            case IsGet andalso hb_process_view:read_signed(Path, Request, ResolveOpts) of
+                {ok, Msg, Slot} ->
+                    {ok,
+                        hb_private:set(
+                            Msg,
+                            <<"view-read">>,
+                            #{ <<"path">> => Path, <<"slot">> => Slot },
+                            ResolveOpts
+                        )
+                    };
+                _ -> miss
+            end
+    end.
+
+%% @doc The view read that a reply signs (`view_read/3'), or `none'.
+signed_view_read(Msg, Opts) when is_map(Msg) ->
+    case hb_opts:get(force_signed, false, Opts) == true andalso
+            hb_private:get(<<"view-read">>, Msg, not_found, Opts) of
+        #{ <<"path">> := Path, <<"slot">> := Slot } when is_binary(Path), is_integer(Slot) ->
+            #{ <<"read-path">> => Path, <<"read-slot">> => integer_to_binary(Slot) };
+        _ -> none
+    end;
+signed_view_read(_Msg, _Opts) ->
+    none.
+
+%% @doc Sign a view read sent in `httpsig@1.0': the result itself, with the
+%% path and the slot it was read at, committed by the node's key.
+sign_view_result(none, _Codec, Msg, _Opts) -> Msg;
+sign_view_result(Read, <<"httpsig@1.0">>, Msg, Opts) ->
+    hb_message:commit(maps:merge(Msg, Read), Opts, <<"httpsig@1.0">>);
+sign_view_result(_Read, _Codec, Msg, _Opts) -> Msg.
+
+%% @doc Sign a view read sent in any other codec, whose body a client parses as
+%% it is: the body stays byte for byte what it was, and the node's signed
+%% attestation of it -- the SHA-256 of the body as `body-digest', the path and
+%% the slot -- is added to the reply as `httpsig@1.0' headers.
+attest_view_read(none, _Codec, Encoded, _Opts) -> Encoded;
+attest_view_read(_Read, <<"httpsig@1.0">>, Encoded, _Opts) -> Encoded;
+attest_view_read(Read, _Codec, {Status, Headers, Body}, Opts) ->
+    Digest = base64:encode(crypto:hash(sha256, Body)),
+    Signed =
+        hb_message:commit(
+            Read#{ <<"body-digest">> => <<"sha-256=:", Digest/binary, ":">> },
+            Opts,
+            <<"httpsig@1.0">>
+        ),
+    Attestation =
+        hb_message:convert(
+            Signed,
+            <<"httpsig@1.0">>,
+            <<"structured@1.0">>,
+            maps:without(?NODE_KEY_OPTS, Opts)
+        ),
+    {Status, maps:merge(Headers, maps:without([<<"body">>], Attestation)), Body}.
+
+%% @doc `POST /<pid>~process@1.0/schedule' straight to the process's running
+%% scheduler server (`dev_scheduler:direct/3'), without resolving
+%% `process@1.0' around it. `req_to_tabm_singleton/3' has decoded and
+%% verified the request (`hb_message:deep_verify/2', private keys reset
+%% first), so it goes with `schedule_verified_by_ingress': an atom key of the
+%% options, which no request and no configuration file can set. Only the
+%% request as it arrived (no `request' hook changed it), and only for an
+%% unsigned reply. Anything `direct/3' does not take is `miss'.
+direct_schedule(<<"/", ID:43/binary, "~process@1.0/schedule">>, Singleton, Request, Opts)
+        when Request =:= Singleton ->
+    case hb_maps:get(<<"method">>, Request, <<"GET">>, Opts) == <<"POST">> andalso
+            hb_opts:get(<<"process-direct-schedule">>, true, Opts) =/= false andalso
+            hb_opts:get(force_signed, false, accept_signature(Request, Opts)) =/= true of
+        false -> miss;
+        true ->
+            case hb_ao:raw(<<"scheduler@1.0">>, <<"direct">>, ID, Request,
+                    Opts#{ schedule_verified_by_ingress => true }) of
+                {ok, miss} -> miss;
+                Res -> hb_ao:force_message(Res, Opts)
+            end
+    end;
+direct_schedule(_Path, _Singleton, _Request, _Opts) -> miss.
 
 %% @doc The options a request resolves under. A hashpath has two consumers:
 %% the node's signature on a reply (`force-signed', or the request's
@@ -915,10 +1288,13 @@ read_opts(Request, Opts) ->
 %%      /path => request | response
 %%      /request => the request singleton
 %%      /body => parsed sequence of messages to process | the execution result
+%%      /status => the HTTP status of the result (`response' only)
 %% </pre>
 resolve_hook(HookName, InitiatingRequest, Body, NodeMsg) ->
+    resolve_hook(HookName, InitiatingRequest, Body, #{}, NodeMsg).
+resolve_hook(HookName, InitiatingRequest, Body, Extra, NodeMsg) ->
     HookReq =
-        #{
+        Extra#{
             <<"request">> => InitiatingRequest,
             <<"body">> => Body,
             <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> }
@@ -950,6 +1326,14 @@ resolve_hook(HookName, InitiatingRequest, Body, NodeMsg) ->
             {error, Other}
     end.
 
+%% @doc The HTTP status that the reply to a result would have.
+result_status(ErlStatus, Res, NodeMsg) when is_map(Res) ->
+    try hb_http:status_code({ErlStatus, Res}, NodeMsg)
+    catch _:_ -> hb_http:status_code(ErlStatus, NodeMsg)
+    end;
+result_status(ErlStatus, _Res, NodeMsg) ->
+    hb_http:status_code(ErlStatus, NodeMsg).
+
 %% @doc Return an error response to the client: a message the node cannot
 %% accept is the client's error, anything else is the server's.
 handle_error(Req, Singleton, Type, Details, Stacktrace, NodeMsg) ->
@@ -963,6 +1347,7 @@ handle_error(Req, Singleton, Type, Details, Stacktrace, NodeMsg) ->
         },
         NodeMsg
     ),
+    record_exception(Type, Details, Stacktrace),
     reply(Req, Singleton, Reply, NodeMsg).
 
 %% @doc Return the status and the message of the reply to an exception: the
@@ -1027,7 +1412,10 @@ set_opts(Opts) ->
             ok;
         ServerRef ->
             % `Opts' from a request contain no key material: keep the node's.
-            ok = cowboy:set_env(ServerRef, node_msg, with_node_committer(Opts))
+            NodeMsg = with_node_committer(Opts),
+            ok = cowboy:set_env(ServerRef, node_msg, NodeMsg),
+            persistent_term:put({?MODULE, node_msg, ServerRef}, NodeMsg),
+            hb_tls:notify(ServerRef)
     end.
 set_opts(Request, Opts) ->
     PreparedRequest = hb_message:uncommitted(Request),
@@ -1049,14 +1437,32 @@ set_opts(Request, Opts) ->
             {set_opts(FinalOpts), FinalOpts}
     end.
 
-%% @doc Get the node message for the current process.
+%% @doc Get the node message for the current process. It is kept as a
+%% persistent term beside the listener's environment (`set_opts/1' writes
+%% both): read from the environment, every request copied the whole node
+%% message out of ranch's table, twice (lab, 44 processes at 450 writes/s:
+%% 2.5% of the node's CPU in `ranch_server:get_protocol_options/1').
 get_opts() ->
     get_opts(#{ <<"http-server">> => get(server_id) }).
 get_opts(NodeMsg) ->
     case hb_opts:get(http_server, no_server_ref, NodeMsg) of
         no_server_ref -> NodeMsg;
-        ServerRef -> cowboy:get_env(ServerRef, node_msg, no_node_msg)
+        ServerRef ->
+            case persistent_term:get({?MODULE, node_msg, ServerRef}, undefined) of
+                undefined ->
+                    case cowboy:get_env(ServerRef, node_msg, no_node_msg) of
+                        Map when is_map(Map), map_size(Map) > 0 ->
+                            persistent_term:put({?MODULE, node_msg, ServerRef}, Map),
+                            Map;
+                        Other -> Other
+                    end;
+                Cached -> Cached
+            end
     end.
+
+forget_node_msg(ServerRef) ->
+    _ = persistent_term:erase({?MODULE, node_msg, ServerRef}),
+    ok.
 
 %% @doc Call `Fun' with the node message of the server that `Opts' give, and
 %% return its result. Calls for one server run one at a time, so a `Fun' that
@@ -1113,6 +1519,14 @@ set_default_opts(Opts) ->
         <<"priv-wallet">> => Wallet,
         <<"address">> => hb_util:human_id(ar_wallet:to_address(Wallet)),
         <<"committer">> => hb_opts:committer(#{ <<"priv-wallet">> => Wallet }),
+        % The address a process names to be scheduled here: the node's own
+        % scheduling key (`scheduler-key-type'), else the node's key.
+        <<"scheduler-address">> =>
+            case hb_opts:get(identities, #{}, TempOpts) of
+                #{ <<"scheduler">> := #{ <<"priv-wallet">> := SchedulerWallet } } ->
+                    hb_util:human_id(ar_wallet:to_address(SchedulerWallet));
+                _ -> hb_util:human_id(ar_wallet:to_address(Wallet))
+            end,
         % Sign the hashpath of every reply unless the node is configured not
         % to: each one is an RSA signature.
         <<"force-signed">> => hb_opts:get(force_signed, true, TempOpts)
@@ -1144,6 +1558,7 @@ start_node(Opts) ->
 
 scheme(NodeMsg) ->
     case hb_tls:config(NodeMsg) of
+        #{ <<"port">> := _ } -> <<"http">>;
         TLS when is_map(TLS) -> <<"https">>;
         false -> <<"http">>
     end.
@@ -1152,7 +1567,9 @@ scheme(NodeMsg) ->
 %% HTTP status comes from the result and is not added to the message, which is
 %% sent with the node's signature on its hashpath (`maybe_sign/3'). A list is
 %% the `body' of the reply, which its `ao-result' key selects. If a request hook
-%% gives the reply (`{reply, Result}'), send `Result'.
+%% or a device gives the reply (`{reply, ...}'), send it as it is.
+reply(InitReq, TABMReq, {reply, Msg}, Opts) when is_map(Msg) ->
+    reply(InitReq, TABMReq, {ok, Msg}, Opts);
 reply(InitReq, TABMReq, {reply, Result}, Opts) ->
     reply(InitReq, TABMReq, Result, Opts);
 reply(InitReq, TABMReq, {ErlStatus, List}, Opts) when is_list(List) ->
@@ -1192,7 +1609,7 @@ reply(InitReq, TABMReq, Result, Opts) ->
                 }
         end,
     EncodedHeaders = hb_private:reset(ReplyHeaders),
-    ?event(debug_http,
+    ?event_debug(debug_http,
         {http_replying,
             {status, {explicit, Status}},
             {path, hb_maps:get(<<"path">>, Req, undefined_path, Opts)},
@@ -1217,7 +1634,7 @@ reply(InitReq, TABMReq, Result, Opts) ->
         ReplyDuration * 1000000,
         Status
     ),
-    ?event(debug_http, {reply_headers, {explicit, PostStreamReq}}),
+    ?event_debug(debug_http, {reply_headers, {explicit, PostStreamReq}}),
     ?event(http_server_short,
         {sent,
             {status, Status},
@@ -1237,10 +1654,9 @@ reply(InitReq, TABMReq, Result, Opts) ->
     ),
     {ok, PostStreamReq, no_state}.
 
-%% @doc Whether a reply to this method and status carries no body. A `1xx'
-%% reply is informational and a `205' resets content, so both end at headers.
+%% @doc Whether a reply to this method and status carries no body. A `HEAD'
+%% request and the `204', `205' and `304' statuses all end at their headers.
 is_bodyless_reply(<<"HEAD">>, _Status) -> true;
-is_bodyless_reply(_Method, Status) when Status >= 100, Status < 200 -> true;
 is_bodyless_reply(_Method, Status)
         when Status == 204; Status == 205; Status == 304 -> true;
 is_bodyless_reply(_Method, _Status) -> false.
@@ -1304,7 +1720,7 @@ commit_reply(TABMReq, Msg, Opts) ->
 %% viable sources of cookies.
 reply_handle_cookies(Req, Message, Opts) ->
     {ok, Cookies} = hb_http:cookie(<<"extract">>, Message, #{}, Opts),
-    ?event(debug_cookie, {encoding_reply_cookies, {explicit, Cookies}}),
+    ?event_debug(debug_cookie, {encoding_reply_cookies, {explicit, Cookies}}),
     case Cookies of
         NoCookies when map_size(NoCookies) == 0 -> {ok, Req, Message};
         _ ->
@@ -1371,23 +1787,71 @@ add_cors_headers(Msg, ReqHdr, Opts) ->
                 hb_escape:encode_header(ReqHdr)
         }
     end,
-    % Keys in the given message will overwrite the defaults listed below if 
-    % included, due to `hb_maps:merge''s precidence order.
-    hb_maps:merge(WithAllowHeaders, Msg, Opts).
+    % A reply's CORS headers come from the request and the defaults, not from
+    % the keys of its result message.
+    WithoutResultCors =
+        hb_maps:without(
+            [Key || Key <- maps:keys(Msg), is_cors_key(Key)],
+            Msg,
+            Opts
+        ),
+    hb_maps:merge(WithoutResultCors, WithAllowHeaders, Opts).
+
+%% @doc Whether a header key is part of the CORS policy.
+is_cors_key(<<"access-control-", _/binary>>) -> true;
+is_cors_key(_) -> false.
 
 %% @doc Generate the headers and body for a HTTP response message.
+%% A signed view read's reply is the same bytes for every reader of its path
+%% at its slot in the same encoding, so it is made once (`hb_signed_reads'),
+%% except a browser's HTML index of it, which runs on the request.
 encode_reply(Status, TABMReq, RawMessage, Opts) ->
     {Codec, ContentType} = accept_to_codec(TABMReq, RawMessage, Opts),
-    Message = maybe_sign(RawMessage, Codec, accept_signature(TABMReq, Opts)),
-    % Verify the result while it is still in `structured@1.0' form, before it is
-    % converted to the target wire codec, if paranoid mode enables http_result.
-    hb_message:paranoid_verify(http_result, Message, Opts),
-    ?event(debug_http, {encoding_reply, {codec, Codec}, {message, Message}}),
+    SignOpts = accept_signature(TABMReq, Opts),
     AcceptBundle =
         hb_util:bool(
             hb_maps:get(<<"accept-bundle">>, TABMReq, false, Opts)
         ),
-    ?event(debug_http,
+    Encode =
+        fun(ViewRead) ->
+            encode_reply(Status, TABMReq, RawMessage, Codec, ContentType,
+                AcceptBundle, ViewRead, SignOpts, Opts)
+        end,
+    case signed_view_read(RawMessage, SignOpts) of
+        #{ <<"read-path">> := <<"/", ProcID:43/binary, _/binary>> = Path,
+                <<"read-slot">> := Slot } = ViewRead ->
+            Index =
+                Codec == <<"httpsig@1.0">> andalso not AcceptBundle andalso
+                    prefers_html(TABMReq, Opts) andalso
+                    hb_opts:get(generate_index, true, Opts) == true,
+            case Index of
+                true -> Encode(ViewRead);
+                false ->
+                    hb_signed_reads:reply(
+                        ProcID,
+                        {hb_opts:committer(SignOpts), Path, Status, Codec,
+                            ContentType, AcceptBundle},
+                        binary_to_integer(Slot),
+                        fun() -> Encode(ViewRead) end,
+                        SignOpts
+                    )
+            end;
+        ViewRead -> Encode(ViewRead)
+    end.
+
+encode_reply(Status, TABMReq, RawMessage, Codec, ContentType, AcceptBundle,
+        ViewRead, SignOpts, Opts) ->
+    Message =
+        maybe_sign(
+            sign_view_result(ViewRead, Codec, RawMessage, SignOpts),
+            Codec,
+            SignOpts
+        ),
+    % Verify the result while it is still in `structured@1.0' form, before it is
+    % converted to the target wire codec, if paranoid mode enables http_result.
+    hb_message:paranoid_verify(http_result, Message, Opts),
+    ?event_debug(debug_http, {encoding_reply, {codec, Codec}, {message, Message}}),
+    ?event_debug(debug_http,
         {encoding_reply,
             {status, Status},
             {codec, Codec},
@@ -1398,7 +1862,7 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
     % Codecs generally do not need to specify headers outside of the content-type,
     % aside the default `httpsig@1.0' codec, which expresses its form in HTTP
     % documents, and subsequently must set its own headers.
-    case {Status, Codec, AcceptBundle} of
+    Encoded = case {Status, Codec, AcceptBundle} of
         {500, <<"httpsig@1.0">>, false} ->
             ?event(debug_accept,
                 {returning_500_error,
@@ -1451,7 +1915,8 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
                                 <<"device">> => <<"httpsig@1.0">>,
                                 <<"path">> => <<"to">>,
                                 <<"index">> =>
-                                    hb_opts:get(generate_index, true, Opts)
+                                    prefers_html(TABMReq, Opts) andalso
+                                        hb_opts:get(generate_index, true, Opts)
                             }
                     end,
                     <<"structured@1.0">>,
@@ -1468,10 +1933,14 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
         _ ->
             % A codec other than `httpsig@1.0' sends the message as the body,
             % with the type and subtype of the media range that asked for the
-            % codec as its `content-type'.
+            % codec as its `content-type', and its `cache-control' as a header.
+            Headers = #{ <<"content-type">> => ContentType },
             {
                 Status,
-                #{ <<"content-type">> => ContentType },
+                case cache_control_header(Message, Opts) of
+                    <<>> -> Headers;
+                    CacheControl -> Headers#{ <<"cache-control">> => CacheControl }
+                end,
                 hb_http:encode(
                     Codec,
                     Message,
@@ -1479,7 +1948,29 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
                     Opts#{ <<"topic">> => ao_internal }
                 )
             }
-    end.
+    end,
+    attest_view_read(ViewRead, Codec, Encoded, SignOpts).
+
+%% @doc The `cache-control' of a result as a header value: its directives, as
+%% `hb_cache_control' reads them, or `<<>>' without any. A directive with a
+%% control byte, which would end the header, is left out.
+cache_control_header(Message, Opts) ->
+    Directives =
+        hb_cache_control:directives(
+            hb_maps:get(<<"cache-control">>, Message, [], Opts)
+        ),
+    iolist_to_binary(
+        lists:join(
+            <<", ">>,
+            [
+                Directive
+            ||
+                Directive <- Directives,
+                lists:all(fun(Byte) -> Byte >= 32 andalso Byte =/= 127 end,
+                    binary_to_list(Directive))
+            ]
+        )
+    ).
 
 %% @doc Find the codec of the reply to a request from its `accept', read as RFC
 %% 9110 gives, and the `content-type' of a reply in that codec. The media ranges
@@ -1493,17 +1984,6 @@ encode_reply(Status, TABMReq, RawMessage, Opts) ->
 %% We pass over any other range, such as `*/*' and `text/html'. If no range can
 %% be served, or the `accept' is not a valid HTTP field, we use `httpsig@1.0'.
 accept_to_codec(TABMReq, Msg, Opts) ->
-    Accept = hb_maps:get(<<"accept">>, TABMReq, <<"*/*">>, Opts),
-    ?event(debug_accept,
-        {accept_to_codec,
-            {original_req, TABMReq},
-            {accept, Accept}
-        }
-    ),
-    MediaRanges =
-        try cow_http_hd:parse_accept(Accept)
-        catch error:_ -> []
-        end,
     Own =
         try
             {Type, SubType, _Params} =
@@ -1513,6 +1993,23 @@ accept_to_codec(TABMReq, Msg, Opts) ->
             {Type, SubType}
         catch error:_ -> undefined
         end,
+    preferred_codec(accept_ranges(TABMReq, Opts), Own, Opts).
+
+%% @doc The media ranges of the request's `accept' in order of preference, by
+%% q-value and then by their order, without those of q-value 0. An `accept'
+%% that is not a valid HTTP field has none.
+accept_ranges(TABMReq, Opts) ->
+    Accept = hb_maps:get(<<"accept">>, TABMReq, <<"*/*">>, Opts),
+    ?event_debug(debug_accept,
+        {accept_ranges,
+            {original_req, TABMReq},
+            {accept, Accept}
+        }
+    ),
+    MediaRanges =
+        try cow_http_hd:parse_accept(Accept)
+        catch error:_ -> []
+        end,
     Ranges = [Range || Range = {_, Quality, _} <- MediaRanges, Quality > 0],
     Sorted = lists:sort(
         fun({_, QualityA, _}, {_, QualityB, _}) ->
@@ -1520,7 +2017,15 @@ accept_to_codec(TABMReq, Msg, Opts) ->
         end,
         Ranges
     ),
-    preferred_codec(lists:sublist(Sorted, ?MAX_ACCEPT_RANGES), Own, Opts).
+    lists:sublist(Sorted, ?MAX_ACCEPT_RANGES).
+
+%% @doc Whether the most preferred media range of the request's `accept' is
+%% `text/html', as a browser's is. A range such as `*/*' or `text/*' is not.
+prefers_html(TABMReq, Opts) ->
+    case accept_ranges(TABMReq, Opts) of
+        [{{<<"text">>, <<"html">>, _}, _, _} | _] -> true;
+        _ -> false
+    end.
 
 %% @doc Return the codec of the first media range that the node can serve, and
 %% the `content-type' of a reply in it, or `httpsig@1.0' if there is none.
@@ -1587,7 +2092,7 @@ req_to_tabm_singleton(Req, Body, Opts) ->
                 ContentType = maps:get(<<"content-type">>, Headers),
                 throw({'unsupported-media-type', ContentType})
         end,
-    ?event(debug_http,
+    ?event_debug(debug_http,
         {parsing_req,
             {path, FullPath},
             {query, QueryKeys},
@@ -1641,6 +2146,12 @@ req_to_tabm_singleton(Req, Body, Opts) ->
                                 }
                         }
                     );
+            false -> do_nothing
+        end,
+        % A signed item for a process this node archives is kept as the
+        % bytes it came in, for the schedule uploader (`hb_item_bytes').
+        case Codec =:= <<"ans104@1.0">> andalso Signers =/= [] of
+            true -> hb_item_bytes:put_verified(Body, cowboy_req:path(Req), Opts);
             false -> do_nothing
         end,
         Normalized
@@ -1702,7 +2213,7 @@ normalize_method(Method) ->
 %% 1. The path in the message
 %% 2. The path and query of the request URI
 normalize_unsigned(PrimMsg, Req = #{ headers := RawHeaders }, Msg, Opts) ->
-    ?event(debug_http, {adding_method_and_path_from_request, {explicit, Req}}),
+    ?event_debug(debug_http, {adding_method_and_path_from_request, {explicit, Req}}),
     Method = cowboy_req:method(Req),
     MsgPath =
         hb_maps:get(
@@ -1767,11 +2278,26 @@ normalize_unsigned(PrimMsg, Req = #{ headers := RawHeaders }, Msg, Opts) ->
                     Opts
                 )
         end,
+    % Move an unsigned `authorization' header to `priv', as we do with cookies,
+    % so that the request the node stores does not carry it.
+    WithPrivAuth =
+        case maps:get(<<"authorization">>, WithCookie, undefined) of
+            undefined -> WithCookie;
+            Authorization ->
+                hb_private:set(
+                    hb_message:without_unless_signed(
+                        <<"authorization">>, WithCookie, Opts
+                    ),
+                    <<"authorization">>,
+                    Authorization,
+                    Opts
+                )
+        end,
     % If the body is empty and unsigned, we remove it.
     NormalBody =
-        case hb_maps:get(<<"body">>, WithCookie, undefined, Opts) of
-            <<"">> -> hb_message:without_unless_signed(<<"body">>, WithCookie, Opts);
-            _ -> WithCookie
+        case hb_maps:get(<<"body">>, WithPrivAuth, undefined, Opts) of
+            <<"">> -> hb_message:without_unless_signed(<<"body">>, WithPrivAuth, Opts);
+            _ -> WithPrivAuth
         end,
     RealIP = real_ip(Req, Opts),
     WithPeer = case hb_maps:get(<<"ao-peer-port">>, NormalBody, undefined, Opts) of
@@ -1846,7 +2372,16 @@ init_prometheus() ->
 			help,
 			"The total duration of an hb_http_server request call." 
 		}
-	]).
+	]),
+    hb_prometheus:declare(counter, [
+        {name, http_server_exceptions_total},
+        {labels, [class, reason, function]},
+        {
+            help,
+            "The exceptions that the node answered requests with, by their"
+            " class, reason and the function that raised them."
+        }
+    ]).
 
 record_request_metric(TotalDuration, ReplyDuration, StatusCode) ->
     spawn(
@@ -1863,6 +2398,43 @@ record_request_metric(TotalDuration, ReplyDuration, StatusCode) ->
             )
         end
     ).
+
+%% @doc Count an exception that the node answers a request with, by its class,
+%% its reason and the function at the top of its stacktrace. No label holds the
+%% data of a request, so the labels are bounded by the node's code.
+record_exception(Class, Reason, Stacktrace) ->
+    spawn(
+        fun() ->
+            hb_prometheus:inc(
+                counter,
+                http_server_exceptions_total,
+                [
+                    hb_util:bin(Class),
+                    exception_reason(Reason),
+                    exception_function(Stacktrace)
+                ]
+            )
+        end
+    ).
+
+%% @doc The `reason' label of an exception: its atom, or the atom that its tuple
+%% starts with. Any other reason may hold the data of a request.
+exception_reason(Reason) when is_atom(Reason) -> hb_util:bin(Reason);
+exception_reason(Reason) when is_tuple(Reason), is_atom(element(1, Reason)) ->
+    hb_util:bin(element(1, Reason));
+exception_reason(_Reason) -> <<"other">>.
+
+%% @doc The `function' label of an exception: the function of the top frame of
+%% its stacktrace, as `module:function/arity'.
+exception_function([{Mod, Func, Args, Location} | _]) when is_list(Args) ->
+    exception_function([{Mod, Func, length(Args), Location}]);
+exception_function([{Mod, Func, Arity, _Location} | _]) ->
+    <<
+        (hb_format:pretty_mod(Mod))/binary, ":",
+        (hb_util:bin(Func))/binary, "/",
+        (hb_util:bin(Arity))/binary
+    >>;
+exception_function(_Stacktrace) -> <<"unknown">>.
 
 %%% Tests
 
@@ -1983,6 +2555,16 @@ proxy_protocol_options_test() ->
     ?assertEqual(false,
         maps:get(proxy_header, listener_protocol_options(test, Challenge))).
 
+%% @doc A keep-alive connection outlives every client pool's idle time (the
+%% Paralith client keeps a socket up to 180 s), and the node may set it.
+http1_keepalive_outlives_client_pools_test() ->
+    Default = maps:get(request_timeout, listener_protocol_options(test, #{})),
+    ?assert(Default > 180000),
+    ?assertEqual(Default, maps:get(idle_timeout, listener_protocol_options(test, #{}))),
+    ?assertEqual(600000,
+        maps:get(request_timeout,
+            listener_protocol_options(test, #{ <<"http-request-timeout">> => 600000 }))).
+
 %% @doc An HTTP/2 listener bounds the concurrent streams of one connection and
 %% lets the node lower or raise the bound.
 http2_max_concurrent_streams_test() ->
@@ -2097,6 +2679,73 @@ read_missing_link_test() ->
             #{}
         )
     ).
+
+%% @doc An exception that the node answers a request with is counted by its
+%% class, its reason and the function that raised it. A relay to a route that
+%% chooses its nodes by `Shuffled-Range', for a request without the `route-by'
+%% that the strategy reads, raises in `choose/5' of `router@1.0', whose module
+%% is named for its device and version.
+exception_metric_test() ->
+    Peer = start_node(isolated_test_opts()),
+    Opts = isolated_test_opts(),
+    Node =
+        start_node(
+            Opts#{
+                <<"routes">> => [
+                    #{
+                        <<"template">> =>
+                            #{
+                                <<"path">> => <<"^/arweave/chunk">>,
+                                <<"method">> => <<"POST">>
+                            },
+                        <<"nodes">> => [#{ <<"prefix">> => Peer }],
+                        <<"strategy">> => <<"Shuffled-Range">>
+                    }
+                ]
+            }
+        ),
+    Router =
+        hb_device:message_to_device(#{ <<"device">> => <<"router@1.0">> }, Opts),
+    Function = <<(hb_format:pretty_mod(Router))/binary, ":choose/5">>,
+    Labels = [<<"error">>, <<"function_clause">>, Function],
+    Before = exception_count(Labels),
+    ?assertMatch(
+        {failure, #{ <<"status">> := 500 }},
+        hb_http:post(
+            Node,
+            <<"/~relay@1.0/call?relay-path=/arweave/chunk">>,
+            #{ <<"body">> => <<"chunk">> },
+            Opts
+        )
+    ),
+    ?assert(
+        hb_util:wait_until(
+            fun() -> exception_count(Labels) == Before + 1 end,
+            1000
+        )
+    ).
+
+%% @doc The `reason' of an exception is an atom of it, never the data that it
+%% carries, and the `function' is its top frame.
+exception_labels_test() ->
+    ?assertEqual(<<"badarg">>, exception_reason(badarg)),
+    ?assertEqual(<<"badmatch">>, exception_reason({badmatch, {error, x}})),
+    ?assertEqual(<<"other">>, exception_reason(<<"/a/path?with=data">>)),
+    ?assertEqual(<<"other">>, exception_reason({<<"id">>, badarg})),
+    ?assertEqual(
+        <<"lists:nth/2">>,
+        exception_function(
+            [{lists, nth, [1, []], []}, {?MODULE, f, 0, []}]
+        )
+    ),
+    ?assertEqual(<<"unknown">>, exception_function([])).
+
+%% @doc The number of exceptions that the node answered with the given labels.
+exception_count(Labels) ->
+    case prometheus_counter:value(http_server_exceptions_total, Labels) of
+        undefined -> 0;
+        Count -> Count
+    end.
 
 test_opts() ->
     #{ <<"store">> => hb_test_utils:test_store(), <<"priv-wallet">> => hb:wallet() }.
@@ -2225,6 +2874,157 @@ hashpath_signature_test() ->
         nomatch,
         binary:match(maps:get(<<"signature-input">>, Headers), Signer)
     ).
+
+%% @doc A `now' read from the view under `force-signed' is answered with the
+%% slot it was read at, and signed by the node: in `httpsig@1.0' the result
+%% itself is committed; in any other codec the body is what an unsigned reply
+%% sends, byte for byte, and the signed attestation of it is in the headers.
+signed_view_read_reply_test() ->
+    Wallet = ar_wallet:new(),
+    Signer = hb_test_utils:committer(Wallet),
+    Opts = #{ <<"force-signed">> => true, <<"priv-wallet">> => Wallet },
+    Path = <<"/", (hb_util:human_id(crypto:strong_rand_bytes(32)))/binary,
+        "~process@1.0/now/balances-0">>,
+    Msg =
+        hb_private:set(
+            #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"{\"a\":42}">> },
+            <<"view-read">>,
+            #{ <<"path">> => Path, <<"slot">> => 7 },
+            #{}
+        ),
+    {200, Headers, Body} = encode_reply(200, #{}, Msg, Opts),
+    Reply =
+        hb_message:convert(
+            Headers#{ <<"body">> => Body },
+            <<"structured@1.0">>,
+            <<"httpsig@1.0">>,
+            Opts
+        ),
+    ?assertEqual([Signer], hb_message:signers(Reply, Opts)),
+    ?assert(hb_message:verify(Reply, all, Opts)),
+    ?assertEqual(<<"7">>, maps:get(<<"read-slot">>, Reply)),
+    ?assertEqual(Path, maps:get(<<"read-path">>, Reply)),
+    ?assertEqual(<<"{\"a\":42}">>, maps:get(<<"body">>, Reply)),
+    SignerKeys =
+        lists:append(
+            [
+                case maps:get(<<"committed">>, C, []) of
+                    M when is_map(M) -> maps:values(M);
+                    L -> L
+                end
+            ||
+                C <- maps:values(maps:get(<<"commitments">>, Reply)),
+                maps:get(<<"committer">>, C, undefined) == Signer
+            ]
+        ),
+    ?assert(lists:all(fun(K) -> lists:member(K, SignerKeys) end,
+        [<<"body">>, <<"read-path">>, <<"read-slot">>])),
+    % JSON: the body is unchanged; the attestation in the headers verifies and
+    % binds that body.
+    JSON = #{ <<"accept">> => <<"application/json">> },
+    {200, _, Plain} = encode_reply(200, JSON, Msg, Opts#{ <<"force-signed">> => false }),
+    {200, JHeaders, JBody} = encode_reply(200, JSON, Msg, Opts),
+    ?assertEqual(Plain, JBody),
+    Attestation =
+        hb_message:convert(
+            maps:with([<<"signature">>, <<"signature-input">>, <<"body-digest">>,
+                <<"read-path">>, <<"read-slot">>], JHeaders),
+            <<"structured@1.0">>,
+            <<"httpsig@1.0">>,
+            Opts
+        ),
+    ?assertEqual([Signer], hb_message:signers(Attestation, Opts)),
+    ?assert(hb_message:verify(Attestation, all, Opts)),
+    ?assertEqual(
+        <<"sha-256=:", (base64:encode(crypto:hash(sha256, JBody)))/binary, ":">>,
+        maps:get(<<"body-digest">>, Attestation)
+    ),
+    ?assertEqual(<<"7">>, maps:get(<<"read-slot">>, Attestation)),
+    % A repeat of the same read at the same slot reuses the signature; another
+    % slot is signed anew.
+    {200, JHeaders2, JBody} = encode_reply(200, JSON, Msg, Opts),
+    ?assertEqual(maps:get(<<"signature">>, JHeaders), maps:get(<<"signature">>, JHeaders2)),
+    {200, Headers2, Body} = encode_reply(200, #{}, Msg, Opts),
+    ?assertEqual(maps:get(<<"signature">>, Headers), maps:get(<<"signature">>, Headers2)),
+    Msg8 = hb_private:set(Msg, <<"view-read">>, #{ <<"path">> => Path, <<"slot">> => 8 }, #{}),
+    {200, JHeaders8, _} = encode_reply(200, JSON, Msg8, Opts),
+    ?assertNotEqual(maps:get(<<"signature">>, JHeaders), maps:get(<<"signature">>, JHeaders8)),
+    ?assertEqual(<<"8">>, maps:get(<<"read-slot">>, JHeaders8)),
+    % Without `force-signed' the same result carries no node signature.
+    {200, UHeaders, _} = encode_reply(200, #{}, Msg, Opts#{ <<"force-signed">> => false }),
+    ?assertEqual(nomatch, binary:match(maps:get(<<"signature-input">>, UHeaders), Signer)).
+
+%% @doc A kept signed reply is the bytes the first reader was sent; an
+%% uncached one differs only in its (randomly salted) signature and the
+%% label derived from it. A read made
+%% after the process publishes a newer slot is signed anew, and each encoding
+%% is its own reply.
+signed_read_cache_test() ->
+    Wallet = ar_wallet:new(),
+    Opts = #{ <<"force-signed">> => true, <<"priv-wallet">> => Wallet,
+        <<"process-now-from-cache">> => true },
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Path = <<"/", P/binary, "~process@1.0/now/count">>,
+    Get = #{ <<"method">> => <<"GET">> },
+    JSON = #{ <<"accept">> => <<"application/json">> },
+    Read =
+        fun(Accept, O) ->
+            {ok, Msg} = view_read(Path, Get, Opts),
+            encode_reply(200, Accept, Msg, O)
+        end,
+    ok = hb_process_view:update(P, 3, #{ <<"count">> => #{ <<"n">> => 3 }, <<"at-slot">> => 3 }, full, Opts),
+    {200, H1, B1} = Cold = Read(JSON, Opts),
+    ?assertEqual(Cold, Read(JSON, Opts)),
+    {200, HU, BU} = Read(JSON, Opts#{ <<"signed-read-cache-bytes">> => 0 }),
+    ?assertEqual(B1, BU),
+    % The commitment's label (in `signature-input') is derived from the
+    % signature, so it differs with it.
+    Unsigned = fun(H) -> maps:without([<<"signature">>, <<"signature-input">>], H) end,
+    ?assertEqual(Unsigned(H1), Unsigned(HU)),
+    ?assertNotEqual(maps:get(<<"signature">>, H1), maps:get(<<"signature">>, HU)),
+    Verify =
+        fun(H) ->
+            hb_message:verify(
+                hb_message:convert(
+                    maps:with([<<"signature">>, <<"signature-input">>, <<"body-digest">>,
+                        <<"read-path">>, <<"read-slot">>], H),
+                    <<"structured@1.0">>, <<"httpsig@1.0">>, Opts),
+                all, Opts)
+        end,
+    ?assert(Verify(H1)),
+    ?assert(Verify(HU)),
+    % httpsig is a reply of its own, kept too.
+    {200, _, _} = Sig = Read(#{}, Opts),
+    ?assertEqual(Sig, Read(#{}, Opts)),
+    ?assertNotEqual(Cold, Sig),
+    % The process moves on: the next read states and signs the new slot.
+    ok = hb_process_view:update(P, 4, #{ <<"count">> => #{ <<"n">> => 4 }, <<"at-slot">> => 4 },
+        [#{ <<"path">> => <<"/count">>, <<"value">> => #{ <<"n">> => 4 } }], Opts),
+    {200, H4, B4} = Read(JSON, Opts),
+    ?assertEqual(<<"4">>, maps:get(<<"read-slot">>, H4)),
+    ?assertNotEqual(B1, B4),
+    ?assert(Verify(H4)),
+    hb_process_view:forget(P).
+
+%% @doc A signed GET of a published key is answered from the view, with its
+%% slot; an unsigned one as before, and a POST never.
+view_read_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Path = <<"/", P/binary, "~process@1.0/now/count">>,
+    Opts = #{ <<"process-now-from-cache">> => true },
+    ok = hb_process_view:update(P, 3, #{ <<"count">> => <<"3">>, <<"at-slot">> => 3 }, full, Opts),
+    Get = #{ <<"method">> => <<"GET">> },
+    ?assertEqual(
+        {ok, #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"3">> }},
+        view_read(Path, Get, Opts#{ <<"hashpath">> => ignore })
+    ),
+    {ok, Signed} = view_read(Path, Get, Opts),
+    ?assertEqual(<<"3">>, maps:get(<<"body">>, Signed)),
+    ?assertEqual(#{ <<"read-path">> => Path, <<"read-slot">> => <<"3">> },
+        signed_view_read(Signed, Opts#{ <<"force-signed">> => true })),
+    ?assertEqual(none, signed_view_read(Signed, Opts)),
+    ?assertEqual(miss, view_read(Path, #{ <<"method">> => <<"POST">> }, Opts)),
+    hb_process_view:forget(P).
 
 %% @doc Every ingress codec verifies commitments and applies the node's
 %% signature policy before executing the request.
@@ -2484,6 +3284,16 @@ binary_codec_reply_headers_test() ->
         Message,
         hb_message:convert(Body, <<"structured@1.0">>, <<"json@1.0">>, Opts)
     ),
+    % A result's `cache-control' is given as a header.
+    ?assertMatch(
+        {200, #{ <<"cache-control">> := <<"no-cache, no-store">> }, _},
+        encode_reply(
+            200,
+            #{ <<"accept">> => <<"application/json">> },
+            Message#{ <<"cache-control">> => [<<"no-cache">>, <<"no-store">>] },
+            Opts
+        )
+    ),
     % A reply in `flat@1.0' has the keys of the result, without its `priv'.
     ?assertMatch(
         {200, _, <<"body: value\nresult: ok\n">>},
@@ -2498,7 +3308,22 @@ binary_codec_reply_headers_test() ->
 %% @doc The first media range of the request's `accept', by q-value and then by
 %% order, that the node can serve gives the codec of the reply.
 accept_precedence_test() ->
-    Opts = test_opts(),
+    % The node resolves names through a JSON snapshot, as a production node
+    % does. A media range selects only a device that the node holds, so only
+    % the lookup of a name decodes the snapshot.
+    BaseOpts = test_opts(),
+    {ok, Names} =
+        hb_cache:write(
+            #{ <<"data">> => hb_json:encode(#{ <<"hello">> => <<"world">> }) },
+            BaseOpts
+        ),
+    Opts =
+        BaseOpts#{
+            <<"name-resolvers">> =>
+                [<<Names/binary, "~json@1.0/deserialize&target=data">>]
+        },
+    erlang:trace_pattern({json, decode, 1}, true, [call_time]),
+    erlang:trace(self(), true, [call]),
     Codec =
         fun(Accept, Msg) ->
             {Res, _} = accept_to_codec(#{ <<"accept">> => Accept }, Msg, Opts),
@@ -2535,7 +3360,18 @@ accept_precedence_test() ->
             <<"application/json, */*">>,
             #{ <<"content-type">> => <<"application/json">> }
         )
-    ).
+    ),
+    ?assertEqual(
+        {ok, <<"world">>},
+        hb_ao:resolve(
+            #{ <<"device">> => <<"name@1.0">> },
+            #{ <<"path">> => <<"hello">>, <<"load">> => false },
+            Opts
+        )
+    ),
+    {call_time, Decodes} = erlang:trace_info({json, decode, 1}, call_time),
+    erlang:trace_pattern({json, decode, 1}, false, [call_time]),
+    ?assertEqual(1, lists:sum([Calls || {_, Calls, _, _} <- Decodes])).
 
 cors_get_test() ->
     % The node's request hook asks for the reply in `json@1.0'.
@@ -2637,7 +3473,10 @@ index_test() ->
                 peer => NodeURL,
                 path => <<"/~test-device@1.0/load">>,
                 method => <<"GET">>,
-                headers => #{ <<"accept-bundle">> => <<"false">> },
+                headers => #{
+                    <<"accept">> => <<"text/html">>,
+                    <<"accept-bundle">> => <<"false">>
+                },
                 body => <<>>
             },
             #{}
@@ -2667,7 +3506,10 @@ index_test() ->
                 peer => NodeURL,
                 path => <<"/", ID/binary>>,
                 method => <<"GET">>,
-                headers => #{ <<"accept-bundle">> => <<"false">> },
+                headers => #{
+                    <<"accept">> => <<"text/html">>,
+                    <<"accept-bundle">> => <<"false">>
+                },
                 body => <<>>
             },
             #{}
@@ -2682,12 +3524,97 @@ index_request_test() ->
                 peer => URL,
                 path => <<"/~test-device@1.0/load?name=dogs">>,
                 method => <<"GET">>,
-                headers => #{ <<"accept-bundle">> => <<"false">> },
+                headers => #{
+                    <<"accept">> => <<"text/html">>,
+                    <<"accept-bundle">> => <<"false">>
+                },
                 body => <<>>
             },
             #{}
         ),
     ?assertEqual(<<"i like dogs!">>, Body).
+
+%% @doc The index page is added to a reply only for a request whose `accept'
+%% prefers HTML, as a browser's does. Any other request gets the reply as it
+%% is, and a reply with a body is sent as itself for every `accept'.
+index_only_for_html_test() ->
+    URL = start_node(),
+    Get =
+        fun(Path, Headers) ->
+            {ok, 200, _, Body} =
+                hb_http_client:request(
+                    #{
+                        peer => URL,
+                        path => Path,
+                        method => <<"GET">>,
+                        headers => Headers#{ <<"accept-bundle">> => <<"false">> },
+                        body => <<>>
+                    },
+                    #{}
+                ),
+            Body
+        end,
+    Browser =
+        <<"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8">>,
+    PrefersHTML =
+        [
+            #{ <<"accept">> => <<"text/html">> },
+            #{ <<"accept">> => <<"text/html;q=0.9, */*;q=0.8">> },
+            #{ <<"accept">> => Browser }
+        ],
+    Others =
+        [
+            #{},
+            #{ <<"accept">> => <<"*/*">> },
+            #{ <<"accept">> => <<"text/*">> },
+            #{ <<"accept">> => <<"*/*, text/html;q=0.5">> },
+            #{ <<"accept">> => <<"text/html;q=0, */*">> },
+            #{ <<"accept">> => <<"application/octet-stream">> }
+        ],
+    % A reply with neither `body' nor `content-type' gets the index page only
+    % for a request that prefers HTML.
+    lists:foreach(
+        fun(Headers) ->
+            ?assertEqual(
+                <<"i like turtles!">>,
+                Get(<<"/~test-device@1.0/load">>, Headers)
+            )
+        end,
+        PrefersHTML
+    ),
+    lists:foreach(
+        fun(Headers) ->
+            ?assertEqual(<<>>, Get(<<"/~test-device@1.0/load">>, Headers))
+        end,
+        Others
+    ),
+    % A request that prefers a codec gets the reply in that codec.
+    ?assertMatch(
+        #{ <<"device">> := <<"test-device@1.0">> },
+        hb_json:decode(
+            Get(
+                <<"/~test-device@1.0/load">>,
+                #{ <<"accept">> => <<"application/json, text/html;q=0.5">> }
+            )
+        )
+    ),
+    % The node's `default-index' is the index page of a message whose device
+    % has none.
+    {ok, ID} = hb_cache:write(#{ <<"key">> => <<"value">> }, get_opts()),
+    Page = Get(<<"/~hyperbuddy@1.0/index">>, #{}),
+    ?assertNotEqual(<<>>, Page),
+    ?assertEqual(Page, Get(<<"/", ID/binary>>, #{ <<"accept">> => Browser })),
+    ?assertEqual(<<>>, Get(<<"/", ID/binary>>, #{ <<"accept">> => <<"*/*">> })),
+    % A reply with a body is sent as itself for every `accept'.
+    lists:foreach(
+        fun(Headers) ->
+            ?assertEqual(
+                <<"hello">>,
+                Get(<<"/~test-device@1.0/load?body=hello">>, Headers)
+            )
+        end,
+        PrefersHTML ++ Others
+    ).
 
 %% @doc A query parameter overrides a request header of the same name, so the
 %% keys that a request sets in its path keep working beside headers.

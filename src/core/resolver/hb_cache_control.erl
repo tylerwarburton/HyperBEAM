@@ -4,7 +4,7 @@
 %%% response to a request.
 -module(hb_cache_control).
 -export([maybe_store/5, maybe_lookup/5]).
--export([derive_cache_settings/2]).
+-export([derive_cache_settings/2, directives/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -20,8 +20,12 @@
 %% 1. The `Opts' map (letting the node operator have the final say).
 %% 2. The `Res' results message (granted by Base's device).
 %% 3. The `OriginalReq' message (the user's request).
-%% Base is not used, such that it can specify cache control information about 
+%% Base is not used, such that it can specify cache control information about
 %% itself, without affecting its outputs. Cache identity uses the varied inputs.
+%% Under `request-cache-store => false' (every HTTP request, and every
+%% resolution nested in one) the request can turn storing off but never on:
+%% a client's `store' or `always' would otherwise write results that nothing
+%% ever deletes.
 maybe_store(Base, Req, Res, OriginalReq, Opts) ->
     case is_process_cached_state(Base) orelse is_process_cached_state(Res) of
         true ->
@@ -36,7 +40,12 @@ maybe_store(Base, Req, Res, OriginalReq, Opts) ->
     end.
 
 maybe_store_by_settings(Base, Req, Res, OriginalReq, Opts) ->
-    case derive_cache_settings([Res, OriginalReq], Opts) of
+    Request =
+        case hb_opts:get(<<"request-cache-store">>, true, Opts) of
+            false -> {request, OriginalReq};
+            _ -> OriginalReq
+        end,
+    case derive_cache_settings([Res, Request], Opts) of
         #{ <<"store">> := true } ->
             ?event(caching, {caching_result, {base, Base}, {req, Req}, {res, Res}}),
             dispatch_cache_write(Base, Req, Res, Opts);
@@ -63,7 +72,7 @@ maybe_lookup(Base, Req, _OriginalBase, OriginalReq, Opts) ->
                     Opts,
                     hb_opts:get(store_scope_resolved, local, Opts)
                 ),
-            case hb_cache:read_resolved(Base, Req, OutputScopedOpts) of
+            case read_resolved(Base, Req, OutputScopedOpts) of
                 {hit, not_found} ->
                     {error, not_found};
                 {hit, {ok, Res}} ->
@@ -87,6 +96,21 @@ maybe_lookup(Base, Req, _OriginalBase, OriginalReq, Opts) ->
     end.
 
 %%% Internal functions
+
+%% @doc The cached result of resolving `Req' on `Base', the mirror of
+%% `maybe_store/5': a result on a process state served from the process cache
+%% is never stored, so it is never looked up either. The lookup is not free:
+%% its key is `Base''s ID, and a process state carries no commitments, so the
+%% ID is computed over the whole published state -- every key encoded and
+%% hashed, every lazy link loaded. On Paralith (2026-11-30) that was one full
+%% ID of a 2-4k-key, 15-30 MB pair state per `compute&slot=N/results' read and
+%% per `/push' (`dev_push:slot_results'): ~180 ms of a ~190 ms read on a
+%% rehearsal node, 12 ms without it, the same body.
+read_resolved(Base, Req, Opts) ->
+    case is_process_cached_state(Base) of
+        true -> miss;
+        false -> hb_cache:read_resolved(Base, Req, Opts)
+    end.
 
 %% @doc Is this a process state served from the process cache? The process
 %% device marks such states privately with `process-cached-state'.
@@ -199,8 +223,11 @@ derive_cache_settings(SourceList, Opts) ->
             maybe_set(Acc, cache_source_to_cache_settings(Source, Opts), Opts)
         end,
         #{ <<"store">> => ?DEFAULT_STORE_OPT, <<"lookup">> => ?DEFAULT_LOOKUP_OPT },
-        [{opts, Opts}|lists:filter(fun erlang:is_map/1, SourceList)]
+        [{opts, Opts}|lists:filter(fun is_source/1, SourceList)]
     ).
+
+is_source({request, Msg}) -> is_map(Msg);
+is_source(Msg) -> is_map(Msg).
 
 %% @doc Takes a key and two maps, returning the first map with the key set to
 %% the value of the second map _if_ the value is not undefined.
@@ -238,6 +265,12 @@ cache_source_to_cache_settings({opts, Opts}, _) ->
         ignore -> CCMap#{ <<"store">> => false };
         _ -> CCMap
     end;
+cache_source_to_cache_settings({request, Msg}, Opts) ->
+    % A request that may not turn storing on keeps only its `no-store'.
+    case cache_source_to_cache_settings(Msg, Opts) of
+        Settings = #{ <<"store">> := true } -> Settings#{ <<"store">> => undefined };
+        Settings -> Settings
+    end;
 cache_source_to_cache_settings(Msg, Opts) ->
     case hb_maps:find(<<"cache-control">>, Msg, Opts) of
         {ok, CC} -> specifiers_to_cache_settings(CC);
@@ -251,20 +284,8 @@ cache_source_to_cache_settings(Msg, Opts) ->
 %% bytes are not UTF-8) gives no directive.
 %% Only binaries and atoms are directives: any other value, such as a message,
 %% is ignored.
-specifiers_to_cache_settings(CCSpecifier) when is_binary(CCSpecifier) ->
-    specifiers_to_cache_settings(
-        try hb_util:binary_to_strings(CCSpecifier)
-        catch error:{cannot_parse_list, _} -> []
-        end
-    );
-specifiers_to_cache_settings(CCSpecifier) when not is_list(CCSpecifier) ->
-    specifiers_to_cache_settings([CCSpecifier]);
-specifiers_to_cache_settings(RawCCList) ->
-    CCList =
-        lists:map(
-            fun(CC) -> hb_util_string:lowercase(hb_ao:normalize_key(CC)) end,
-            [ CC || CC <- RawCCList, is_binary(CC) orelse is_atom(CC) ]
-        ),
+specifiers_to_cache_settings(CCSpecifier) ->
+    CCList = directives(CCSpecifier),
     #{
         <<"store">> =>
             case lists:member(<<"always">>, CCList) of
@@ -299,11 +320,51 @@ specifiers_to_cache_settings(RawCCList) ->
             end
     }.
 
+%% @doc The directives of a cache control value, from a header or a list, as
+%% lowercase binaries.
+directives(CCSpecifier) when is_binary(CCSpecifier) ->
+    directives(
+        try hb_util:binary_to_strings(CCSpecifier)
+        catch error:{cannot_parse_list, _} -> []
+        end
+    );
+directives(CCSpecifier) when not is_list(CCSpecifier) ->
+    directives([CCSpecifier]);
+directives(RawCCList) ->
+    lists:map(
+        fun(CC) -> hb_util_string:lowercase(hb_ao:normalize_key(CC)) end,
+        [ CC || CC <- RawCCList, is_binary(CC) orelse is_atom(CC) ]
+    ).
+
 %%% Tests
 
 %% Helpers to create a message with Cache-Control header
 msg_with_cc(CC) -> #{ <<"cache-control">> => CC }.
 opts_with_cc(CC) -> #{ <<"cache-control">> => CC }.
+
+%% Under `request-cache-store => false' a request's `always' or `store' writes
+%% nothing, and the node's own `always' still stores.
+request_cannot_force_store_test() ->
+    Edge = #{ <<"request-cache-store">> => false },
+    Req = fun(CC) -> {request, msg_with_cc(CC)} end,
+    Store = fun(Sources, Opts) -> maps:get(<<"store">>, derive_cache_settings(Sources, Opts)) end,
+    ?assertEqual(false, Store([Req([<<"always">>])], Edge)),
+    ?assertEqual(false, Store([Req([<<"store">>])], Edge)),
+    ?assertEqual(true, Store([msg_with_cc([<<"always">>])], #{})),
+    ?assertEqual(true, Store([Req([<<"always">>])], opts_with_cc([<<"always">>]))),
+    ?assertEqual(true, maps:get(<<"lookup">>, derive_cache_settings([Req([<<"always">>])], Edge))),
+    % End to end: the resolved result is not in the cache afterwards.
+    Opts = Edge#{
+        <<"store">> => hb_test_utils:test_store(),
+        <<"attested-store">> => hb_test_utils:test_store()
+    },
+    Base = #{ <<"device">> => <<"test-device@1.0">> },
+    Path = #{ <<"path">> => <<"vary-unspecified">>, <<"cache-control">> => [<<"always">>] },
+    Cached = Opts#{ <<"cache-control">> => [<<"only-if-cached">>] },
+    {ok, _} = hb_ao:resolve(Base, Path, Opts),
+    ?assertMatch({error, #{ <<"status">> := 504 }}, hb_ao:resolve(Base, Path, Cached)),
+    {ok, _} = hb_ao:resolve(Base, Path, maps:remove(<<"request-cache-store">>, Opts)),
+    ?assertMatch({ok, _}, hb_ao:resolve(Base, Path, Cached)).
 
 %% Test precedence order (Opts > Res > Req)
 opts_override_message_settings_test() ->
@@ -838,3 +899,20 @@ process_cached_state_not_stored_test() ->
             Always
         )
     ).
+
+%% ...and never looked up: reading a result on one computes no ID of the
+%% state, and a request that asks for a cached result only gets the miss.
+process_cached_state_not_looked_up_test() ->
+    Cached =
+        #{
+            <<"count">> => <<"1">>,
+            <<"priv">> => #{ <<"process-cached-state">> => true }
+        },
+    Req = #{ <<"path">> => <<"count">> },
+    Opts = #{ <<"store">> => hb_test_utils:test_store() },
+    ?assertEqual(miss, read_resolved(Cached, Req, Opts)),
+    ?assertEqual({continue, Cached, Req},
+        maybe_lookup(Cached, Req, Cached, Req, Opts)),
+    ?assertMatch({error, _},
+        maybe_lookup(Cached, Req, Cached,
+            Req#{ <<"cache-control">> => [<<"only-if-cached">>] }, Opts)).

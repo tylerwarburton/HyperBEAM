@@ -103,7 +103,7 @@
     start/1, start/2, start/3,
     stop/1, stop/2, stop/3,
     reset/1, reset/2, reset/3,
-    flush/2
+    flush/2, batch/3, hold/3
 ]).
 -export([filter/2, scope/2, sort/2]).
 -export([
@@ -319,6 +319,47 @@ flush(Stores, Opts) ->
         #{},
         Opts
     ).
+
+%% @doc Run `Fun' with the writes it makes through each store whose module
+%% implements `hold/3' held by that store, and made together when `Fun'
+%% returns (`hb_store_offsite_journal:batch/3'). Returns what `Fun' returns;
+%% a store that refuses the batch raises. Inside `Fun' a held write cannot be
+%% read back. Stores without `hold/3' take each write as it is made.
+batch(Stores, Fun, Opts) ->
+    {Result, Commit} = hold(Stores, Fun, Opts),
+    case Commit() of
+        ok -> Result;
+        Failure -> throw(Failure)
+    end.
+
+%% @doc `batch/3' without making the held writes: returns `{Result, Commit}',
+%% and `Commit()' makes them (`ok', or the first store's refusal), from any
+%% process (`hb_store_offsite_journal:hold/3').
+hold(Stores, Fun, Opts) ->
+    Held =
+        lists:foldr(
+            fun(Store = #{ <<"store-module">> := Mod }, Inner) ->
+                _ = code:ensure_loaded(Mod),
+                case erlang:function_exported(Mod, hold, 3) of
+                    true ->
+                        fun() ->
+                            {{Result, InnerCommit}, Commit} = Mod:hold(Store, Inner, Opts),
+                            {Result,
+                                fun() ->
+                                    case Commit() of
+                                        ok -> InnerCommit();
+                                        Failure -> Failure
+                                    end
+                                end}
+                        end;
+                    false -> Inner
+                end;
+               (_NotAStore, Inner) -> Inner
+            end,
+            fun() -> {Fun(), fun() -> ok end} end,
+            lists:flatten([normalize_stores(Stores)])
+        ),
+    Held().
 
 %% @doc Takes a store object and a filter function or match spec, returning a
 %% new store object with only the modules that match the filter. The filter
@@ -1062,13 +1103,21 @@ write_req(Key, Value) ->
 %% @doc Ensure that keys with non-ASCII characters are listed and read as
 %% written.
 unicode_key_test(Store) ->
-    Keys = [<<"é"/utf8>>, <<"日本語"/utf8>>, <<"🚀"/utf8>>],
+    Keys = [First | Rest] = [<<"é"/utf8>>, <<"日本語"/utf8>>, <<"🚀"/utf8>>],
+    ok = write(Store, write_req([<<"test-dir1">>, First], First), #{}),
+    % Keys written to a directory that exists check no directories.
+    erlang:trace_pattern({filelib, ensure_dir, 1}, true, [call_count]),
+    erlang:trace(self(), true, [call]),
     lists:foreach(
         fun(Key) ->
             ok = write(Store, write_req([<<"test-dir1">>, Key], Key), #{})
         end,
-        Keys
+        Rest
     ),
+    {call_count, Dirs} =
+        erlang:trace_info({filelib, ensure_dir, 1}, call_count),
+    erlang:trace_pattern({filelib, ensure_dir, 1}, false, [call_count]),
+    ?assertEqual(0, Dirs),
     {ok, Listed} = list(Store, <<"test-dir1">>, #{}),
     ?assertEqual(lists:sort(Keys), lists:sort(Listed)),
     lists:foreach(

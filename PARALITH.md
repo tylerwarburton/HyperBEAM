@@ -44,7 +44,7 @@ Settings our v0.11 nodes run with, each one decided or measured:
 | `irreplaceable-store` | a local `hb_store_lmdb` (was `essentials-store`), e.g. `/app/cache-mainnet/irreplaceable` | assignments, their messages and process definitions in their own store, so a damaged or wiped main store loses nothing that cannot be recomputed. Never on a network filesystem |
 | `irreplaceable-export` | `{path, journal, max-fill-pct}` (was `essentials-export`, same three keys) | journals every irreplaceable write and ships it to the backup mount. Main only |
 | `process-state-blobs` | `true` | computed slots as one row each under `pstate/`, the only rows retention may delete. Every node |
-| `store-retention` (+ `-checkpoints` 2, `-interval-ms` 600000, `-first-ms` 60000, `-batch-keys` 1000, `-max-cpu-pct` 25, `-max-candidates` 1000000) | `true`, defaults | delete computed states below the newest two snapshot checkpoints. Every node. Needs `patches/elmdb-delete.patch` in the build |
+| `store-retention` (+ `-checkpoints` 2, `-keep-seconds` 86400, `-full-keep-seconds` 3600, `-checkpoint-tiers` `[[3600,24],[86400,7],[604800,52]]`, `-policy` `[]`, `-interval-ms` 600000, `-first-ms` 60000, `-batch-keys` 1000, `-max-cpu-pct` 25, `-max-candidates` 1000000) | `true`, defaults | delete computed states below each process's floor: the newest snapshot checkpoint at least `keep-seconds` old (by the assignment time its `s` marker carries), never above the 2nd-newest. Snapshots below the floor are thinned by the tiers (docs/STORAGE_LEAN.md); a pruned slot is rebuilt by replay on request. `keep-seconds` 0 is the old floor (the newest two checkpoints); `-policy` is an operator-only `[{"process": pid, "keep-seconds": N}]` override (a list: JSON loading lowercases map keys; an invalid policy makes the run delete nothing), never read from process tags. An Arweave-scheduled assignment's timestamp is in seconds and is read as such; one before 2020 cannot be dated and is kept. Every node. Needs `patches/elmdb-delete.patch` in the build |
 | LMDB `sync` | leave unset (now `true` by default; `false` opts out) | RC7 opened every LMDB `no_sync`: a host crash could corrupt the tree, as on the old fork's main node 2026-10-20. +3 ms a game slot |
 | `max-writes-in-flight` | leave unset (default 8 per scheduler) | see "Write admission" |
 
@@ -344,8 +344,12 @@ the numbers below with the reason they moved.
        process and slot and referenced by nothing. RC7's content-addressed
        layout shares rows between states and the definition, so no row of
        it is ever safe to delete.
-     - The collector: keeps the newest `store-retention-checkpoints` (2)
-       snapshot checkpoints and every slot from the oldest of them up;
+     - The collector: keeps every slot from the floor up, the floor being
+       the newest snapshot checkpoint at least `store-retention-keep-seconds`
+       (3 days) old and never above the `store-retention-checkpoints`-th (2)
+       newest (2026-11-07; before, it was always that checkpoint). A marker
+       whose time cannot be read counts as young. Only `s`/`o`/`q` are listed
+       whole; rows below the floor are walked in bounded windows;
        deletes `pstate/` rows below, highest slot first (what a crash leaves
        is still a readable chain), in one-transaction batches, throttled to
        `store-retention-max-cpu-pct`. Only keys of the exact
@@ -554,6 +558,12 @@ the numbers below with the reason they moved.
      inclusive boundary without changing or rebuilding any local schedule.
      It replaces the scheduler cache store completely, so an old global index
      in the main store cannot satisfy or conflict with the dedicated index.
+   - The global sync fetches each block once (the blocks that confirm a batch
+     open the next), waits out a gateway's `retry-after` (cap 120 s; other
+     failures back off from `arweave-scheduler-fetch-retry-ms`, cap 30 s), and
+     advances for at most `arweave-scheduler-sync-budget-ms` (20 s) per call,
+     so `/now` on an Arweave-scheduled process returns its committed schedule
+     during a catch-up instead of hanging until the index reaches the tip.
 
    Node config for an attestor: `on.start.device` = `bridge-attestor@1.0`
    (was `bridge@1.0`); the `bridge` block uses (`pusd`, `scheduler-url`,
@@ -904,6 +914,207 @@ kill -9 mid-burst then restart on the same store (`docker kill -s KILL`, two
 timings): no confirmed slot missing on either build, and the scheduler resumes
 at or above the newest confirmed slot.
 
+## Per-process slot log (`/~hyperbuddy@1.0/slots`, 2026-11-05)
+
+`hb_slot_log` keeps, per AO process, cumulative counters of every computed
+slot (slots, error slots, and the microseconds of prep, execution, store and
+each Lua phase), cumulative counters per action (32 per process, the rest
+under `other`), and a ring of the last `slot-log-size` slots used only for
+percentiles. `GET /~hyperbuddy@1.0/slots?window=60[&pid=<id>]` serves it as
+JSON with `cache-control: no-store`, adding each process's worker phases,
+computed and durable slot, backlog and mailbox, and the node's phase totals
+and delivery backlog. Every process with counters is listed whatever its
+last slot, so a client diffing them keeps its baseline across idle gaps;
+`window` bounds only the ring rows behind the percentiles. The swarm
+supervisor scrapes it every 10 s and diffs the counters; a restart shows as
+a lower `uptime_s`. A `failure` (nothing computed or stored, the slot is
+retried) adds only to `error_slots`; `slots`, `last_slot` and the phase
+counters count computed slots.
+
+Attribution is fixed with it. Every slot is counted once, against the
+process `compute_slot` computed (`hb_phase_timer:label(ProcID)`), on all
+three result branches (`ok`, a stored `error`, an unstored `failure`), and
+`slot_next` is timed per process. Before, an inline slot (computed by a
+request, not a worker) carried no label, about 4.4% of slots, and error slots
+were not timed at all. Lua phases are noted inside the slot's execution
+(`hb_slot_log:run/1`) and added to that slot alone; a nested compute keeps
+its own notes. `/metrics` is unchanged in shape: `phase-timers-processes`
+stays 128, and `slot_execution` now also counts error and failure slots.
+
+Options (node message, read at HTTP server start):
+
+| Option | Default | Effect |
+|---|---|---|
+| `slot-log` | `true` | `false` stops the slot log; phase timers keep working |
+| `slot-log-size` | 128 | ring rows per process, 16-256 |
+| `slot-log-processes` | 512 | processes with their own counters; later ones only add to `unassigned` |
+| `phase-timers` | `true` | `false` also turns the slot log off |
+
+At most 65,536 ring rows in all (`slot-log-processes` is lowered to fit). A
+process idle 15 minutes with no process worker is evicted by a sweep every
+minute in the `hb_phase_timer` table owner, freeing its admission.
+
+Trade-offs, measured in Docker (erlang:27, `hb_slot_log` eunit):
+
+| Measure | Effect |
+|---|---|
+| Speed | `end_slot` 4.2-4.4 us per slot over 100,000 calls (5 us is a 0.1% tax on a 5 ms slot, 0.004% on a 120 ms one). Against the 7 `record/2` calls it replaces, the same within noise. |
+| Endpoint | about 10 ms to build and encode 47 processes x 128 rows (23 KB); paid only when read |
+| Memory | 1.8 MB of ETS for 47 processes x 128 rows; hard cap about 21 MB of rows plus about 1 MB of counters |
+| Storage | none; ETS only, lost on restart |
+| Atoms | none; keys and actions are binaries. Actions are cut to 64 printable ASCII bytes. 10,000 distinct actions add fewer than 10 atoms (eunit). |
+| Reliability | no new process; the endpoint reads ETS only and never blocks |
+| Atomicity | none; observational only |
+
+**It needs a node restart, not a hot load.** The table is created when the
+`hb_phase_timer` owner starts, and the compute path, the Lua device and the
+endpoint change together. A hot load into a running node would create the
+table from the next recorder but leave the old owner, and any slot in flight
+across the swap would be counted by old and new code.
+
+Still to measure before it ships (Tyler, on hb-test with one image):
+`slot-log` true against false, 5 runs each, `slot_execution` and
+`worker_execute` medians within 2%; `npm run load:gate` with `/slots` scraped
+once a second, p95 within 5%. On prod `/~hyperbuddy@1.0/` needs the nginx
+allow-list, since the endpoint lists action names.
+
+## Per-message trace (`/~hyperbuddy@1.0/trace`, 2026-11-16)
+
+`hb_msg_trace` keeps a ring of rows, one per event of a message on this node,
+so a collector can rebuild where every millisecond of one message went and
+join it to the client that signed it. `GET /~hyperbuddy@1.0/trace?since=<cursor>&limit=N`
+(1-5,000, default 1,000) returns the rows after `since`, oldest first, and
+`next`, the cursor for the next call; `dropped` counts rows the ring
+overwrote before they were read, and a cursor past `head` (a restart) starts
+again at the oldest row. `computing` lists the slots being computed now.
+
+| Kind | Written by | Fields |
+|---|---|---|
+| `h` | HTTP handler (`hb_http_server`), signed requests only | `mid`, `arrived`, `body` (read), `replied` |
+| `s` | scheduler server, when the batch is durable | `pid`, `slot`, `mid`, `enq` (queued), `assigned`, `held`, `durable`, `batch`, `queue` |
+| `c` | `dev_process:compute_slot` | `pid`, `slot`, `mid`, `act`, `st`, `sched`, `start` (assignment read begins), `end` (stored, readable), `us` (below), `backlog`, `mailbox`, `inflight`, `runq` |
+| `d` | deliverer, per answered POST | `pid`, `slot`, `target`, `tslot` (the child slot), `out`, `post`, `done`, `mid` (of the child message) |
+| `e` | `hb_event` warning/error | `pid`/`slot` it names, `topic`, `mod`, `line`, `at`, `text` (400 bytes) |
+
+`c.us`: `next` (assignment read), `prep`, `exec`, inside it `lua_prep`,
+`lua`, `decode`, `apply`, `gc` and `exec_lmdb`; `store`, inside it
+`store_put` (LMDB overlay puts), `store_commit` (an LMDB commit+fsync the
+store waited on inline) and `store_scan` (prefix scans and lists, which
+commit pending writes first). The store's LMDB phases are new: `hb_store_lmdb`
+notes `lmdb_put`, `lmdb_commit` and `lmdb_scan` around each `elmdb` call,
+against the running slot when there is one (`hb_slot_log:note/2`), else
+node-wide (`hb_phase_timer`: the flusher's and the scheduler's commits show as
+the node phase `lmdb_commit`). `mid` is the signed id read from the
+message's commitments (no hashing): the base64url SHA-256 of the signature,
+which a client computes itself.
+
+Options (read with the phase timers): `msg-trace` (default `true`) and
+`msg-trace-size` (rows, default 32,768, 1,024-262,144). A row is under 700
+bytes: the default ring stays under ~22 MB. Off with `phase-timers` false.
+
+Trade-offs, measured in Docker (`hbnode:gate-dbab761b9`, 3 CPUs):
+
+| Measure | Effect |
+|---|---|
+| Speed | game slot bench (300 players, 200 slots), trace on vs off alternating, 3 runs each: worker 15.8 / 15.3 / 17.2 ms vs 16.6 / 15.1 / 18.1 ms per slot; compute median 15.0 / 15.0 / 14.9 vs 15.6 / 14.5 / 16.7 ms. No difference above run-to-run noise (`bench/trace-overhead.sh`). Recording one slot is ~6 us in a release build (open 1.5, close 3.7). |
+| Memory | the ring: <= 22 MB at the default size; a live-compute table of one row per computing process |
+| Storage | none; ETS only, lost on restart |
+| Atoms | none; ids and actions are binaries, kinds and statuses fixed atoms |
+| Reliability | no new process (the `hb_phase_timer` owner owns the tables and sweeps dead computes every minute); the endpoint reads ETS only |
+| Atomicity | none; observational only |
+
+Needs a restart, like the slot log: the tables are created by the owner.
+The endpoint lists process ids, message ids and event text: the collector on
+the swarm box reads it over the public domain, as it reads `/slots`.
+`bench/trace_local_node.erl` serves a local node with one seeded game-sized
+process for a stress run (`backend/native/obs/experiment.mjs` in the monorepo).
+
+## A slot costs what it touches (2026-11-16)
+
+A `lua-patch@1.0` slot cost ~2.6 us per published key per slot, every
+process, whatever the slot touched. Profiled in-VM (stack samples of the
+process worker, and a probe counting full-state resolutions): the device
+`excludes` list was not it (`lua-patch@1.0` serves literal keys through
+`direct_message_keys`, and no atom is made per key: 0 atoms over 1,200,
+3,000, 10,000 and 30,000 seeded keys, before and after). It was ~24 resolutions of
+the whole state per slot, each normalising every key three times
+(`structured@1.0` `to` and `normalize_input` at stage 2, `normalize_input`
+again at stage 5), and two state IDs:
+
+| Phase | Where every key was walked |
+|---|---|
+| `lua_prep` | `dev_lua_patch` read `function` and `lua-input-links` through `{as, message@1.0, Base}`: a device `set` and a `get`, six resolutions |
+| exec | `run_as` resolved `set` for the device, resolved the execution, set the device back; `compute_slot` set `device` and `at-slot` with `hb_ao:set` (one resolution per key, and `message@1.0` `set` lists every key of the base) |
+| `next` | the scheduler `run_as` (three resolutions), `at-slot` read with `hb_ao:get`, `process_id` read `process` with `hb_ao:get` three times a slot |
+| worker | `set_initialized`/`is_initialized` hashed every key with httpsig (`hb_message:id/3`), twice a slot; the worker's own resolution of `compute` |
+| store | `hb_private:reset/1` rebuilt every map of the state for the hot cache: 13.5 ms at 10,000 keys |
+
+The 92 -> 189 ms "store" measured on the 8b732a73b local node is that node's
+config, not this: with no process options set a node writes the whole state
+(`hb_cache:write`) and a VM snapshot every slot. Reproduced in-VM with no
+process options: store 11.1 -> 206.6 ms from 0 to 3,000 keys before, 10.1 ->
+171.3 ms after (prep and exec went flat: lua_prep 37.5 -> 1.2 ms). With the
+prod options (delta cache, state blobs, `process-snapshot-target` off) the
+store was 2-5 ms at 3,000 keys before this change. A bench node needs the
+prod options to measure what prod pays.
+
+The fix is one invariant: every state the process device hands on is
+already normalised, so a slot normalises only what it changed.
+
+- `hb_ao` takes `normalized-base`: a resolution on exactly that term (term
+  equality), with no hashpath, does not normalise it. It is a temporary
+  option, so a nested resolution never inherits it.
+- The worker and `compute_slot`/`next` give the live state as its
+  `normalized-base`. `lib_process:normalize_changed/3` normalises only the
+  keys a `process-cache-delta` names (its patch roots and `results`, which
+  is how `lib_process_cache` replays a slot); a device without a delta still
+  goes through `hb_ao:set/3`. `slot_states_are_normalized_test_` checks
+  every slot's state is a fixed point of normalisation.
+- Bookkeeping keys (`device`, `at-slot`, `results`, `snapshot`) are set and
+  read plainly when the state's device serves them as `message@1.0` does
+  (`lib_process:set_keys/3`, `get_key/3`, on `hb_state_patch:base_set/4`).
+- `set_initialized` keeps the public part of the state; `is_initialized`
+  compares by term equality, then by ID, so a changed state is still never
+  taken as live (`changed_state_is_not_cached_test_parallel`).
+- `hb_private:reset/1` rebuilds only what has a private key in it.
+
+In-VM bench (`lua-patch@1.0`, prod store options, 1,900-byte values, 20
+slots each touching one key and `count`; worker ms per slot, mean). The box
+was shared with other runs, so two passes are shown:
+
+| Published keys | Before (pass 1 / 2) | After (pass 1 / 2) |
+|---:|---:|---:|
+| 0 | 13.9 / 13.9 | 4.9 / 19.0 |
+| 1,200 | 120.1 / 95.6 | 6.7 / 17.4 |
+| 3,000 | 156.6 / 337.0 | 6.9 / 22.9 |
+| 10,000 | - / 1,119.5 | 12.2 / 28.5 |
+| 30,000 (10-byte values, 5 slots) | 4,538.5 | 26.2 |
+
+Before, `lua_prep` was 13-151 ms and exec 20-218 ms from 1,200 to 10,000
+keys; after, both are flat (0.1-1.3 ms and 1.5-6 ms). What still grows
+with the key count, all C-speed copies: the hot cache's ETS insert of the
+public state (~2 ms at 10,000 keys), the reset walk (~1 ms), and the copy
+of the state to each waiter (~1.7 ms). A read of a computed slot through
+`hb_ao` with a hashpath still IDs the whole state in the reader.
+
+Game slot bench (`bench/game-slot-bench.sh`, 300 players, 200 slots; the
+same base image with each tree's `src`, runs alternated on the shared box,
+whose load put both well above the 2026-10-27 baseline):
+
+| Build | Worker ms/slot | Slot execution | `lua_prep` | `next` | `ensure_loaded` | Compute median |
+|---|---:|---:|---:|---:|---:|---:|
+| 6df15bc6c (before) | 80.0 / 78.7 | 16.1 / 16.4 | 8.6 / 9.1 | 12.1 / 12.5 | 7.9 / 9.0 | 67.6 / 73.3 ms |
+| this change | 16.3 / 21.9 | 4.4 / 4.8 | 1.0 / 1.0 | 6.3 / 9.3 | 0.2 / 0.1 | 45.1 / 40.1 ms |
+
+| Measure | Effect |
+|---|---|
+| Speed | above |
+| Memory | the live state keeps its public map in `priv` (`initialized`), sharing every node of it; a copy to another process never carries it (`public_result/1` strips `priv`) |
+| Storage | none |
+| Atoms | none per key, before or after |
+| Reliability | a state that is not term-equal to the one returned falls back to the ID check, then to a reload from the cache, as before |
+| Atomicity | unchanged: the state, its delta and its store rows are written as before |
+
 ## Where the real game spends a slot
 
 Old fork on the bench node, game on `lua@5.3b`, 28 fixture players, node's own
@@ -960,3 +1171,50 @@ last answer and matches it by exact term equality. Another 8% was printing
 debug lines: `hb-node.sh` (paralith-mono) sets
 `HB_PRINT=error,http_error,cron_error,hook_error,warning`, dropping the
 per-request and per-slot lines (3.7 MB of log a minute).
+
+## No file call on a hot or NFS path goes through `file_server_2` (2026-11-23)
+
+Every `file:`/`filelib:` call without `raw` is a `gen_server:call` to the
+node's one `file_server_2`, which makes them one at a time. Prod, read-only
+profile: 56-76% of worker time on the vault, pairs and game was spent waiting
+on it, 23 of 23 stuck computes in `dev_lua_patch` prep ->
+`hb_cache:read_all_commitments` -> `hb_store_fs:list` (`file:list_dir_all`),
+0.8-1.9 s each, up to 24 released at once. It was held by NFS calls (the cold
+tier, the offsite journal shipper; NFSv4 soft over WireGuard, >= 110 ms a
+call, up to ~60 s hung), and the journal writer's seal and marks renames
+queued behind them: scheduler flushes stalled 10-14 s (HTTP 500
+`scheduler_timeout`).
+
+`hb_file` makes the same calls through `prim_file`, in the caller.
+`hb_store_fs`, the cold tier and the offsite journal (writer, syncer,
+shipper, restore) use it, and the journal finds `sync` once instead of per
+directory sync (`os:find_executable/1` asks `file_server_2`). Same system
+calls in the same order, so durability (fsync before rename, directory
+syncs) is unchanged. `read_all_commitments` still lists `hb_store_fs` after
+an LMDB miss; that is now a local `ENOENT` in the caller.
+
+Trade-off: a call on a hung mount now holds a dirty IO thread (10 by
+default, shared with local files and LMDB) until the kernel gives up, where
+before it held `file_server_2`. Cold-tier calls run through
+`hb_file:bounded/2`: a process of their own, abandoned after
+`io-timeout-ms` as before, at most 4 in flight node-wide; a fifth waits for a
+place within the same timeout. The shipper is one process, so at most one
+more.
+
+Bench (`bench/game_slot_bench.erl`, local Docker, 4 CPUs, 300 players, 200
+slots; `GAME_BENCH_FS=true` adds an `hb_store_fs` store under LMDB as every
+node runs, `GAME_BENCH_FS_STALL=500:1000` holds `file_server_2` half the
+time as a slow share does):
+
+| Build | Stores | Worker ms/slot | Compute p50 / p95 | `lua_patch_prep` |
+|---|---|---:|---:|---:|
+| f9404f1a9 | LMDB | 2.5 | 8.0 / 11.8 ms | |
+| f9404f1a9 | LMDB + fs | 3.1 | 8.6 / 14.1 ms | |
+| f9404f1a9 | LMDB + fs, stalled | 44.0 | 10.0 / 489 ms | 41.0 ms |
+| this | LMDB | 2.5 | 8.5 / 12.1 ms | |
+| this | LMDB + fs | 3.3 | 9.5 / 15.7 ms | |
+| this | LMDB + fs, stalled | 3.1 | 9.4 / 16.2 ms | 0.2 ms |
+
+Tests that run with `file_server_2` suspended and fail on f9404f1a9:
+`hb_store_fs`, `hb_store_cold` (tick + read), `hb_store_offsite_journal`
+(write, flush, seal every segment, ship); `hb_file` 3.

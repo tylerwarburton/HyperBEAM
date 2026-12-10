@@ -14,6 +14,7 @@
 -export([number/1, list_to_numbered_message/1]).
 -export([find_target_path/2, template_matches/3]).
 -export([is_ordered_list/2, message_to_ordered_list/1, message_to_ordered_list/2]).
+-export([list_option/2]).
 -export([numbered_keys_to_list/2]).
 -export([is_string_list/1, list_replace/3, list_without/2, list_with/2]).
 -export([to_sorted_list/1, to_sorted_list/2, to_sorted_keys/1, to_sorted_keys/2]).
@@ -30,7 +31,7 @@
 -export([all_atoms/0, binary_is_atom/1]).
 -export([lowercase_key/1]).
 -export([base58_encode/1, base58_decode/1, atom_to_dashed_binary/1]).
--export([committer_address/1]).
+-export([committer_address/1, raw_address/1]).
 -include("include/hb.hrl").
 
 -include_lib("eunit/include/eunit.hrl").
@@ -307,6 +308,16 @@ committer_address(Committer) ->
     case hb_committer:address(Committer) of
         {ok, Address} -> Address;
         error -> Committer
+    end.
+
+%% @doc The raw address of a committer, the address that a key had before
+%% committers had URIs: that of an Arweave key, or the address at the end of a
+%% `did:pkh:' account in either form -- `0x' and the checksummed hex of an
+%% Ethereum key, or the base58 key of a Solana key.
+raw_address(Committer) ->
+    case hb_committer:account(Committer) of
+        {ok, Account} -> lists:last(binary:split(Account, <<":">>, [global]));
+        error -> committer_address(Committer)
     end.
 
 %% @doc Check whether a binary is a human-readable ID: the base64url encoding
@@ -628,6 +639,21 @@ list_with(List1, List2) ->
 %% @doc Remove all occurrences of all items in the first list from the second list.
 list_without(List1, List2) ->
     lists:filter(fun(Item) -> not lists:member(Item, List1) end, List2).
+
+%% @doc A list-valued node option as a list of binaries, however it arrived:
+%% a list, a numbered message, a JSON array or a comma-separated binary.
+%% Absent or empty is `[]'.
+list_option(Value, Opts) when is_map(Value) ->
+    list_option(message_to_ordered_list(Value, Opts), Opts);
+list_option(Value, _Opts) when is_list(Value), Value =/= [], is_integer(erlang:hd(Value)) ->
+    list_option(list_to_binary(Value), _Opts);
+list_option(Value, _Opts) when is_list(Value) ->
+    [ B || V <- Value, B <- [string:trim(bin(V))], B =/= <<>> ];
+list_option(<<"[", _/binary>> = JSON, Opts) ->
+    list_option(hb_json:decode(JSON), Opts);
+list_option(Value, Opts) when is_binary(Value) ->
+    list_option(binary:split(Value, <<",">>, [global]), Opts);
+list_option(_, _Opts) -> [].
 
 %% @doc Take a message with numbered keys and convert it to a list of tuples
 %% with the associated key as an integer. Optionally, it takes a standard

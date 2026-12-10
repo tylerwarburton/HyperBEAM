@@ -42,7 +42,7 @@ deserialize(TX, Req, Opts) when is_record(TX, tx) ->
 commit(Msg, Req = #{ <<"type">> := <<"unsigned">> }, Opts) ->
     commit(Msg, Req#{ <<"type">> => <<"unsigned-sha256">> }, Opts);
 commit(Msg, Req = #{ <<"type">> := <<"signed">> }, Opts) ->
-    commit(Msg, Req#{ <<"type">> => ?RSA_SIGN_TYPE }, Opts);
+    commit(Msg, Req#{ <<"type">> => signed_type(Req) }, Opts);
 commit(Msg, Req = #{ <<"type">> := Type }, Opts)
         when Type =:= ?RSA_SIGN_TYPE
         orelse Type =:= ?EDDSA_SIGN_TYPE
@@ -65,6 +65,15 @@ commit(Msg, #{ <<"type">> := <<"unsigned-sha256">> }, Opts) ->
         )
     }.
 
+%% @doc The signature type of a `signed' request: that of the committer's key
+%% when an ANS-104 item can carry it (Ed25519, type 2; Ethereum, type 3), else
+%% RSA, which a key of another type then refuses to sign.
+signed_type(#{ <<"committer">> := #{ <<"type">> := Type } })
+        when Type =:= ?EDDSA_SIGN_TYPE orelse Type =:= ?ETHEREUM_SIGN_TYPE ->
+    Type;
+signed_type(_Req) ->
+    ?RSA_SIGN_TYPE.
+
 %% @doc Sign `TX', the item of `Msg', with the committer of the request, and
 %% add its commitment to those of `Msg'.
 sign_tx(Msg, TX, Req, Opts) ->
@@ -75,6 +84,13 @@ sign_tx(Msg, TX, Req, Opts) ->
             Req,
             Opts
         ),
+    % A scheduler signing an assignment keeps the item's bytes for its
+    % uploader (`hb_item_bytes'). An atom key: no request or configuration
+    % file can set it.
+    case maps:get(keep_item_bytes, Opts, false) of
+        true -> hb_item_bytes:put_signed(Signed);
+        false -> ok
+    end,
     SignedStructured =
         hb_message:convert(
             Signed,
@@ -113,6 +129,8 @@ do_verify(OnlyWithCommitment, Req, Opts) ->
     Res =
         item_verifies(TX, Req, OnlyWithCommitment) andalso
             lib_arweave_common:verify_identity(TX, OnlyWithCommitment, Opts) andalso
+            lib_arweave_common:verify_original_tags(
+                TX, OnlyWithCommitment, Opts) andalso
             lib_arweave_common:verify_committed_keys(
                 ?BASE_FIELDS, TX, fun lib_arweave_common:fields/3,
                 OnlyWithCommitment, Opts),
@@ -290,7 +308,37 @@ modified_committed_value_test() ->
     ?assertNot(hb_message:verify(ModifiedTag, all, #{})),
     ModifiedField =
         Msg#{ <<"target">> => hb_util:encode(crypto:strong_rand_bytes(32)) },
-    ?assertNot(hb_message:verify(ModifiedField, all, #{})).
+    ?assertNot(hb_message:verify(ModifiedField, all, #{})),
+    % A `signature' given as a list does not verify.
+    [{ID, Commitment}] = maps:to_list(maps:get(<<"commitments">>, Msg)),
+    ListSignature = binary_to_list(maps:get(<<"signature">>, Commitment)),
+    ?assertNot(
+        hb_message:verify(
+            Msg#{
+                <<"commitments">> =>
+                    #{ ID => Commitment#{ <<"signature">> => ListSignature } }
+            },
+            all,
+            #{}
+        )
+    ),
+    % A `public-key' that is not the item's `owner' does not verify.
+    #{ <<"owner">> := OtherOwner } = ar_wallet:new(),
+    ?assertMatch(
+        {ok, false},
+        ?MODULE:verify(
+            Msg#{
+                <<"commitments">> =>
+                    #{
+                        ID => Commitment#{
+                            <<"public-key">> => hb_util:encode(OtherOwner)
+                        }
+                    }
+            },
+            #{},
+            #{}
+        )
+    ).
 
 %% @doc Committing a message with 126 keys and a nested message throws
 %% `too_many_keys': its item would have 129 tags, and ANS-104 allows 128.
@@ -526,7 +574,27 @@ ao_data_key_test() ->
             <<"ans104@1.0">>
         ),
     ?assert(hb_message:verify(Own, all, #{})).
-        
+
+reserved_key_test() ->
+    Wallet = ar_wallet:new(),
+    Items = [
+        #tx{ tags = [{<<"ao-data-key">>, Key}], data = <<"marker">> }
+    ||
+        Key <- [<<"commitments">>, <<"priv">>, <<"target">>]
+    ] ++ [
+        #tx{ tags = [{<<"commitments">>, <<"marker">>}] },
+        #tx{ data = #{ <<"commitments">> => <<"marker">> } }
+    ],
+    lists:foreach(
+        fun(Item) ->
+            ?assertThrow(
+                {invalid_field, _, _},
+                from(ar_bundles:sign_item(Item, Wallet), #{}, #{})
+            )
+        end,
+        Items
+    ).
+
 simple_signed_to_httpsig_test() ->
     Structured =
         hb_message:commit(
@@ -1093,3 +1161,27 @@ negative_count_tags_item() ->
         "bWVzdGFtcCI6MTc5MTIzNTU4N319fQ"
     >>).
 
+%% @doc A `signed' commitment is of the committer's key type, for each key an
+%% ANS-104 item carries: RSA (type 1), Ed25519 (type 2) and Ethereum (type
+%% 3). It verifies as its key's, and as no other key's.
+signed_takes_committer_key_type_test() ->
+    lists:foreach(
+        fun(KeyType) ->
+            Wallet = ar_wallet:new(KeyType),
+            Opts = #{ <<"priv-wallet">> => Wallet },
+            Signed =
+                hb_message:commit(
+                    #{ <<"type">> => <<"Assignment">>, <<"slot">> => 7 },
+                    Opts,
+                    <<"ans104@1.0">>
+                ),
+            Types =
+                [ T || #{ <<"type">> := T } <- maps:values(
+                    maps:get(<<"commitments">>, Signed)), T =/= <<"unsigned-sha256">> ],
+            ?assertEqual([ar_tx:serialize_sig_type(KeyType)], Types),
+            ?assert(hb_message:verify(Signed, [hb_test_utils:committer(Wallet)], Opts)),
+            ?assertNot(hb_message:verify(Signed,
+                [hb_test_utils:committer(ar_wallet:new(KeyType))], Opts))
+        end,
+        [?RSA_KEY_TYPE, ?EDDSA_KEY_TYPE, ?ETHEREUM_KEY_TYPE]
+    ).
