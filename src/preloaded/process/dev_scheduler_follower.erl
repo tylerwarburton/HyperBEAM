@@ -88,6 +88,8 @@
 %% How far past its index a follower's replica verifies: well inside what the
 %% cold tier keeps of a process locally (`hot-slots-floor', 2,000 slots).
 -define(AHEAD_SLOTS, 1000).
+%% How soon a follower whose replica is verifying below its index passes again.
+-define(CATCHUP_MS, 1000).
 %% A listing of the archive asks only for windows mined at most this many
 %% blocks below the highest it holds (about 100 minutes), so a late-indexed
 %% item still shows; every `?FULL_LISTING_EVERY'-th listing is whole.
@@ -291,6 +293,11 @@ wanted(F = #{ wanted := Wanted, next_at := At, poll := Poll }, Slot, Now) ->
     F#{ wanted := max(Wanted, Slot), next_at := min(At, Now + Poll) }.
 
 %% Fast while a push waits for a slot not yet indexed; slow otherwise.
+%% A replica still verifying below the index (catching up after a
+%% re-verify, `reverify/3') goes on at once: it fetches what it already
+%% indexed, and waiting `poll-ms' between slices of it (ten minutes on
+%% Paralith) made a 188,000-slot catch-up take six hours.
+interval(#{ verified := Verified, indexed := Indexed }) when Verified < Indexed -> ?CATCHUP_MS;
 interval(#{ wanted := Wanted, indexed := Indexed, poll := Poll })
         when Wanted > Indexed -> Poll;
 interval(#{ idle_poll := Idle }) -> Idle.
@@ -378,6 +385,9 @@ pass(F = #{ p := P, url := Url, dir := Dir, opts := Opts, indexed := Indexed }) 
             true -> lib_bridge_replica:forward(R0);
             false -> R0
         end,
+    pass_indexed(F#{ verified => maps:get(slot, R, -1) }, R, Indexed).
+
+pass_indexed(F, R, Indexed) ->
     case R of
         #{ slot := Top } when Top > Indexed ->
             F2 = prune(index(Indexed + 1, Top, R, with_windows(F, now_ms()))),
@@ -1071,6 +1081,15 @@ gone_slot_is_verified_again_test() ->
     ?assertEqual(4, maps:get(indexed, F2)),
     ?assertEqual({error, enoent}, file:read_file(Cursor)),
     ?assertNotEqual({ok, <<"1">>}, hb_store:read(Verified, <<"kept">>, #{})).
+
+%% A replica verifying below the index (after a re-verify) passes again at
+%% once; one at or past it waits `poll-ms' or `idle-poll-ms' as before.
+catch_up_passes_at_once_test() ->
+    F = #{ indexed => 10, wanted => 0, poll => 600000, idle_poll => 900000 },
+    ?assertEqual(?CATCHUP_MS, interval(F#{ verified => 5 })),
+    ?assertEqual(900000, interval(F#{ verified => 10 })),
+    ?assertEqual(600000, interval(F#{ verified => 10, wanted => 11 })),
+    ?assertEqual(900000, interval(F)).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
