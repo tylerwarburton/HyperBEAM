@@ -227,6 +227,7 @@ follow(P, S, Opts) ->
     Dir = hb_util:bin(hb_maps:get(<<"replica-dir">>, Cfg, replica_dir(Opts), Opts)),
     Ms = fun(Key, Default) -> hb_util:int(hb_maps:get(Key, Cfg, Default, Opts)) end,
     Indexed = indexed(P, Opts),
+    hb_store_cold:hold(P, Indexed),
     loop(#{ p => hb_util:human_id(P), s => S, url => Url, dir => Dir, opts => Opts,
         poll => Ms(<<"poll-ms">>, ?DEFAULT_POLL_MS),
         idle_poll => Ms(<<"idle-poll-ms">>, ?DEFAULT_IDLE_POLL_MS),
@@ -328,6 +329,8 @@ retry_after(P, Slot, Opts) ->
 %% Record the follower's indexed slot and its rate in slots per second,
 %% smoothed over batches.
 progress(F = #{ p := P, indexed := Indexed }) ->
+    % What the replica verified past the index stays local until it is indexed.
+    hb_store_cold:hold(P, Indexed),
     Now = now_ms(),
     Rate =
         case maps:get(progress, F, undefined) of
