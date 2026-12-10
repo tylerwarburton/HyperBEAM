@@ -1051,7 +1051,8 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
 
 %% A hop of a chain this node holds: from its hold, past it from its payer,
 %% else from the sender's backers, else the chain ends.
-hop_on(C = #{ i := I, l := L, proc := ProcID, remote := Remote }, {ok, CId, {FromP, FromSlot}}, From, Units) ->
+hop_on(C = #{ i := I, l := L, proc := ProcID, remote := Remote, msg := Msg, opts := Opts },
+        {ok, CId, {FromP, FromSlot}}, From, Units) ->
     Outcome =
         case draw(C, CId, Units) of
             over -> back(C, CId, From, Units);
@@ -1063,7 +1064,7 @@ hop_on(C = #{ i := I, l := L, proc := ProcID, remote := Remote }, {ok, CId, {Fro
     % for its answers (`answer_of/1').
     Outcome == ok andalso lib_gas_chain:slot_entry(I, L, key(FromP), FromSlot),
     Outcome == ok andalso Remote andalso
-        lib_gas_chain:sent(I, L, key(FromP), FromSlot, key(ProcID), CId),
+        lib_gas_chain:sent(I, L, key(FromP), FromSlot, outbox_key(Msg, Opts), key(ProcID), CId),
     finish_hop(C, CId, Units, Outcome).
 
 finish_hop(C = #{ req := Req }, CId, Units, ok) ->
@@ -1077,7 +1078,8 @@ finish_hop(C, CId, Units, ended) -> chain_end(C, CId, Units, exhausted).
 %% after the scheduler admitted the push (`dev_scheduler_admission': a
 %% verified sender's entry recomputed, a trusted one's signer checked), so a
 %% refused one draws nothing. `{ok, CId, Payer}' of the chain that slot was
-%% of (`lib_gas_chain:answered/6'); `taken' when another message already
+%% of (`lib_gas_chain:answered/7', by the hop's slot and outbox key, which
+%% `gas-origin-key' names); `taken' when another message already
 %% answered that hop (one hop, one answer: it is then a push like any other,
 %% holding what it forwarded, which for an answer is nothing, so it is
 %% refused for good); `not_found' when no hop of that slot to that process is
@@ -1085,7 +1087,13 @@ finish_hop(C, CId, Units, ended) -> chain_end(C, CId, Units, exhausted).
 answer_of(C = #{ i := I, l := L, msg := Msg, opts := Opts, proc := ProcID, akey := AKey }) ->
     Sender = hb_maps:get(<<"from-process">>, Msg, undefined, Opts),
     case push(C) andalso is_binary(Sender) andalso signed_int(<<"gasorigin">>, Msg, Opts) of
-        Slot when is_integer(Slot) -> lib_gas_chain:answered(I, L, key(ProcID), Slot, key(Sender), AKey);
+        Slot when is_integer(Slot) ->
+            HopKey =
+                case signed_value(<<"gasoriginkey">>, Msg, Opts) of
+                    undefined -> undefined;
+                    V -> hb_util:bin(V)
+                end,
+            lib_gas_chain:answered(I, L, key(ProcID), Slot, HopKey, key(Sender), AKey);
         _ -> none
     end.
 
@@ -1363,6 +1371,7 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
             % (`lib_gas_chain:stamp/4').
             <<"origin">> => origin(Root, C, <<"from-process">>),
             <<"origin-slot">> => origin(Root, C, <<"from-slot">>),
+            <<"origin-key">> => origin(Root, C, <<"from-outbox-key">>),
             <<"started">> => now_ms(),
             <<"ended">> => null,
             <<"ended-at">> => null
@@ -1384,9 +1393,17 @@ origin(true, C = #{ msg := Msg, opts := Opts }, Key) ->
                 N when is_integer(N) -> N;
                 _ -> null
             end;
+        {true, <<"from-outbox-key">>, K} when K =/= undefined -> hb_util:bin(K);
         _ -> null
     end;
 origin(false, _C, _Key) -> null.
+
+%% The outbox key of the entry a delivery carries, as a binary; else undefined.
+outbox_key(Msg, Opts) ->
+    case hb_maps:get(<<"from-outbox-key">>, Msg, undefined, Opts) of
+        undefined -> undefined;
+        K -> hb_util:bin(K)
+    end.
 
 %% @doc The estimate for a `(process, Action)': a high percentile of what its
 %% chains cost, one sample per payer (`lib_gas_chain:estimate/4'), and never
@@ -1490,7 +1507,15 @@ forwarded(Msg, Opts) -> signed_int(<<"gasforward">>, Msg, Opts).
 
 %% The non-negative integer under the key whose normalised name is `Name', if
 %% a signature on `Msg' commits that key; else `undefined'.
-signed_int(Name, Msg, Opts) when is_map(Msg) ->
+signed_int(Name, Msg, Opts) ->
+    case catch int(signed_value(Name, Msg, Opts)) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> undefined
+    end.
+
+%% The value under the key whose normalised name is `Name', if a signature on
+%% `Msg' commits that key; else `undefined'.
+signed_value(Name, Msg, Opts) when is_map(Msg) ->
     case [K || K <- maps:keys(Msg), is_binary(K), norm_name(K) == Name] of
         [K] ->
             Comms =
@@ -1501,16 +1526,12 @@ signed_int(Name, Msg, Opts) when is_map(Msg) ->
             IDs = [ID || {ID, Comm} <- maps:to_list(Comms), is_signature(Comm)],
             Signed = [string:lowercase(X) || X <- signed_keys(Msg, IDs, Opts), is_binary(X)],
             case IDs =/= [] andalso lists:member(string:lowercase(K), Signed) of
-                true ->
-                    case catch int(hb_maps:get(K, Msg, undefined, Opts)) of
-                        N when is_integer(N), N >= 0 -> N;
-                        _ -> undefined
-                    end;
+                true -> hb_maps:get(K, Msg, undefined, Opts);
                 false -> undefined
             end;
         _ -> undefined
     end;
-signed_int(_, _, _) -> undefined.
+signed_value(_, _, _) -> undefined.
 
 unpayable_nodes(I, L, P, A, Opts) ->
     [
@@ -5926,7 +5947,8 @@ chain_answer_goes_home_test() ->
         [lib_gas_chain:stamp(Entry(K), Market, At(LocHome, Market), Far) || K <- [<<"2">>, <<"2">>, <<"3">>]],
     ?assertMatch({{ok, _}, _}, c_hop(Far, Token, 1, <<"2">>, Market, Answer, Leave(LocHome, Market))),
     ?assertEqual(#{ <<"action">> => <<"Debit-Notice">>, <<"from-process">> => Token, <<"from-slot">> => 1,
-        <<"from-outbox-key">> => <<"2">>, <<"gas-forward">> => <<"0">>, <<"gas-origin">> => <<"1">> }, Answer),
+        <<"from-outbox-key">> => <<"2">>, <<"gas-forward">> => <<"0">>, <<"gas-origin">> => <<"1">>,
+        <<"gas-origin-key">> => <<"1">> }, Answer),
     % One hop, one answer: signed again it is the same; another entry back to
     % the market is a push like any other, on what is left of the forward.
     ?assertEqual(Answer, Again),
@@ -5958,12 +5980,18 @@ chain_answer_goes_home_test() ->
     % An answer that arrives after its hop's row is gone (kept a day, as
     % membership is): refused for now, never for good, and nothing drawn.
     Send(W, 5),
-    Sent = {real, <<"csent">>, key(Market), 5, key(Token)},
-    #{ <<"at">> := _ } = Row = lib_gas_ledger:get(HI, Sent, undefined),
-    lib_gas_ledger:put(HI, Sent, Row#{ <<"at">> => erlang:system_time(millisecond) - 86400001 }),
+    Sent = [{real, <<"csent">>, key(Market), 5, key(Token)}, {real, <<"csenthop">>, key(Market), 5, <<"1">>}],
+    [
+        begin
+            #{ <<"at">> := _ } = Row = lib_gas_ledger:get(HI, S, undefined),
+            lib_gas_ledger:put(HI, S, Row#{ <<"at">> => erlang:system_time(millisecond) - 86400001 })
+        end
+    ||
+        S <- Sent
+    ],
     lib_gas_ledger:cache_delete(HI, chain_sweep),
     lib_gas_chain:sweep(HI, Home),
-    ?assertEqual(undefined, lib_gas_ledger:get(HI, Sent, undefined)),
+    ?assertEqual([undefined, undefined], [lib_gas_ledger:get(HI, S, undefined) || S <- Sent]),
     ?assertMatch({{error, #{ <<"status">> := 503 }}, _},
         c_root(Home, FarKey, Market, Back#{ <<"from-slot">> => <<"5">>, <<"gas-origin">> => <<"5">> })),
     ?assertEqual(7 * ?PRICE, spent(Home, W)),
@@ -5976,6 +6004,77 @@ chain_answer_goes_home_test() ->
     ?assertEqual(3 * ?PRICE, spent(Home, Poor)),
     ?assertEqual(0, spent(Home, FarKey)),
     ?assertEqual(0, held(Home, Poor)).
+
+%% @doc One hop, one answer: a hop is an outbox entry, not a slot. A vault slot
+%% that pays out three Transfers to one token gets three Debit-Notices home,
+%% each claiming its own hop (TRMcN, 2026-12-10 14:38 UTC: a payout batch's
+%% answers were claimed by slot, the first took it, and 108 more were refused
+%% for good, `short_forward'). An answer naming a hop that went elsewhere, or
+%% no hop at all, is refused for now (503); one from a build that names no
+%% outbox key is claimed by its slot, as before.
+chain_answers_per_hop_test() ->
+    Home = chain_opts(),
+    Far = chain_opts(#{ <<"gas-chain-default-writes">> => 20 }),
+    [HI, FI] = [instance(Home), instance(Far)],
+    [HomeKey, FarKey] = [maps:get(<<"priv-wallet">>, O) || O <- [Home, Far]],
+    W = ar_wallet:new(),
+    set_desk(Home, maps:merge(deposit(Home, address(W), 5000), deposit(Home, address(FarKey), 10000)), #{}),
+    set_desk(Far, deposit(Far, address(HomeKey), 10000), #{}),
+    [Vault, Token, Other] = [new_id(), new_id(), new_id()],
+    [LocHome, LocFar] = [<<"https://home.test:8443">>, <<"https://far.test:8443">>],
+    [lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS) || {I, Loc} <- [{HI, LocFar}, {FI, LocHome}]],
+    lib_gas_ledger:cache_put(HI, {peer_est, LocFar, key(Token), <<"Transfer">>}, 2 * ?PRICE, ?PEER_MS),
+    At = fun(Loc, P) -> <<Loc/binary, "/", P/binary, "~process@1.0/schedule">> end,
+    Leave = fun(Loc, P) -> #{ <<"remote">> => true, <<"location">> => At(Loc, P) } end,
+    Keys = [<<"1">>, <<"2">>, <<"3">>],
+    % Home: one slot of the vault sends three Transfers to the token.
+    {{ok, _}, Root} = c_root(Home, W, Vault, #{ <<"gas-limit">> => <<"1000">> }),
+    c_compute(Home, Vault, 1, Root, 3),
+    [{{ok, _}, _} = c_hop(Home, Vault, 1, K, Token,
+        lib_gas_chain:stamp(#{ <<"action">> => <<"Transfer">>, <<"from-process">> => Vault,
+            <<"from-slot">> => 1, <<"from-outbox-key">> => K }, Token, At(LocFar, Token), Home),
+        Leave(LocFar, Token)) || K <- Keys],
+    ?assertEqual(?PRICE + 3 * 2 * ?PRICE, spent(Home, W)),
+    % Far: each push is a chain of its own, and its Debit-Notice its answer.
+    Answers =
+        [
+            begin
+                {{ok, _}, Pushed} = c_root(Far, HomeKey, Token, #{ <<"action">> => <<"Transfer">>,
+                    <<"from-process">> => Vault, <<"from-slot">> => <<"1">>, <<"from-outbox-key">> => K,
+                    <<"gas-forward">> => integer_to_binary(2 * ?PRICE) }),
+                c_compute(Far, Token, N, Pushed, 1),
+                Answer = lib_gas_chain:stamp(#{ <<"action">> => <<"Debit-Notice">>, <<"from-process">> => Token,
+                    <<"from-slot">> => N, <<"from-outbox-key">> => <<"1">> }, Vault, At(LocHome, Vault), Far),
+                ?assertMatch(#{ <<"gas-forward">> := <<"0">>, <<"gas-origin">> := <<"1">>,
+                    <<"gas-origin-key">> := K }, Answer),
+                {{ok, _}, _} = c_hop(Far, Token, N, <<"1">>, Vault, Answer, Leave(LocHome, Vault)),
+                Answer#{ <<"from-slot">> => integer_to_binary(N) }
+            end
+        ||
+            {N, K} <- lists:zip([1, 2, 3], Keys)
+        ],
+    % Home: all three come home, each paid by the payout's chain.
+    [?assertMatch({{ok, _}, _}, c_root(Home, FarKey, Vault, A)) || A <- Answers],
+    ?assertEqual(?PRICE + 3 * 2 * ?PRICE + 3 * ?PRICE, spent(Home, W)),
+    ?assertEqual(0, spent(Home, FarKey)),
+    [First | _] = Answers,
+    % A second answer to a hop already answered: refused for good.
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
+        c_root(Home, FarKey, Vault, First)),
+    % A hop that never was, or that went to another process: not held here.
+    ?assertMatch({{error, #{ <<"status">> := 503 }}, _},
+        c_root(Home, FarKey, Vault, First#{ <<"gas-origin-key">> => <<"9">> })),
+    ?assertMatch({{error, #{ <<"status">> := 503 }}, _},
+        c_root(Home, FarKey, Vault, First#{ <<"from-process">> => Other })),
+    % An answer from a build that names no outbox key: claimed by its slot.
+    {{ok, _}, Root2} = c_root(Home, W, Vault, #{ <<"gas-limit">> => <<"1000">> }),
+    c_compute(Home, Vault, 2, Root2, 1),
+    {{ok, _}, _} = c_hop(Home, Vault, 2, <<"1">>, Token, #{ <<"gas-forward">> => integer_to_binary(2 * ?PRICE) },
+        Leave(LocFar, Token)),
+    Old = maps:remove(<<"gas-origin-key">>, First#{ <<"gas-origin">> => <<"2">> }),
+    ?assertMatch({{ok, _}, _}, c_root(Home, FarKey, Vault, Old)),
+    ?assertMatch({{error, #{ <<"status">> := 402 }}, _}, c_root(Home, FarKey, Vault, Old)),
+    ?assertEqual(0, spent(Home, FarKey)).
 
 %% @doc A push that arrived with no signed units (from a node that signs none,
 %% an older build) runs here on its hold, but nothing it sends may leave this

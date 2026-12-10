@@ -92,7 +92,7 @@
 -define(FULL_LISTING_EVERY, 10).
 %% The keys a deliverer sets on a push for the node it posts to, normalised
 %% (`computed/1').
--define(SENT_KEYS, [<<"gasforward">>, <<"gasorigin">>]).
+-define(SENT_KEYS, [<<"gasforward">>, <<"gasorigin">>, <<"gasoriginkey">>]).
 
 %%% The door ------------------------------------------------------------------
 
