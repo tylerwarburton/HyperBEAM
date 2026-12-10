@@ -104,6 +104,30 @@ estimate(_Base, Req, Opts) ->
     end.
 
 p4_estimate(Req, Opts) ->
+    case retired_target(request_of(Req, Opts), Opts) of
+        true -> {error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }};
+        false -> p4_price(Req, Opts)
+    end.
+
+%% A request to a process this node retired (`process-compute-deny'): it is
+%% never computed here, so a read of it is answered 410 before anything runs.
+retired_target(Request, Opts) ->
+    case hb_opts:get(<<"process-compute-deny">>, [], Opts) of
+        [] -> false;
+        Listed ->
+            Path = hb_util:bin(hb_maps:get(<<"path">>, Request, <<>>, Opts#{ <<"hashpath">> => ignore })),
+            [First | _] = binary:split(string:trim(Path, leading, "/"), [<<"~">>, <<"/">>, <<"?">>, <<"&">>]),
+            byte_size(First) == 43 andalso
+                lists:member(string:lowercase(First),
+                    [string:lowercase(hb_util:bin(P)) || P <- deny_list(Listed)])
+    end.
+
+deny_list(L) when is_list(L) -> L;
+deny_list(B) when is_binary(B) -> [string:trim(X) || X <- binary:split(B, <<",">>, [global]), X =/= <<>>];
+deny_list(M) when is_map(M) -> maps:values(M);
+deny_list(_) -> [].
+
+p4_price(Req, Opts) ->
     case mode(Opts) of
         off -> {ok, 0};
         shadow -> {ok, 0};
@@ -6206,6 +6230,20 @@ chain_sweep_is_bounded() ->
     ?assertEqual(0, Parked()),
     % Every sweep stayed far inside the tick's deadline.
     ?assert(lists:max(Times1 ++ Times2) < 20000).
+
+%% @doc A read or write of a process this node retired (`process-compute-deny')
+%% is answered 410 at the request hook, before anything computes it; any other
+%% request is priced as before.
+retired_process_is_410_test() ->
+    Opts0 = chain_opts(),
+    set_desk(Opts0, #{}, #{}),
+    Dead = new_id(),
+    Opts = Opts0#{ <<"process-compute-deny">> => [Dead] },
+    Est = fun(Path) -> p4_estimate(#{ <<"request">> => #{ <<"path">> => Path } }, Opts) end,
+    ?assertMatch({error, #{ <<"status">> := 410 }}, Est(<<"/", Dead/binary, "~process@1.0/now/x">>)),
+    ?assertMatch({error, #{ <<"status">> := 410 }}, Est(<<"/", Dead/binary, "/schedule">>)),
+    ?assertMatch({ok, _}, Est(<<"/", (new_id())/binary, "~process@1.0/now/x">>)),
+    ?assertMatch({ok, _}, Est(<<"/~meta@1.0/info">>)).
 
 %% @doc A push that arrived with no signed units (from a node that signs none,
 %% an older build) runs here on its hold, but nothing it sends may leave this

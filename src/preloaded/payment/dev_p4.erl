@@ -106,6 +106,11 @@ admit_request(State, Raw, NodeMsg) ->
                     % The device has estimated the cost of the request to be
                     % zero, so we proceed.
                     {ok, Raw#{ <<"body">> => Messages }};
+                {error, Refusal = #{ <<"status">> := Status }}
+                        when is_integer(Status), Status >= 400, Status < 500 ->
+                    % The pricing device refuses the request for a reason it
+                    % states (a retired process: 410): the caller is told.
+                    {error, Refusal};
                 {ok, Price} ->
                     % Only a priced request needs its payers. They are
                     % verified once, here, and handed on with the request in

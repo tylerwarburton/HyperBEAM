@@ -539,8 +539,12 @@ compute_on_schedule(State = #{ opts := Opts }, Slot) ->
 %% (`compute_on_schedule/2'). A slot already computed is a cache hit. A slot
 %% assigned before the node went down and not computed waited, with every
 %% cross-node chain behind it, until a stranger read the process.
-compute_head(State = #{ current := Current }) when is_integer(Current), Current >= 0 ->
-    compute_on_schedule(State, Current);
+compute_head(State = #{ current := Current, id := ProcID, opts := Opts })
+        when is_integer(Current), Current >= 0 ->
+    case dev_scheduler_policy:retired(ProcID, Opts) of
+        true -> State;
+        false -> compute_on_schedule(State, Current)
+    end;
 compute_head(State) -> State.
 
 with_follower(State = #{ follower := Pid }) when is_pid(Pid) ->

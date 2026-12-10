@@ -26,7 +26,7 @@
 %%% assignment (its spawn and the door's `admit-process'), so the answer
 %%% survives a restart and covers processes spawned before the policy was set.
 -module(dev_scheduler_policy).
--export([deny/2, admit/4]).
+-export([deny/2, admit/4, retired/2]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -48,6 +48,24 @@ deny(ProcID, Opts) ->
 %% @doc `ok', or `{error, 403 response}' when the node's policy does not admit
 %% `Req' (already verified and through the door) for `ProcID'.
 admit(ProcID, Type, Req, Opts) ->
+    case retired(ProcID, Opts) of
+        true -> refuse(ProcID, 410, <<"retired">>);
+        false -> admit_policy(ProcID, Type, Req, Opts)
+    end.
+
+%% @doc Whether `ProcID' is retired on this node (`process-compute-deny'): it
+%% is never computed, nothing new is assigned to it, and reads of it are
+%% answered 410 (`dev_gas_ledger', at the request hook).
+retired(ProcID, Opts) ->
+    case hb_opts:get(<<"process-compute-deny">>, [], Opts) of
+        [] -> false;
+        Listed ->
+            Key = lowercase(hb_util:human_id(ProcID)),
+            lists:member(Key, [lowercase(hb_util:bin(P))
+                || P <- dev_scheduler_uploader:list_option(Listed, Opts)])
+    end.
+
+admit_policy(ProcID, Type, Req, Opts) ->
     Policy = policy(Opts),
     case hb_maps:get(<<"mode">>, Policy, <<"open">>, Opts) of
         <<"owners">> ->
@@ -234,3 +252,18 @@ open_mode_admits_strangers_test() ->
     {Proc, Res} = spawn_as(ar_wallet:new(), definition(Node, <<"open">>), Opts),
     ?assertMatch({ok, _}, Res),
     ?assertMatch({ok, _}, send_as(ar_wallet:new(), Proc, Opts)).
+
+%% A retired process (`process-compute-deny') is assigned nothing: 410, under
+%% any scheduling policy. The list may be a list or a comma separated string.
+retired_process_is_refused_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Other = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Opts = #{ <<"process-compute-deny">> => [P] },
+    ?assert(retired(P, Opts)),
+    ?assert(retired(string:uppercase(P), Opts)),
+    ?assertNot(retired(Other, Opts)),
+    ?assertNot(retired(P, #{})),
+    ?assert(retired(P, #{ <<"process-compute-deny">> => <<Other/binary, ",", P/binary>> })),
+    ?assertMatch({error, #{ <<"status">> := 410, <<"body">> := <<"retired">> }},
+        admit(P, <<"Message">>, #{}, Opts)),
+    ?assertEqual(ok, admit(Other, <<"Message">>, #{}, Opts)).

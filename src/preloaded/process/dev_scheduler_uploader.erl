@@ -267,7 +267,7 @@ resume_behind(Opts) ->
             {ok, IDs} -> [ ID || ID <- IDs, ?IS_ID(ID) ];
             _ -> []
         end,
-    Behind = [ ID || ID <- Scheduled, behind(ID, Opts) ],
+    Behind = [ ID || ID <- Scheduled, not dev_scheduler_policy:retired(ID, Opts), behind(ID, Opts) ],
     lists:foreach(
         fun(ID) ->
             case woken_server(ID, Opts) of
