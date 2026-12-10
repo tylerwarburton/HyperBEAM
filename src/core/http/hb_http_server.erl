@@ -112,6 +112,7 @@
 -export([set_opts/1, set_opts/2, get_opts/0, get_opts/1, with_node_committer/1]).
 -export([update_opts/2, set_default_opts/1, set_proc_server_id/1]).
 -export([static/3, static/4]).
+-export([await_listener/1]).
 -export([start_node/0, start_node/1]).
 -export([install_tls/2]).
 -export([resolve_request/3, error_reply/4, commit_reply/3]).
@@ -488,6 +489,7 @@ arweave_follow(Interval, NodeMsg) ->
 %% before it is used to configure the server. The `start' hook expects gives and
 %% expects the node message to be in the `body' key.
 new_server(RawNodeMsg) ->
+    persistent_term:put({?MODULE, booting}, true),
     RawNodeMsgWithDefaults =
         hb_maps:merge(
             hb_opts:default_message_with_env(),
@@ -508,11 +510,6 @@ new_server(RawNodeMsg) ->
                             hb_store_irreplaceable:node_message(
                                 hb_store:normalize_opts(NodeMsgAfterHook)))
                     end),
-                _ = boot_phase(retention, fun() -> hb_store_retention:maybe_start(NodeMsgIrr) end),
-                _ = boot_phase(cold_tier, fun() -> hb_store_cold:maybe_start(NodeMsgIrr) end),
-                _ = start_delivery_sweep(NodeMsgIrr),
-                _ = start_fingerprint_sweep(NodeMsgIrr),
-                _ = start_arweave_follow(NodeMsgIrr),
                 NodeMsgIrr;
             Unexpected ->
                 ?event(http,
@@ -631,7 +628,39 @@ finish_server(Port, Listener, TLS, NodeMsg, NodeMsgWithID, ServerID, Protocol) -
         }
     ),
     set_proc_server_id(ServerID),
+    % Catch-up runs behind the listener, never ahead of it: on Paralith the
+    % listener bound seven minutes after the node started (2026-12-10) while
+    % sweeps, retention, the cold tier and the bridge's replicas loaded.
+    persistent_term:erase({?MODULE, booting}),
+    start_behind(NodeMsg),
     {ok, Listener, Port}.
+
+%% The node's background work, started once the listener is bound.
+start_behind(NodeMsg) ->
+    _ = boot_phase(retention, fun() -> hb_store_retention:maybe_start(NodeMsg) end),
+    _ = boot_phase(cold_tier, fun() -> hb_store_cold:maybe_start(NodeMsg) end),
+    _ = start_delivery_sweep(NodeMsg),
+    _ = start_fingerprint_sweep(NodeMsg),
+    _ = start_arweave_follow(NodeMsg),
+    ok.
+
+%% @doc Wait, as long as `Timeout' ms, while a node start is binding its
+%% listener: a loop a `start' hook spawned (the bridge attestor, the RNG
+%% validator) begins its work behind the listener. Returns at once when no
+%% start is in progress.
+await_listener(Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    await_listener_until(Deadline).
+
+await_listener_until(Deadline) ->
+    case persistent_term:get({?MODULE, booting}, false) of
+        false -> ok;
+        true ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(500), await_listener_until(Deadline);
+                false -> ok
+            end
+    end.
 
 prepare_tls(false, _Wallet, ServerID, _NodeMsg) ->
     stop_tls(ServerID),
