@@ -1573,6 +1573,15 @@ by_status(402, _Where, Res, Opts) ->
         _ -> retry
     end;
 by_status(S, local, _Res, _Opts) when S == 400; S == 413 -> {terminal, S};
+% A target its node retired (`process-compute-deny'): it is assigned nothing,
+% ever. Retried, every entry to it stayed in flight, and so did the chain
+% that sent it: ~400k parked chains a day on each Paralith game shard, whose
+% Market.Cancel went to the dead companion market (2026-12-10).
+by_status(410, _Where, Res, Opts) ->
+    case hb_ao:get(<<"body">>, Res, undefined, Opts) of
+        <<"retired">> -> {terminal, 410};
+        _ -> retry
+    end;
 by_status(503, _Where, Res, Opts) ->
     % A verifying door names when the entry is worth posting again
     % (`dev_scheduler_follower:retry_after/3').
@@ -2375,6 +2384,9 @@ classify_test() ->
     || S <- [401, 402, 403, 404, 405, 408, 410, 425, 429, 500, 502, 503, 504] ],
     ?assertEqual(retry, L({error, #{ <<"status">> => 404,
         <<"body">> => <<"Cannot fully load message to schedule.">> }})),
+    % A retired target is assigned nothing, here or on any node.
+    ?assertEqual({terminal, 410}, L({error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }})),
+    ?assertEqual({terminal, 410}, Rm({error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }})),
     ?assertEqual(retry, L({ok, #{ <<"status">> => 202, <<"slot">> => 1 }})),
     ?assertEqual(retry, L({error, timeout})),
     ?assertEqual(retry, Rm({error, scheduler_timeout})),

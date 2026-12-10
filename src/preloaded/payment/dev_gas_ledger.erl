@@ -17,7 +17,7 @@
 -export([account/3, pool/3, top/3, prices/3, chains/3]).
 %% The node's instance, started only with the node's own options, for
 %% `lib_gas_chain' (`node_instance/1'). Not a key.
--export([node_instance/1]).
+-export([node_instance/1, boot/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -132,10 +132,25 @@ p4_price(Req, Opts) ->
         off -> {ok, 0};
         shadow -> {ok, 0};
         enforce ->
-            I = instance(Opts),
-            {Price, _Quote} = price_request(I, request_of(Req, Opts), Opts),
-            {ok, Price}
+            Request = request_of(Req, Opts),
+            case lib_gas_ledger:running(Opts) == undefined andalso free_read(Request, Opts) of
+                % The ledger is still loading at boot: an unsigned read is
+                % served without it (the live tables price it at 0), and a
+                % write, or a signed read, waits for the ledger alone.
+                true -> {ok, 0};
+                false ->
+                    I = instance(Opts),
+                    {Price, _Quote} = price_request(I, Request, Opts),
+                    {ok, Price}
+            end
     end.
+
+%% An unsigned GET or HEAD.
+free_read(Request, Opts) ->
+    Method = string:uppercase(hb_util:bin(hb_maps:get(<<"method">>, Request, <<"GET">>,
+        Opts#{ <<"hashpath">> => ignore }))),
+    (Method == <<"GET">> orelse Method == <<"HEAD">>) andalso
+        not hb_maps:is_key(<<"commitments">>, Request, Opts#{ <<"hashpath">> => ignore }).
 
 %% @doc The price of a request after it ran. A request whose result is not a
 %% success costs nothing.
@@ -3127,6 +3142,23 @@ instance(Opts) ->
     case lib_gas_ledger:running(Opts) of
         undefined -> lib_gas_ledger:instance(node_opts(Opts), fun on_tick/2, fun durable/1);
         I -> I
+    end.
+
+%% @doc Start the node's ledger at boot, with the node message the server is
+%% about to hold (`hb_http_server:new_server/1', which names its server in
+%% it), beside the listener rather than after it: the first write's gas, the
+%% deliverers and `/prices' wait for the ledger alone, never for the server to
+%% come up and a caller to start it (Paralith, 2026-12-10: 13 minutes before
+%% a write was admitted). A node with no gas starts nothing.
+boot(NodeOpts) ->
+    case mode(NodeOpts) == off andalso chain_mode(NodeOpts) == off of
+        true -> ok;
+        false ->
+            case lib_gas_ledger:running(NodeOpts) of
+                undefined -> lib_gas_ledger:instance(NodeOpts, fun on_tick/2, fun durable/1);
+                I -> I
+            end,
+            ok
     end.
 
 %% @doc The node's ledger for a caller that is not the node's request path (a
@@ -6244,6 +6276,18 @@ retired_process_is_410_test() ->
     ?assertMatch({error, #{ <<"status">> := 410 }}, Est(<<"/", Dead/binary, "/schedule">>)),
     ?assertMatch({ok, _}, Est(<<"/", (new_id())/binary, "~process@1.0/now/x">>)),
     ?assertMatch({ok, _}, Est(<<"/~meta@1.0/info">>)).
+
+%% @doc At boot the node starts its ledger beside the listener (`boot/1'):
+%% until it is up an unsigned read is served without it, and a write waits for
+%% it alone.
+boot_reads_do_not_wait_test() ->
+    Opts = chain_opts(),
+    ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+    Read = #{ <<"request">> => #{ <<"path">> => <<"/x~process@1.0/now/y">>, <<"method">> => <<"GET">> } },
+    ?assertEqual({ok, 0}, p4_estimate(Read, Opts)),
+    ?assertEqual(undefined, lib_gas_ledger:running(Opts)),
+    ok = boot(Opts),
+    ?assertNotEqual(undefined, lib_gas_ledger:running(Opts)).
 
 %% @doc A push that arrived with no signed units (from a node that signs none,
 %% an older build) runs here on its hold, but nothing it sends may leave this
