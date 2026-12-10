@@ -1057,7 +1057,7 @@ stamped_push_is_the_verified_entry_test() ->
 gone_slot_is_verified_again_test() ->
     Verified = hb_test_utils:test_store(hb_store_lmdb),
     ok = hb_store:start([Verified]),
-    Dir = <<"cache-mainnet/test-follower-", (hb_util:human_id(crypto:strong_rand_bytes(8)))/binary>>,
+    Dir = <<"cache-mainnet/test-follower-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
     P = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Cursor = <<Dir/binary, "/", P/binary, ".cursor.json">>,
     ok = filelib:ensure_dir(binary_to_list(Cursor)),
