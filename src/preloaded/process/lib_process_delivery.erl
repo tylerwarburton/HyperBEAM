@@ -2235,7 +2235,11 @@ calculate_base_id(GivenProcess, Opts) ->
     BaseProcess =
         hb_ao:set(
             Process,
-            #{ <<"authority">> => unset, <<"scheduler">> => unset },
+            #{
+                <<"authority">> => unset,
+                <<"scheduler">> => unset,
+                <<"scheduler-location">> => unset
+            },
             Opts#{ <<"hashpath">> => ignore }
         ),
     {ok, BaseID} =
@@ -2791,22 +2795,18 @@ missing_target_memory_test() ->
 
 %% @doc Every delivery carries its sender's `from-base' (paralith-mono
 %% LEDGERS_V3.md N1, hyper-token's `from-base'): the ID of the sender's
-%% definition with `scheduler' and `authority' removed, unsigned. The node
-%% sets it under the delivery's signature; one the process wrote is replaced.
-%% A process moved to another scheduler keeps its base.
+%% definition with `scheduler', `scheduler-location' and `authority'
+%% removed, unsigned. The node sets it under the delivery's signature; one
+%% the process wrote is replaced.
 from_base_is_the_nodes_test() ->
     Opts = #{ <<"priv-wallet">> => ar_wallet:new(),
         <<"store">> => [hb_test_utils:test_store()] },
-    Def = fun(Sched) ->
-        hb_message:commit(#{ <<"type">> => <<"Process">>, <<"device">> => <<"process@1.0">>,
-            <<"scheduler">> => Sched, <<"authority">> => Sched, <<"module">> => <<"m">> },
-            #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>)
-    end,
-    [A, B] = [Def(hb_util:human_id(crypto:strong_rand_bytes(32))) || _ <- [1, 2]],
+    A = ledger_definition(hb_util:human_id(crypto:strong_rand_bytes(32))),
     Base = calculate_base_id(A, Opts),
-    ?assertEqual(Base, calculate_base_id(B, Opts)),
-    {ok, Expected} = hb_ao:resolve(maps:without([<<"scheduler">>, <<"authority">>],
-        hb_message:uncommitted(A)), #{ <<"path">> => <<"id">>, <<"committers">> => <<"none">> }, Opts),
+    {ok, Expected} = hb_ao:resolve(
+        maps:without([<<"scheduler">>, <<"scheduler-location">>, <<"authority">>],
+            hb_message:uncommitted(A)),
+        #{ <<"path">> => <<"id">>, <<"committers">> => <<"none">> }, Opts),
     ?assertEqual(Expected, Base),
     ProcID = hb_util:human_id(hb_message:id(A, all, Opts)),
     Origin = (origin(ProcID, A, Opts))#{ <<"from-slot">> => 3, <<"from-outbox-key">> => <<"1">>,
@@ -2814,6 +2814,36 @@ from_base_is_the_nodes_test() ->
     Out = augment_message(Origin,
         #{ <<"target">> => <<"t">>, <<"from-base">> => <<"forged">> }, Opts),
     ?assertEqual(Base, maps:get(<<"from-base">>, Out)).
+
+%% @doc Two ledgers of the same code spawned on two nodes, each defined with
+%% its own node as `scheduler', `scheduler-location' and `authority', share
+%% one base: each node stamps the same `from-base' on its ledger's pushes,
+%% so the two can open a channel (LEDGERS_V3.md 21.1).
+from_base_is_shared_across_nodes_test() ->
+    [NodeA, NodeB] = [ #{ <<"priv-wallet">> => ar_wallet:new(),
+        <<"store">> => [hb_test_utils:test_store()] } || _ <- [1, 2] ],
+    [LedgerA, LedgerB] =
+        [ ledger_definition(hb_util:human_id(ar_wallet:to_address(
+            hb_opts:get(priv_wallet, undefined, N)))) || N <- [NodeA, NodeB] ],
+    ?assertNotEqual(hb_message:id(LedgerA, all, NodeA), hb_message:id(LedgerB, all, NodeB)),
+    Stamp = fun(Ledger, Node) ->
+        ProcID = hb_util:human_id(hb_message:id(Ledger, all, Node)),
+        Origin = (origin(ProcID, Ledger, Node))#{ <<"from-slot">> => 1,
+            <<"from-outbox-key">> => <<"1">>,
+            <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+        maps:get(<<"from-base">>,
+            augment_message(Origin, #{ <<"target">> => <<"t">> }, Node))
+    end,
+    ?assertEqual(Stamp(LedgerA, NodeA), Stamp(LedgerB, NodeB)),
+    % A ledger of other code does not share it.
+    Other = (hb_message:uncommitted(ledger_definition(<<"x">>)))#{ <<"module">> => <<"other">> },
+    ?assertNotEqual(Stamp(LedgerA, NodeA), calculate_base_id(Other, NodeA)).
+
+ledger_definition(Node) ->
+    hb_message:commit(#{ <<"type">> => <<"Process">>, <<"device">> => <<"process@1.0">>,
+        <<"scheduler">> => Node, <<"scheduler-location">> => Node, <<"authority">> => Node,
+        <<"module">> => <<"ledger-module">>, <<"token">> => <<"PUSD">> },
+        #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>).
 
 %% @doc The node's gas hook ending an entry's chain (`gas' `exhausted' or
 %% `unpayable') is terminal wherever the entry was going; any other 402 is
