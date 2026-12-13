@@ -435,6 +435,17 @@ run_phase(Name, Fun) ->
         Phases = maps:get(phases, S, #{}),
         S#{ phases => Phases#{ Name => maps:without([failures], Stats#{ ms => Ms }) } }
     end),
+    % Each phase's time and failures, readable without a shell: a phase that
+    % failed every round was invisible (Paralith, 2026-12-13: nothing pruned
+    % for hours, and no line said why).
+    Failures = maps:get(failures, Stats, []),
+    set_gauge(list_to_atom("hb_cold_" ++ atom_to_list(Name) ++ "_ms"), Ms),
+    set_gauge(list_to_atom("hb_cold_" ++ atom_to_list(Name) ++ "_failures"), length(Failures)),
+    case Failures of
+        [] -> ok;
+        _ -> ?event(warning, {cold_phase_failed, Name, {failures, length(Failures)},
+                {first, lists:sublist(Failures, 3)}})
+    end,
     Stats.
 
 %% `Fun' over `Items', at most `N' at once, each in a process of its own at
@@ -972,13 +983,25 @@ prune_slots(Cfg, Level, Opts) ->
     Windows = windows(Cfg, Level,
         [ {K, read_int(Store, mark_key(<<"slot-bytes">>, P), 0)} || {K = {Store, P}, _, _, _} <- Procs ], Opts),
     Own = irr(Opts),
-    Counts =
-        [ prune_ranges(Store, DB, P,
-              min(Head - maps:get(K, Windows), archived(Store =:= Own, P, Opts)), Ranges, 0)
+    % One process's failure is its own: the rest are pruned.
+    Results =
+        [ try
+              Below = min(Head - maps:get(K, Windows), archived(Store =:= Own, P, Opts)),
+              {ok, Below, prune_ranges(Store, DB, P, Below, Ranges, 0)}
+          catch C:E -> {error, {P, {C, E}}}
+          end
         || {K = {Store, P}, DB, Head, Ranges} <- Procs, Ranges =/= [] ],
+    Counts = [ N || {ok, _, N} <- Results ],
+    % Processes the archive holds back (`archived/3' below the window).
+    Held = length([ x || {ok, Below, 0} <- Results, Below < 0 ]),
     status_update(fun(S) -> S#{ windows_capped => maps:size(maps:filter(
         fun(_, W) -> W < maps:get(hot_slots, Cfg) end, Windows)) } end),
-    #{ done => length([ C || C <- Counts, C > 0 ]), pruned => lists:sum(Counts) }.
+    Pruned = lists:sum(Counts),
+    set_gauge(hb_cold_prune_processes, length(Procs)),
+    set_gauge(hb_cold_prune_held_by_archive, Held),
+    set_gauge(hb_cold_pruned_slots, Pruned + maps:get(pruned_slots, status(), 0)),
+    #{ done => length([ C || C <- Counts, C > 0 ]), pruned => Pruned,
+       failures => [ F || {error, F} <- Results ] }.
 
 %% The newest slot of `P' that its Arweave archive lets leave local disk: any
 %% (`infinity'), unless this node archives `P' (`hb_archive'), then those
