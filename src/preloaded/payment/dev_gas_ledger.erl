@@ -1074,10 +1074,18 @@ chain_reserve(C = #{ msg := Msg, opts := Opts }, Ctx, Display, Account, Action, 
 %% too is a double payment (paralith-mono LEDGERS_V3.md 12.3, 12.5). Room
 %% short of them: `402 gas: awaiting-settlement', retried by the sender
 %% until a settlement lands, never refused for good.
+%%
+%% A settlement is itself such a push, so it cannot wait for room: on a cold
+%% pair it would wait for itself. A push that carries the next settlement to
+%% this node's desk for the key that signed it pays its own hop out of what it
+%% carries: the room it is held against counts its value as credited, so one
+%% step admits it, and the desk crediting it is what that room already
+%% assumed. Never more than it carries, and only the settlement the desk
+%% will take (`settlement_carried/3').
 clearing_reserve(C = #{ i := I, l := L, req := Req, mode := Mode, price := Price },
         Display, Account, Units, Estimate) ->
     Used = {L, <<"clrused">>, Account},
-    Credited = lib_gas_ledger:desk_get(I, {clr, Account}, 0),
+    Credited = lib_gas_ledger:desk_get(I, {clr, Account}, 0) + settlement_carried(C, Display, Account),
     Body =
         payment_body(Price, 0, #{
             <<"limit">> => Units,
@@ -1107,6 +1115,41 @@ clearing_reserve(C = #{ i := I, l := L, req := Req, mode := Mode, price := Price
                 <<"needed">> => Units
             }}
     end.
+
+%% The units a push carries to this node's desk as the next settlement of the
+%% clearing account of `Account', the key that signed it, else 0. The desk
+%% (gas-desk.lua Credit-Notice) credits exactly such a notice: from a token it
+%% accepts, `X-Gas-Settle' naming that key, and `X-Gas-Cumulative' less the
+%% quantity equal to what was settled for it in that token so far. Any other
+%% notice is given back, so it carries nothing here.
+settlement_carried(#{ i := I, msg := Msg, opts := Opts, proc := ProcID }, Display, Account) ->
+    Desk = desk_id(Opts),
+    Token = hb_maps:get(<<"from-process">>, Msg, undefined, Opts),
+    Prices = prices_of(I),
+    case is_binary(Desk) andalso ProcID == Desk andalso is_binary(Token) andalso is_map(Prices)
+            andalso action_of(Msg, Opts) == <<"Credit-Notice">>
+            andalso tag(<<"x-gas-settle">>, Msg, Opts) == Display of
+        false -> 0;
+        true ->
+            Quantity = positive(tag(<<"quantity">>, Msg, Opts)),
+            Cumulative = positive(tag(<<"x-gas-cumulative">>, Msg, Opts)),
+            Accepted = maps:is_key(key(Token), maps:get(tokens, Prices, #{})),
+            Before = lib_gas_ledger:desk_get(I, {clrin, Account, key(Token)}, 0),
+            case Accepted andalso Quantity > 0 andalso Cumulative - Quantity == Before of
+                true ->
+                    {Num, Den} = rate(Prices, key(Token)),
+                    Quantity * Den div Num;
+                false -> 0
+            end
+    end.
+
+%% A whole amount above zero written as a tag, else 0.
+positive(V) when is_binary(V) ->
+    case catch int(V) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> 0
+    end;
+positive(_) -> 0.
 
 own_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc := ProcID,
         price := Price }, Ctx, Display, Account, Action, Estimate, Forwarded) ->
@@ -3248,8 +3291,18 @@ index_desk(I, Desk, Slot, State, Opts) ->
             C <- [as_map(Row)],
             map_size(C) > 0
         ],
+    % And each total as settled, per key and token: the next settlement is
+    % exactly the one whose `X-Gas-Cumulative' less its quantity is this
+    % (`settlement_carried/3').
+    Settled =
+        [
+            {{clrin, key(AccRaw), key(T)}, nonneg(N)}
+        ||
+            {AccRaw, Row} <- maps:to_list(Inbound),
+            {T, N} <- maps:to_list(as_map(Row))
+        ],
     ClearingEntries =
-        [{{clr, Acc}, N} || {Acc, N} <- Clearing] ++
+        [{{clr, Acc}, N} || {Acc, N} <- Clearing] ++ Settled ++
             [{clearing_accounts, [Acc || {Acc, _} <- Clearing]}],
     lib_gas_ledger:desk_replace(
         I,
@@ -6383,6 +6436,55 @@ chain_push_runs_on_forwarded_units_test() ->
     % Less than the write costs here: refused, for good.
     ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
         c_root(Opts, Peer, new_id(), Push(#{ <<"gas-forward">> => <<"10">> }))).
+
+%% @doc A settlement pays its own hop (bench, 2026-12-13: on a cold pair the
+%% far desk's Credit-Notice waited on the clearing account it was to fill,
+%% and `owed' grew 1000 -> 2000 with nothing landing). A push to this node's
+%% desk carrying the next settlement for the key that signed it is held
+%% against what it carries, in one step, on an empty clearing account; the
+%% desk crediting it leaves the room exactly what it would have been. Only
+%% the settlement the desk takes carries anything: another key's, the wrong
+%% cumulative, a token the desk does not take, another process, or less
+%% than the hop forwards, all still wait for room.
+settlement_pays_its_own_hop_test() ->
+    Opts = chain_opts(),
+    Peer = ar_wallet:new(),
+    Desk = desk_id(Opts),
+    set_desk(Opts, #{}, #{}),
+    Settle =
+        fun(Target, From, Tags) ->
+            c_root(Opts, Peer, Target, maps:merge(#{ <<"from-process">> => From, <<"from-slot">> => <<"1">>,
+                <<"from-outbox-key">> => <<"1">>, <<"action">> => <<"Credit-Notice">>,
+                <<"gas-forward">> => <<"120">>, <<"x-gas-settle">> => address(Peer),
+                <<"quantity">> => <<"1000">>, <<"x-gas-cumulative">> => <<"1000">>,
+                <<"sender">> => new_id(), <<"reference">> => <<"t1">> }, Tags))
+        end,
+    Waits = fun({Res, _}) ->
+            ?assertMatch({error, #{ <<"status">> := 402, <<"gas">> := <<"awaiting-settlement">> }}, Res)
+        end,
+    Token = token(Opts),
+    Waits(Settle(Desk, Token, #{ <<"x-gas-settle">> => address(ar_wallet:new()) })),
+    Waits(Settle(Desk, Token, #{ <<"x-gas-cumulative">> => <<"2000">> })),
+    Waits(Settle(Desk, new_id(), #{})),
+    Waits(Settle(new_id(), Token, #{})),
+    Waits(Settle(Desk, Token, #{ <<"quantity">> => <<"100">>, <<"x-gas-cumulative">> => <<"100">> })),
+    Waits(Settle(Desk, Token, #{ <<"action">> => <<"Transfer">> })),
+    ?assertEqual(0, clr_used(Opts, Peer)),
+    % Cold: the first settlement is admitted on nothing but itself.
+    {{ok, _}, _} = Settle(Desk, Token, #{}),
+    ?assertEqual(120, clr_used(Opts, Peer)),
+    ?assertEqual(0, held(Opts, Peer)),
+    ?assertEqual(0, spent(Opts, Peer)),
+    % The desk credits it: 880 left, as if it had landed first.
+    set_desk(Opts, clearing(Opts, address(Peer), 1000), #{}),
+    {ok, #{ <<"body">> := Body }} = settlement(#{}, #{}, Opts),
+    ?assertMatch(#{ <<"clearing">> := [#{ <<"credited">> := 1000, <<"used">> := 120, <<"room">> := 880 }] },
+        hb_json:decode(Body)),
+    % The next one is the one past 1000; the same one again carries nothing.
+    Waits(Settle(Desk, Token, #{ <<"x-gas-cumulative">> => <<"1000">>, <<"gas-forward">> => <<"5000">> })),
+    {{ok, _}, _} = Settle(Desk, Token, #{ <<"x-gas-cumulative">> => <<"2000">>, <<"gas-forward">> => <<"1500">>,
+        <<"reference">> => <<"t2">> }),
+    ?assertEqual(1620, clr_used(Opts, Peer)).
 
 %% @doc An answer owed by a funded chain is never lost to the cap on what was
 %% forwarded (RNG node, 2026-12-09 19:40: Loan Wolf v4's collateral payout to
