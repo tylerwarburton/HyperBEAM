@@ -1280,6 +1280,13 @@ now(RawBase, Req, Opts) ->
                         {error, _} = Error ->
                             Error;
                         true ->
+                            % A process the published-key view has not seen
+                            % since the node started (none of its slots was
+                            % stored since): the view learns it from this
+                            % read, so the next `now' read of it is one
+                            % lookup, not another materialization (public,
+                            % 2026-12-13: 1-1.7 s a read).
+                            fill_view(ProcessID, LatestSlot, RawLatestMsg, Opts),
                             % Marked as a cache hit: it is public state only
                             % (never a base to compute from), and the store
                             % already holds it, so result caching must not
@@ -1326,6 +1333,17 @@ now(RawBase, Req, Opts) ->
 
 uncached_now(CacheParam, Base, Req, Opts) ->
     uncached_now(CacheParam, Base, Req, Opts, <<"No cached state available.">>).
+
+fill_view(ProcessID, Slot, Msg, Opts) when is_integer(Slot), is_map(Msg) ->
+    case hb_process_view:slot(hb_util:human_id(ProcessID)) of
+        none ->
+            Public =
+                hb_cache:ensure_all_loaded(
+                    maps:without([<<"snapshot">>], hb_private:reset(Msg)), Opts),
+            hb_process_view:update(ProcessID, Slot, Public, full, Opts);
+        _ -> ok
+    end;
+fill_view(_ProcessID, _Slot, _Msg, _Opts) -> ok.
 
 uncached_now(always, _Base, _Req, _Opts, Failure) ->
     {failure, Failure};

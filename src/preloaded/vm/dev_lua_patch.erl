@@ -1399,6 +1399,44 @@ as_of_read_is_the_same_live_and_replayed() ->
     ?assertEqual(hb_message:id(Live, all, Opts), hb_message:id(Replica, all, Opts)),
     ?assertEqual(Live, Replica).
 
+%% @doc The published-key view answers a key the process's state does not
+%% have exactly as the generic path does (status, type and body, signed node
+%% or not), and a key the state's device answers itself goes the generic
+%% way. A process the view had not seen is learnt from its first `now' read.
+now_view_absent_key_is_the_generic_answer_test_() ->
+    {timeout, 120, fun now_view_absent_key_is_the_generic_answer/0}.
+
+now_view_absent_key_is_the_generic_answer() ->
+    hb:init(),
+    Opts = #{ <<"store">> => hb_test_utils:test_store(hb_store_lmdb), <<"priv-wallet">> => ar_wallet:new(),
+        <<"port">> => 10000 + rand:uniform(20000), <<"process-now-from-cache">> => true,
+        <<"process-delta-cache">> => true, <<"scheduler-publish-remote">> => false,
+        <<"scheduling-mode">> => local_confirmation, <<"force-signed">> => true },
+    Node = hb_http_server:start_node(Opts),
+    P = delta_process(Opts, <<"N = N or 0\nfunction compute(req)\n  N = N + 1\n"
+        "  return { patches = {{ path = '/count', value = tostring(N) }}, results = {} }\nend\n">>),
+    ID = hb_util:human_id(hb_message:id(P, all, Opts)),
+    {ok, _} = hb_cache:write(P, Opts),
+    [ {ok, _} = hb_ao:resolve(P, schedule_request(P, N, Opts), Opts) || N <- [1, 2, 3] ],
+    {ok, _} = hb_ao:resolve(P, #{ <<"path">> => <<"compute">>, <<"slot">> => 2 }, Opts),
+    {ok, _} = application:ensure_all_started(inets),
+    Get = fun(Key, Accept) ->
+        {ok, {{_, S, _}, H, B}} = httpc:request(get,
+            {hb_util:list(Node) ++ hb_util:list(ID) ++ "~process@1.0/now/" ++ Key, [{"accept", Accept}]},
+            [{timeout, 30000}], [{body_format, binary}]),
+        {S, proplists:get_value("content-type", H), B}
+    end,
+    Generic = fun(Key, Accept) -> hb_process_view:forget(ID), Get(Key, Accept) end,
+    Absent = "stake-" ++ hb_util:list(hb_util:human_id(crypto:strong_rand_bytes(32))),
+    [ begin
+          Want = Generic(Key, Accept),
+          % The generic read taught the view the process.
+          ?assertNotEqual(none, hb_process_view:slot(ID)),
+          ?assertEqual(Want, Get(Key, Accept))
+      end
+    || Key <- [Absent, "keys", "count"], Accept <- ["*/*", "application/json"] ],
+    ?assertMatch({404, _, _}, Get(Absent, "application/json")).
+
 %% @doc Run `Fun' and count the `hb_cache:write/2' calls, in any process, whose
 %% message is a process state (it carries `last-action').
 count_state_writes(Fun) ->

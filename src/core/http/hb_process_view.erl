@@ -50,6 +50,9 @@
 %% reader can tell that a value and the slot it names come from one slot
 %% (`read_signed/3').
 -define(GEN, '$gen').
+%% The device of a process's published state, which answers the keys the
+%% state does not hold.
+-define(DEVICE, '$device').
 %% Keys every computed slot sets besides its patches (`hb_state_patch:apply/5').
 -define(EVERY_SLOT, [<<"results">>, <<"at-slot">>]).
 %% Never published by `now' (`dev_process:without_snapshot').
@@ -85,6 +88,8 @@ update(RawProcID, Slot, Public, Patches, Opts) when is_integer(Slot), is_map(Pub
                         end,
                     bump(Tab, ProcID),
                     write(Tab, ProcID, Keys, Public),
+                    ets:insert(Tab, {{ProcID, ?DEVICE},
+                        maps:get(<<"device">>, Public, <<"message@1.0">>)}),
                     case maps:find(<<"results">>, Public) of
                         {ok, Results} when is_map(Results) ->
                             ets:insert(Tab, {{ProcID, {results, Slot}}, Results});
@@ -156,9 +161,39 @@ read(ProcID, Key, Req, Opts) ->
         true ->
             try ets:lookup(?TABLE, {ProcID, Key}) of
                 [{_, Value}] -> hb_ao:force_message({ok, Value}, Opts);
-                [] -> miss
+                [] -> absent(ProcID, Key, Opts)
             catch error:badarg -> miss
             end
+    end.
+
+%% A key the view does not hold for a process whose whole published state it
+%% holds: what the generic path answers, without resolving the process. It
+%% answers `not_found' for a key that is plain data of the state and absent
+%% from it, so the view does too, as `hb_ao:resolve_many/2' gives it. A key
+%% the state's device answers itself (`keys', `id', `info', ...) is a miss,
+%% and goes the generic way. On public, 404s were a third of every `now'
+%% read, and each paid the generic path in full: 1-1.7 s of a saturated
+%% node, for an address-keyed key a wallet does not have (2026-12-13).
+absent(ProcID, Key, Opts) ->
+    case served(Key) andalso plain_key(device(ProcID), Key, Opts) of
+        true -> hb_ao:force_message({error, not_found}, Opts);
+        false -> miss
+    end.
+
+%% Whether `Key' of a message on device `Dev' resolves as plain data: to the
+%% same handler a key no device names does.
+plain_key(Dev, Key, Opts) ->
+    Stub = #{ <<"device">> => Dev },
+    Probe = <<"hb-process-view-absent-probe">>,
+    try
+        Of = fun(K) -> hb_device:message_to_fun(Stub, K, Opts) end,
+        Of(Key) =:= Of(Probe)
+    catch _:_ -> false
+    end.
+
+device(ProcID) ->
+    try ets:lookup_element(?TABLE, {ProcID, ?DEVICE}, 2)
+    catch error:badarg -> <<"message@1.0">>
     end.
 read(Path, Req, Opts) ->
     case parse(Path) of
@@ -199,7 +234,11 @@ consistent(ProcID, Key, Opts, Tries) ->
                 {[{_, Value}], true} ->
                     {ok, Msg} = hb_ao:force_message({ok, Value}, Opts),
                     {ok, Msg, Slot};
-                {[], true} -> miss
+                {[], true} ->
+                    case absent(ProcID, Key, Opts) of
+                        miss -> miss;
+                        NotFound -> {absent, NotFound}
+                    end
             end
     end.
 
@@ -374,6 +413,26 @@ table(Name, Kind) ->
 
 %%% Tests
 
+%% A key the view does not hold, of a process whose published state it
+%% holds, is the generic path's `not_found' when it is plain data, and a
+%% miss when the state's device answers it; a process it never saw is a miss.
+absent_key_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Opts = #{ <<"process-now-from-cache">> => true },
+    ?assertEqual(miss, read(P, <<"stake-x">>, #{}, Opts)),
+    ok = update(P, 3, #{ <<"device">> => <<"process@1.0">>, <<"count">> => <<"3">>,
+        <<"at-slot">> => 3 }, full, Opts),
+    ?assertEqual({error, #{ <<"ao-result">> => <<"body">>, <<"body">> => not_found }},
+        read(P, <<"stake-x">>, #{}, Opts)),
+    ?assertEqual(hb_ao:force_message({ok, <<"3">>}, Opts), read(P, <<"count">>, #{}, Opts)),
+    % Answered by the device: the generic path's.
+    [ ?assertEqual(miss, read(P, K, #{}, Opts)) || K <- [<<"keys">>, <<"id">>, <<"compute">>,
+        <<"now">>, <<"slot">>, <<"snapshot">>] ],
+    % Signed: the same answer, apart from a slot.
+    ?assertMatch({absent, {error, _}}, consistent(P, <<"stake-x">>, Opts, 3)),
+    ?assertEqual(miss, consistent(P, <<"keys">>, Opts, 3)),
+    forget(P).
+
 update_and_read_test() ->
     P = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Opts = #{ <<"process-now-from-cache">> => true },
@@ -389,10 +448,12 @@ update_and_read_test() ->
     % Older slots never move the view back.
     ok = update(P, 1, #{ <<"count">> => <<"1">> }, full, Opts),
     ?assertEqual({ok, #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"2">> }}, read(P, <<"count">>, #{}, Opts)),
-    % A deleted key is gone; a request with max-age goes the generic way.
+    % A deleted key is gone: the generic path's `not_found', from the view;
+    % a request with max-age goes the generic way.
     ok = update(P, 3, #{ <<"keep">> => <<"k">>, <<"at-slot">> => 3 },
         [#{ <<"path">> => <<"/count">>, <<"delete">> => true }], Opts),
-    ?assertEqual(miss, read(P, <<"count">>, #{}, Opts)),
+    ?assertEqual({error, #{ <<"ao-result">> => <<"body">>, <<"body">> => not_found }},
+        read(P, <<"count">>, #{}, Opts)),
     ?assertEqual(miss, read(P, <<"keep">>, #{ <<"max-age">> => <<"5">> }, Opts)),
     % no-cache and no-store only switch the result cache off: served. A
     % freshness bound or only-if-cached goes the generic way.
@@ -400,10 +461,11 @@ update_and_read_test() ->
     ?assertMatch({ok, _}, read(P, <<"keep">>, #{ <<"cache-control">> => [<<"no-store">>, <<"no-cache">>] }, Opts)),
     ?assertEqual(miss, read(P, <<"keep">>, #{ <<"cache-control">> => <<"only-if-cached">> }, Opts)),
     ?assertEqual(miss, read(P, <<"keep">>, #{ <<"cache-control">> => <<"max-age=0">> }, Opts)),
-    % A gap in the slots rewrites every key.
+    % A gap in the slots rewrites every key: one its state no longer has is
+    % absent.
     ok = update(P, 7, #{ <<"other">> => <<"o">>, <<"at-slot">> => 7 },
         [#{ <<"path">> => <<"/other">>, <<"value">> => <<"o">> }], Opts),
-    ?assertEqual(miss, read(P, <<"keep">>, #{}, Opts)),
+    ?assertMatch({error, _}, read(P, <<"keep">>, #{}, Opts)),
     ?assertEqual({ok, #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"o">> }}, read(P, <<"other">>, #{}, Opts)),
     forget(P).
 
@@ -475,7 +537,7 @@ read_signed_test() ->
     ok = update(P, 4, #{ <<"count">> => <<"4">>, <<"at-slot">> => 4 }, full, Opts),
     ?assertEqual({ok, #{ <<"ao-result">> => <<"body">>, <<"body">> => <<"4">> }, 4},
         read_signed(Path, #{}, Opts)),
-    ?assertEqual(miss, read_signed(<<"/", P/binary, "~process@1.0/now/absent">>, #{}, Opts)),
+    ?assertMatch({absent, {error, _}}, read_signed(<<"/", P/binary, "~process@1.0/now/absent">>, #{}, Opts)),
     ?assertEqual(miss, read_signed(Path, #{ <<"max-age">> => <<"1">> }, Opts)),
     ?assertEqual(miss, read_signed(Path, #{}, #{})),
     % Mid-rewrite (an odd generation): never served.

@@ -1213,6 +1213,7 @@ resolve_request(Path, Singleton, NodeMsg) ->
         {ErlStatus, Res} =
             case view_read(RequestPath, Request, ResolveOpts) of
                 {ok, _} = Viewed -> Viewed;
+                {error, _} = NotHeld -> NotHeld;
                 _ ->
                     case direct_schedule(RequestPath, Singleton, Request, ResolveOpts) of
                         {ok, _} = Scheduled -> Scheduled;
@@ -1263,6 +1264,9 @@ view_read(Path, Request, ResolveOpts) ->
                             ResolveOpts
                         )
                     };
+                % A key the state does not hold: the generic path's own
+                % `not_found' (`hb_process_view:absent/3').
+                {absent, NotFound} -> NotFound;
                 _ -> miss
             end
     end.
