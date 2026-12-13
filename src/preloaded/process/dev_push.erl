@@ -966,12 +966,11 @@ test_cron_push() ->
                 <<"scheduler">> => Address1
             }
         ),
+    % The same definition scheduled on node 2: one code on two nodes.
     Proc2 =
-        hb_process_test_vectors:aos_process(
-            SharedOpts#{
-                <<"priv-wallet">> => UserWallet,
-                <<"scheduler">> => Address2
-            }
+        hb_message:commit(
+            (hb_message:uncommitted(Proc1, SharedOpts))#{ <<"scheduler">> => Address2 },
+            SharedOpts#{ <<"priv-wallet">> => UserWallet }
         ),
     {ok, _} = hb_cache:write(Proc1, SharedOpts),
     {ok, _} = hb_cache:write(Proc2, SharedOpts),
@@ -979,15 +978,23 @@ test_cron_push() ->
     Proc2ID = hb_message:id(Proc2, all, SharedOpts),
     Store1 = [hb_test_utils:test_store(hb_store_lmdb), ReadOnlyShared],
     Store2 = [hb_test_utils:test_store(hb_store_lmdb), ReadOnlyShared],
+    % Each node trusts the other's scheduler: a delivery from a scheduler a
+    % node has no policy for is refused (`dev_scheduler_admission').
+    Trusts = fun(Peer) ->
+        #{ <<"epoch">> => 1,
+            <<"peers">> => [#{ <<"address">> => Peer, <<"policy">> => <<"trusted">> }] }
+    end,
     Node1 = hb_http_server:start_node(#{
         <<"priv-wallet">> => Wallet1,
         <<"store">> => Store1,
-        <<"hosts-block-internal">> => false
+        <<"hosts-block-internal">> => false,
+        <<"scheduler-admission">> => Trusts(Address2)
     }),
     Node2 = hb_http_server:start_node(#{
         <<"priv-wallet">> => Wallet2,
         <<"store">> => Store2,
-        <<"hosts-block-internal">> => false
+        <<"hosts-block-internal">> => false,
+        <<"scheduler-admission">> => Trusts(Address1)
     }),
     share_location_record(Wallet1, Node1, Node2),
     share_location_record(Wallet2, Node2, Node1),
@@ -1038,6 +1045,16 @@ test_cron_push() ->
     {ok, _} = hb_http:get(Node2, <<"/~cron@1.0/stop=", Cron2/binary>>, #{}),
     ?assert(GameSettled),
     ?assertEqual(2, remote_slot_current(Node2, Proc2ID)),
+    % The Ping node 2 admitted carries node 1's `from-base' stamp, and the two
+    % processes, one definition on two schedulers, share that base
+    % (paralith-mono LEDGERS_V3.md 21.1).
+    Read2 = #{ <<"store">> => Store2 },
+    {ok, Ping} = hb_cache:read(
+        <<"~scheduler@1.0/assignments/", (hb_util:human_id(Proc2ID))/binary, "/2">>, Read2),
+    PingBody = hb_cache:ensure_all_loaded(hb_ao:get(<<"body">>, Ping, Read2), Read2),
+    Base2 = maps:get(<<"from-base">>,
+        lib_process_delivery:origin(hb_util:human_id(Proc2ID), Proc2, SharedOpts)),
+    ?assertEqual(Base2, hb_ao:get(<<"from-base">>, PingBody, Read2)),
     ?assertEqual(
         {error, not_found},
         hb_cache:read(
