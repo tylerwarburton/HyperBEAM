@@ -191,6 +191,7 @@
 -export([read_assignment/3, restore_checkpoint/3, checkpoint_below/3, ship_replica/3, restore_replica/4]).
 -export([register_results/2, read_results/3]).
 -export([seen/4, register_source/1, restore/2, repair_range/5]).
+-export([hold/2, held/1]).
 %% A read-only store (`store-module' `hb_store_cold'): reads by ID from the share.
 -export([scope/1, read/3]).
 -ifdef(TEST).
@@ -930,6 +931,8 @@ range_file(Cfg, P, From, To) -> filename:join(maps:get(path, Cfg), range_rel(Cfg
 %% The stores whose slots ship: the scheduler's own, and each replica store
 %% registered (`register_source/1'), with its file tag.
 -define(SOURCES, {?MODULE, sources}).
+-define(HOLDS, {?MODULE, holds}).
+-define(HOLD_STEP, 500).
 sources(Opts) ->
     [ {irr(Opts), ""} |
       [ {Store, Tag} || {Tag, Store} <- maps:to_list(persistent_term:get(?SOURCES, #{})) ] ].
@@ -974,11 +977,35 @@ prune_slots(Cfg, Level, Opts) ->
     Own = irr(Opts),
     Counts =
         [ prune_ranges(Store, DB, P,
-              min(Head - maps:get(K, Windows), archived(Store =:= Own, P, Opts)), Ranges, 0)
+              lists:min([Head - maps:get(K, Windows), archived(Store =:= Own, P, Opts), held(P)]),
+              Ranges, 0)
         || {K = {Store, P}, DB, Head, Ranges} <- Procs, Ranges =/= [] ],
     status_update(fun(S) -> S#{ windows_capped => maps:size(maps:filter(
         fun(_, W) -> W < maps:get(hot_slots, Cfg) end, Windows)) } end),
     #{ done => length([ C || C <- Counts, C > 0 ]), pruned => lists:sum(Counts) }.
+
+%% @doc Keep every slot of `P' above `Slot' local: a reader that has not used
+%% them yet (a follower's index, `dev_scheduler_follower') needs them, and
+%% one pruned below the hot window before it was indexed is not readable back
+%% from the share (WIN on Paralith, 2026-12-10: its follower stopped at
+%% 188,593 for three days while its replica verified on to 208,123). The
+%% hold only rises, and is written again only when it moves `?HOLD_STEP', so
+%% a follower indexing slot by slot does not rewrite it each time.
+hold(P0, Slot) when is_integer(Slot) ->
+    P = hb_util:human_id(P0),
+    Holds = persistent_term:get(?HOLDS, #{}),
+    case maps:get(P, Holds, undefined) of
+        Old when is_integer(Old), Slot < Old + ?HOLD_STEP -> ok;
+        _ -> persistent_term:put(?HOLDS, Holds#{ P => Slot })
+    end.
+
+%% @doc The highest slot of `P' that may leave local disk for its reader, or
+%% `infinity' when nothing holds it.
+held(P0) ->
+    case maps:get(hb_util:human_id(P0), persistent_term:get(?HOLDS, #{}), undefined) of
+        Slot when is_integer(Slot) -> Slot;
+        _ -> infinity
+    end.
 
 %% The newest slot of `P' that its Arweave archive lets leave local disk: any
 %% (`infinity'), unless this node archives `P' (`hb_archive'), then those
@@ -3550,3 +3577,17 @@ journal_duplicates_retire_test_() ->
         {ok, A30} = rows_read(closure(Fresh, slot_path(P, 30)), slot_path(P, 30), Opts),
         ?assertEqual(30, hb_util:int(hb_ao:get(<<"slot">>, A30, Opts)))
     end}.
+
+%% A reader's hold keeps its process's slots above it local: it only rises,
+%% and is rewritten only when it moves `?HOLD_STEP'.
+hold_floor_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    ?assertEqual(infinity, held(P)),
+    ok = hold(P, 100),
+    ?assertEqual(100, held(P)),
+    ok = hold(P, 100 + ?HOLD_STEP - 1),
+    ?assertEqual(100, held(P)),
+    ok = hold(P, 100 + ?HOLD_STEP),
+    ?assertEqual(100 + ?HOLD_STEP, held(P)),
+    ?assertEqual(infinity, held(hb_util:human_id(crypto:strong_rand_bytes(32)))).
+
