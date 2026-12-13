@@ -31,3 +31,13 @@ Rolling forward again recovered it, and nothing was lost. `fix/snapshot-reader-c
 | `zlib` (no key) | every build before df9322fde; the in-slot path since | all |
 | `raw` | df9322fde .. 8251cbbb1 (deferred, async checkpoints) | df9322fde and later |
 | `separate` | 8251cbbb1 and later (deferred) | 8251cbbb1, `fix/snapshot-reader-compat`, and later |
+
+## `gas-refund` on answers
+
+A gas chain's answer may carry a signed `gas-refund` (paralith-mono `LEDGERS_V3.md` section 22). A verifying follower recomputes the entry and compares it without the keys the deliverer adds (`dev_scheduler_follower` `SENT_KEYS`). A build without `gasrefund` in that list refuses an answer that carries one.
+
+| key | written by | read by |
+|---|---|---|
+| `gas-refund` | `feat/ledgers-v3-node` and later, only with `gas_chain_refund: true` | `feat/ledgers-v3-node` and later |
+
+Set `gas_chain_refund` on a node only once every node that verifies it runs a build that reads the key.

@@ -14,7 +14,7 @@
 -device_libraries([lib_gas_chain, lib_gas_ledger, lib_meta, lib_process, lib_process_cache]).
 -export([device_info/1]).
 -export([estimate/3, price/3, balance/3, charge/3, topup/3, schedule/3]).
--export([account/3, pool/3, top/3, prices/3, chains/3]).
+-export([account/3, pool/3, top/3, prices/3, chains/3, settlement/3]).
 %% The node's instance, started only with the node's own options, for
 %% `lib_gas_chain' (`node_instance/1'). Not a key.
 -export([node_instance/1, boot/1]).
@@ -57,6 +57,18 @@
 -define(PEER_RETRY_MS, 30000).
 %% How soon an answer whose origin is not held here is posted again.
 -define(ORIGIN_RETRY_S, 600).
+%% A push the sending node's clearing account cannot cover yet is asked
+%% again after this many seconds (`402 awaiting-settlement').
+-define(SETTLE_RETRY_S, 15).
+%% A write priced `root' while no root price is known is asked again after
+%% this many seconds.
+-define(ROOT_RETRY_S, 60).
+%% The root operations a holder authors (pusd.lua ROOT_ACTIONS, `holder'):
+%% the first `root-endorse' of such an item on a node charges its signer the
+%% `root' class (paralith-mono LEDGERS_V3.md 14). Every other root operation
+%% is a committee's, priced as a write.
+-define(HOLDER_ROOT_ACTIONS,
+    [<<"transfer">>, <<"ledger-enter">>, <<"bridge-redeem">>, <<"float-seed">>]).
 %% Signed controls: a `POST' its handler authorises by the signature on the
 %% message itself, which never covers the path it is posted to -- a peer's
 %% location record or root endorsement request, the operator's controls, a
@@ -88,7 +100,7 @@ device_info(_) ->
             [
                 <<"estimate">>, <<"price">>, <<"balance">>, <<"charge">>,
                 <<"topup">>, <<"schedule">>, <<"account">>, <<"pool">>,
-                <<"top">>, <<"prices">>, <<"chains">>
+                <<"top">>, <<"prices">>, <<"chains">>, <<"settlement">>
             ]
     }.
 
@@ -191,7 +203,10 @@ shadow_safe(Opts, Allow, Fun) ->
 %% request's payer can cover its price: `true' if a grant or the welcome grant
 %% covers it, else the payer's own balance, which p4 compares with the price.
 %% In `shadow' mode the check always passes. Without a `target', the signer's
-%% own balance.
+%% own balance (`balance'), what its chains hold of it (`held') and the
+%% difference (`spendable'), which is what a write can reserve: a client
+%% shows and preflights against `spendable' (paralith-mono LEDGERS_V3.md
+%% 12.8 c).
 balance(_Base, Req, Opts) ->
     shadow_safe(Opts, {ok, true}, fun() -> do_balance(Req, Opts) end).
 
@@ -205,8 +220,14 @@ do_balance(Req, Opts) ->
             {Price, Quote} = price_request(I, Request, Opts),
             Ctx = context(I, L, Quote, Request, Opts),
             case {IsAdmission, Ctx} of
-                {false, #{ account := undefined }} -> {ok, 0};
-                {false, _} -> {ok, own_balance(Ctx)};
+                {false, #{ account := undefined }} -> json(balance_view(0, 0));
+                {false, #{ account := Acc }} ->
+                    Held =
+                        case chain_mode(Opts) of
+                            off -> 0;
+                            _ -> lib_gas_ledger:get(I, {chain_ledger(Opts), <<"held">>, Acc}, 0)
+                        end,
+                    json(balance_view(own_balance(Ctx), Held));
                 {true, _} when Price == 0 -> {ok, true};
                 {true, #{ account := undefined }} ->
                     refused(I, Mode, no_payer(Quote)),
@@ -242,6 +263,9 @@ do_balance(Req, Opts) ->
                     end
             end
     end.
+
+balance_view(Balance, Held) ->
+    #{ <<"balance">> => Balance, <<"held">> => Held, <<"spendable">> => max(0, Balance - Held) }.
 
 admission(shadow, _Balance) -> {ok, true};
 admission(_, Balance) -> {ok, Balance}.
@@ -631,9 +655,23 @@ already_assigned(ProcID, Msg, Opts) when is_binary(ProcID), ProcID =/= <<>> ->
                 _ -> false
             end
         end,
-        signature_ids(Msg, Opts)
+        signature_ids(Msg, Opts) ++ admission_ids(Msg, Opts)
     );
 already_assigned(_, _, _) -> false.
+
+%% @doc The ID the scheduler also indexes an admitted outbox entry under
+%% (`dev_scheduler_admission:ids/2'): the same entry signed again is already
+%% assigned, and refused 409 by the scheduler, so the hook must not charge
+%% it (paralith-mono LEDGERS_V3.md 12.8 a2).
+admission_ids(Msg, Opts) ->
+    Get = fun(K) -> hb_maps:get(K, Msg, undefined, Opts) end,
+    case {Get(<<"from-process">>), Get(<<"from-slot">>), Get(<<"from-outbox-key">>)} of
+        {P, S, K} when is_binary(P), S =/= undefined, K =/= undefined ->
+            try [lib_gas_chain:admission_id(P, S, K)]
+            catch _:_ -> []
+            end;
+        _ -> []
+    end.
 
 %% @doc The IDs of a message's signature commitments, as the scheduler keys
 %% them (`dev_scheduler_cache:signature_ids/2').
@@ -817,8 +855,10 @@ published_map(_) -> undefined.
 %%% a 402 with `gas: exhausted', which the deliverer finishes as terminal),
 %%% and a warning names the process, sender, payer and units. A message that
 %%% leaves for another node takes a forward out of the hold, the other node's
-%%% estimate for its target: that node bills this node's float there, as it
-%%% would any wallet.
+%%% estimate for its target, owed to that node and paid to it by settlement
+%%% (`/settlement'); that node holds it for the push from the clearing
+%%% account it keeps for this node, never from a float of this node's
+%%% (paralith-mono LEDGERS_V3.md 12.5).
 %%%
 %%% Which chain a message belongs to, what of a chain is in flight, and its
 %%% release, are `lib_gas_chain''s: the worker and the deliverer drive them
@@ -865,22 +905,43 @@ chain_once(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source :
             true -> ?ONCE_REMOTE_MS;
             false -> ?ONCE_MS
         end,
+    % A hop that leaves draws once per entry, across restarts: its row is
+    % durable, and closed when the entry lands or ends
+    % (`lib_gas_chain:entry_finished/5').
+    Depart = Remote andalso departure_key(C),
     New =
         lib_gas_ledger:cache_insert_new(I, Once, true, TTL) andalso
-            (Remote orelse L == ?CHAIN_LEDGER orelse not already_assigned(ProcID, Msg, Opts)),
+            (Remote orelse L == ?CHAIN_LEDGER orelse not already_assigned(ProcID, Msg, Opts))
+            andalso (Depart == false orelse
+                lib_gas_ledger:insert_new(I, {Depart, #{ <<"chain">> => 0, <<"at">> => now_ms() }})),
     case New of
         false -> {ok, Req};
         true ->
             Res =
                 case Source of
-                    <<"delivery">> -> chain_hop(C);
+                    <<"delivery">> -> chain_hop(C#{ depart => Depart });
                     _ -> chain_root(C)
                 end,
             case Res of
-                {error, _} -> lib_gas_ledger:cache_delete(I, Once);
+                {error, _} ->
+                    lib_gas_ledger:cache_delete(I, Once),
+                    Depart =/= false andalso lib_gas_ledger:remove(I, Depart);
                 _ -> ok
             end,
             Res
+    end.
+
+%% The durable row of a hop that leaves, by its entry; `false' for a
+%% delivery that names none.
+departure_key(#{ l := L, req := Req, msg := Msg, opts := Opts }) ->
+    case lib_gas_chain:origin_key(
+            hb_maps:get(<<"from-process">>, Req,
+                hb_maps:get(<<"from-process">>, Msg, undefined, Opts), Opts),
+            hb_maps:get(<<"from-slot">>, Msg, undefined, Opts),
+            hb_maps:get(<<"from-outbox-key">>, Msg, undefined, Opts),
+            #{}, Opts) of
+        {origin, P, Slot, Key} -> {L, <<"cdepart">>, P, Slot, Key};
+        _ -> false
     end.
 
 %% @doc What names an assignment both at the hook and when its slot is
@@ -904,7 +965,19 @@ chain_key(_, _Req, Msg, Opts) -> lib_gas_chain:sig_key(Msg, Opts).
 %% charged; a push this node's deliverer signs is a hop of its chain here, and a
 %% write by this node's key on the node it is pushed to. A push that answers a
 %% hop this node sent (`answer_of/1') is a hop of that hop's chain instead.
-chain_root(C = #{ i := I, mode := Mode }) ->
+chain_root(C0 = #{ i := I, mode := Mode }) ->
+    case action_priced(C0) of
+        #{ price := undefined } ->
+            metric(I, inc, gas_chain_refused_total, [no_root_price, Mode]),
+            {error, #{
+                <<"status">> => 503,
+                <<"body">> => <<"No root price is known yet.">>,
+                <<"retry-after">> => integer_to_binary(?ROOT_RETRY_S)
+            }};
+        C -> chain_root_priced(C)
+    end.
+
+chain_root_priced(C = #{ i := I, mode := Mode }) ->
     case answer_of(C) of
         {ok, CId, Payer} -> chain_answer(C, CId, Payer);
         not_found when Mode == enforce ->
@@ -924,7 +997,18 @@ chain_root(C = #{ i := I, mode := Mode }) ->
 chain_start(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, source := Source,
         proc := ProcID, price := Price, class := Class }) ->
     Action = action_of(Msg, Opts),
-    Estimate = estimate_units(I, L, key(ProcID), Action, Price, Opts),
+    {EstP, EstA} = estimate_key(C),
+    Estimate =
+        case Class of
+            % A spawn costs what spawns of its module cost: held once, not
+            % twice. Of a module never measured, two spawn prices.
+            <<"spawn">> ->
+                case lib_gas_chain:estimate(I, L, EstP, EstA) of
+                    undefined -> 2 * Price;
+                    Learned -> max(Price, Learned)
+                end;
+            _ -> estimate_units(I, L, EstP, EstA, Price, Opts)
+        end,
     case chain_payer(Source, Req, Msg, Opts) of
         undefined ->
             chain_refuse(C, unsigned, payment_body(Price, 0, #{}));
@@ -969,8 +1053,7 @@ single_payer([Signer]) ->
     {Display, key(Display)};
 single_payer(_) -> undefined.
 
-chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc := ProcID,
-        price := Price }, Ctx, Display, Account, Action, Estimate) ->
+chain_reserve(C = #{ msg := Msg, opts := Opts }, Ctx, Display, Account, Action, Estimate) ->
     % Twice the estimate: a chain that costs more than any before it still
     % runs on its hold. A `Gas-Limit' can ask for more, never for less: past
     % the hold the signer pays anyway. A push from another node holds exactly
@@ -978,12 +1061,61 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
     % nothing past them; one from a node that signs none (an older build)
     % holds one estimate. No tag a process wrote sets what a push holds.
     Forwarded = push(C) andalso forwarded(Msg, Opts),
+    case is_integer(Forwarded) of
+        true -> clearing_reserve(C, Display, Account, Forwarded, Estimate);
+        false -> own_reserve(C, Ctx, Display, Account, Action, Estimate, Forwarded)
+    end.
+
+%% A push from another node that signed the units it forwarded: it holds
+%% exactly those, from the clearing account this desk keeps for the key that
+%% signed it, which only that node's settlements fund (the desk's `c'). Not
+%% from any balance of that key's here: the units were paid by the chain's
+%% starter at home, and a float of the sending node's operator paying them
+%% too is a double payment (paralith-mono LEDGERS_V3.md 12.3, 12.5). Room
+%% short of them: `402 gas: awaiting-settlement', retried by the sender
+%% until a settlement lands, never refused for good.
+clearing_reserve(C = #{ i := I, l := L, req := Req, mode := Mode, price := Price },
+        Display, Account, Units, Estimate) ->
+    Used = {L, <<"clrused">>, Account},
+    Credited = lib_gas_ledger:desk_get(I, {clr, Account}, 0),
+    Body =
+        payment_body(Price, 0, #{
+            <<"limit">> => Units,
+            <<"estimate">> => Estimate,
+            <<"account">> => Display
+        }),
+    Held =
+        Units >= Price andalso
+            (lib_gas_ledger:add_upto(I, Used, Units, Credited) orelse
+                (Mode =/= enforce andalso lib_gas_ledger:add(I, Used, Units) > 0)),
+    case Held of
+        true ->
+            lib_gas_ledger:add(I, {L, <<"rcvpeer">>, Account}, Units),
+            new_chain(C#{ forwarded => Units, clearing => true }, {Display, Account},
+                Units - Price, Price, Estimate, false, true),
+            {ok, Req};
+        false when Units < Price ->
+            chain_refuse(C, short_forward,
+                Body#{ <<"body">> => <<"Forwarded gas does not cover the write">> });
+        false ->
+            metric(I, inc, gas_chain_refused_total, [awaiting_settlement, Mode]),
+            {error, Body#{
+                <<"body">> => <<"Gas awaiting settlement from the sending node">>,
+                <<"gas">> => <<"awaiting-settlement">>,
+                <<"retry-after">> => integer_to_binary(?SETTLE_RETRY_S),
+                <<"room">> => Credited - lib_gas_ledger:get(I, Used, 0),
+                <<"needed">> => Units
+            }}
+    end.
+
+own_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc := ProcID,
+        price := Price }, Ctx, Display, Account, Action, Estimate, Forwarded) ->
     Limit =
         case push(C) of
             true when is_integer(Forwarded) -> Forwarded;
             true -> max(Price, Estimate);
             false ->
-                lists:max([Price, 2 * Estimate |
+                lists:max([Price, hold_of(C, Estimate) |
                     case gas_limit(Msg, Opts) of
                         undefined -> [];
                         Asked -> [Asked]
@@ -993,6 +1125,8 @@ chain_reserve(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, proc 
     Body =
         payment_body(Price, own_balance(Ctx), #{
             <<"held">> => lib_gas_ledger:get(I, {L, <<"held">>, Account}, 0),
+            <<"spendable">> => spendable_now(Ctx, Price),
+            <<"needed">> => Limit,
             <<"limit">> => Limit,
             <<"estimate">> => Estimate,
             <<"unpayable">> => Unpayable
@@ -1092,19 +1226,32 @@ chain_hop(C = #{ i := I, l := L, req := Req, msg := Msg, opts := Opts, remote :=
 %% else from the sender's backers, else the chain ends.
 hop_on(C = #{ i := I, l := L, proc := ProcID, remote := Remote, msg := Msg, opts := Opts },
         {ok, CId, {FromP, FromSlot}}, From, Units) ->
+    % Past a capped chain's hold, the grants made to the sending process on
+    % this node pay (the contract's own backer), then the chain ends
+    % (paralith-mono LEDGERS_V3.md 12.3).
     Outcome =
         case draw(C, CId, Units) of
             over -> back(C, CId, From, Units);
-            capped -> ended;
+            capped -> back(C, CId, From, Units);
             _ -> ok
         end,
     % An entry assigned (or left) is one fewer of its slot's; an ended one is
     % finished by the deliverer (`entry_done'). One that left is remembered
-    % for its answers (`answer_of/1').
+    % for its answers (`answer_of/1'), with what it forwarded, where to and
+    % under whose signature.
     Outcome == ok andalso lib_gas_chain:slot_entry(I, L, key(FromP), FromSlot),
     Outcome == ok andalso Remote andalso
-        lib_gas_chain:sent(I, L, key(FromP), FromSlot, outbox_key(Msg, Opts), key(ProcID), CId),
+        lib_gas_chain:sent(I, L, key(FromP), FromSlot, outbox_key(Msg, Opts), key(ProcID), CId,
+            #{ units => Units, node => maps:get(location, C), account => push_signer(C) }),
     finish_hop(C, CId, Units, Outcome).
+
+%% The address of the key that signed a push this node's deliverer sends:
+%% the account the node it goes to bills it to (`clearing_reserve/5').
+push_signer(#{ msg := Msg, opts := Opts }) ->
+    case signature_signers(Msg, Opts) of
+        [Signer] -> hb_util:committer_address(Signer);
+        _ -> undefined
+    end.
 
 finish_hop(C = #{ req := Req }, CId, Units, ok) ->
     hop_allowed(C, CId, Units),
@@ -1132,7 +1279,19 @@ answer_of(C = #{ i := I, l := L, msg := Msg, opts := Opts, proc := ProcID, akey 
                     undefined -> undefined;
                     V -> hb_util:bin(V)
                 end,
-            lib_gas_chain:answered(I, L, key(ProcID), Slot, HopKey, key(Sender), AKey);
+            case lib_gas_chain:answered(I, L, key(ProcID), Slot, HopKey, key(Sender), AKey) of
+                {ok, CId, _Payer} = Found ->
+                    % What the hop's node did not use of what it forwarded
+                    % comes back to whoever paid it here, once per hop.
+                    case lib_gas_chain:refunded(I, L, key(ProcID), Slot, HopKey,
+                            signed_int(<<"gasrefund">>, Msg, Opts), key(Sender)) of
+                        {ok, Units, Account, Clearing} ->
+                            lib_gas_chain:give_back(I, L, CId, Account, Clearing, Units);
+                        none -> ok
+                    end,
+                    Found;
+                Other -> Other
+            end;
         _ -> none
     end.
 
@@ -1183,6 +1342,15 @@ draw(C = #{ i := I, l := L }, CId, Units) ->
                     lib_gas_ledger:add(I, {L, <<"cdrawn">>, CId}, Units),
                     free;
                 false -> over
+            end;
+        #{ <<"clearing">> := true } ->
+            % Held from a clearing account: the hold, and nothing past it.
+            case lib_gas_ledger:take(I, {L, <<"cleft">>, CId}, Units, 0) of
+                true ->
+                    lib_gas_ledger:add(I, {L, <<"cdrawn">>, CId}, Units),
+                    metric(I, inc, gas_chain_units_total, [drawn], Units),
+                    paid;
+                false -> capped
             end;
         Info = #{ <<"payer">> := Display, <<"account">> := Account, <<"reserved">> := Reserved }
                 when is_binary(Account) ->
@@ -1275,13 +1443,29 @@ back(_, _, _, _) -> ended.
 %% A hop that is allowed: one that left for another node is no longer in
 %% flight here; one assigned here is the chain's when its slot is computed.
 hop_allowed(_C, undefined, _Units) -> ok;
-hop_allowed(#{ i := I, l := L, remote := true, location := Loc }, CId, Units) ->
+hop_allowed(C = #{ i := I, l := L, remote := true, location := Loc }, CId, Units) ->
     is_binary(Loc) andalso lib_gas_ledger:add(I, {L, <<"cfwd">>, CId, Loc}, Units),
-    % What this node forwarded to each peer, its float there paying it: owed
-    % by its chains' starters, who paid it here (`/chains' peers).
-    is_binary(Loc) andalso lib_gas_ledger:add(I, {L, <<"fwdpeer">>, Loc}, Units),
+    % What this node forwarded to each peer, and under which key: owed to it
+    % (`/settlement'), paid by its chains' starters here.
+    Signer = null_if(push_signer(C)),
+    Forwarded = is_binary(Loc) andalso Units > 0,
+    Forwarded andalso lib_gas_ledger:add(I, {L, <<"fwdpeer">>, Loc}, Units),
+    Forwarded andalso lib_gas_ledger:add(I, {L, <<"fwdsign">>, Loc, Signer}, Units),
     metric(I, inc, gas_chain_units_total, [forwarded], Units),
-    lib_gas_chain:fly(I, L, CId, -1);
+    % It stays in flight until it lands there or ends for good: the chain
+    % parks, never releases, while the node it went to makes it wait
+    % (`lib_gas_chain:entry_finished/5').
+    Info = lib_gas_ledger:get(I, {L, <<"chain">>, CId}, #{}),
+    case maps:get(depart, C, false) of
+        false -> lib_gas_chain:fly(I, L, CId, -1);
+        Depart ->
+            lib_gas_ledger:put(I, Depart, #{
+                <<"chain">> => CId, <<"at">> => now_ms(), <<"units">> => Units,
+                <<"node">> => null_if(Loc), <<"signer">> => Signer,
+                <<"account">> => maps:get(<<"account">>, Info, null),
+                <<"clearing">> => maps:get(<<"clearing">>, Info, false) == true
+            })
+    end;
 hop_allowed(#{ i := I, l := L, proc := ProcID, akey := AKey }, CId, _Units) ->
     lib_gas_chain:touch(I, L, CId),
     lib_gas_chain:pend(I, L, key(ProcID), AKey, CId).
@@ -1391,9 +1575,9 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
         #{
             <<"payer">> => Name,
             <<"account">> => Account,
-            <<"process">> => key(ProcID),
-            <<"display">> => ProcID,
-            <<"action">> => chain_action(action_of(Msg, Opts)),
+            <<"process">> => element(1, estimate_key(C)),
+            <<"display">> => estimate_name(C),
+            <<"action">> => element(2, estimate_key(C)),
             <<"estimate">> => Estimate,
             <<"limit">> => Left + Drawn,
             <<"reserved">> => Reserved == true,
@@ -1401,6 +1585,9 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
             <<"class">> => Class,
             % A push another node forwarded units with: nothing past them pays.
             <<"capped">> => Root andalso push(C),
+            % And held them from the clearing account of the key that signed
+            % it (`clearing_reserve/5'): its hold is drawn, never its payer.
+            <<"clearing">> => Root andalso maps:get(clearing, C, false) == true,
             % A push whose sender signed no units forwarded (a node that
             % does not, an older build): it may run here on its hold, but
             % nothing it sends may leave this node (`chain_hop/1').
@@ -1422,6 +1609,36 @@ new_chain(C = #{ i := I, l := L, proc := ProcID, msg := Msg, opts := Opts, akey 
     Remote orelse lib_gas_chain:pend(I, L, key(ProcID), AKey, CId),
     Drawn > 0 andalso metric(I, inc, gas_chain_units_total, [drawn], Drawn),
     CId.
+
+%% Twice the estimate; a spawn's, once (`chain_start/1').
+hold_of(#{ class := <<"spawn">> }, Estimate) -> Estimate;
+hold_of(_C, Estimate) -> 2 * Estimate.
+
+%% @doc What a chain's cost is learned under, and estimated by: its process
+%% and `Action'; a spawn, by the module it spawns and `spawn', so the real
+%% cost of a spawn and its first slot is learned across every spawn of that
+%% module, not lost with each new process id (paralith-mono LEDGERS_V3.md
+%% 12.8 c).
+estimate_key(#{ class := <<"spawn">>, proc := ProcID } = C) ->
+    case spawn_module(C) of
+        undefined -> {key(ProcID), <<"spawn">>};
+        Module -> {key(Module), <<"spawn">>}
+    end;
+estimate_key(#{ proc := ProcID, msg := Msg, opts := Opts }) ->
+    {key(ProcID), chain_action(action_of(Msg, Opts))}.
+
+estimate_name(#{ class := <<"spawn">>, proc := ProcID } = C) ->
+    case spawn_module(C) of
+        undefined -> ProcID;
+        Module -> Module
+    end;
+estimate_name(#{ proc := ProcID }) -> ProcID.
+
+spawn_module(#{ msg := Msg, opts := Opts }) ->
+    case hb_maps:get(<<"module">>, Msg, undefined, Opts) of
+        M when is_binary(M), M =/= <<>> -> M;
+        _ -> undefined
+    end.
 
 %% The process, or slot, a push that starts a chain came from; else null.
 origin(true, C = #{ msg := Msg, opts := Opts }, Key) ->
@@ -1495,6 +1712,11 @@ gas_limit(Msg, Opts) ->
 %% @doc What a payer can hold, in PUSD units: its own balance, what the
 %% grants made to it still cover, and its welcome writes (or the writes it
 %% would be given).
+%% What a payer can reserve now: what it can spend, less what its chains
+%% already hold.
+spendable_now(Ctx = #{ i := I, l := L, account := Acc }, Price) ->
+    max(0, spendable(Ctx, Price) - lib_gas_ledger:get(I, {L, <<"held">>, Acc}, 0)).
+
 spendable(Ctx = #{ i := I, l := L, account := Acc, prices := Prices }, Price) ->
     Welcome =
         case lib_gas_ledger:get(I, {L, welcome, Acc}, undefined) of
@@ -1650,6 +1872,14 @@ chains(_Base, Req, Opts) ->
         <<"recent">> => lists:sublist(lists:filter(Filter, lib_gas_chain:recent(I, L)), N),
         <<"by-action">> => rollup(I, L)
     }).
+
+%% @doc What this node owes the nodes it forwards gas to, and what the nodes
+%% that forward gas here have paid in (`lib_gas_chain:settlement/2'). The
+%% desk's settlement sender pays each peer `owed' less what it already sent,
+%% naming the peer's account (`GasSettle') and `owed' (`Cumulative'); at
+%% once for a peer that is `waiting', else on its period.
+settlement(_Base, _Req, Opts) ->
+    json(lib_gas_chain:settlement(instance(Opts), chain_ledger(Opts))).
 
 %% Most chains first.
 -define(INFLIGHT_CACHE_MS, 300000).
@@ -2006,7 +2236,12 @@ price_request(I, Request, Opts) ->
             % Its signer's own commitment authorises it, whatever path it was
             % posted to: that signer pays, as for a write. No single signer,
             % no payer, and the request is refused (`no_payer/1').
-            {class_price(Prices, Class, Target),
+            Price =
+                case Class == <<"root">> andalso lib_gas_chain:root_price(I, Opts) of
+                    N when is_integer(N) -> N;
+                    _ -> class_price(Prices, <<"write">>, Target)
+                end,
+            {Price,
                 Quote0#{ payers => signature_payers(Request, Opts), special => none }};
         {_, #{ class := Class }} when Class == <<"write">>; Class == <<"spawn">> ->
             {0, Quote0#{ special => assignment }};
@@ -2093,11 +2328,56 @@ classify(Request, Opts) when is_map(Request) ->
     case Method == <<"POST">> andalso control(hb_maps:get(<<"path">>, Request, <<"/">>, Opts)) of
         false -> #{ class => Class, target => Target, msg => Msg };
         Replay ->
-            #{ class => <<"write">>, target => <<>>, msg => Request, control => true,
-                replay => Replay }
+            #{ class => control_class(hb_maps:get(<<"path">>, Request, <<"/">>, Opts), Msg, Opts),
+                target => <<>>, msg => Request, control => true, replay => Replay }
     end;
 classify(_, _) ->
     #{ class => <<"read">>, target => <<>>, msg => #{} }.
+
+%% @doc A control's class: `root' for the endorsement of a root operation a
+%% holder authored (`?HOLDER_ROOT_ACTIONS'), its item posted as the request
+%% or its `certificate'; `write' for anything else.
+control_class(Path, Msg, Opts) ->
+    case [string:lowercase(S) || S <- read_segments(Path)] of
+        [<<"~bridge-attestor@1.0">>, <<"root-endorse">> | _] ->
+            Item =
+                case hb_maps:get(<<"certificate">>, Msg, undefined, Opts) of
+                    Cert when is_map(Cert) -> Cert;
+                    _ -> Msg
+                end,
+            case action_of(Item, Opts) of
+                A when is_binary(A) ->
+                    case lists:member(string:lowercase(A), ?HOLDER_ROOT_ACTIONS) of
+                        true -> <<"root">>;
+                        false -> <<"write">>
+                    end;
+                _ -> <<"write">>
+            end;
+        _ -> <<"write">>
+    end.
+
+%% The class a signed write is priced at: the desk's `actions' map names it
+%% by the process and `Action' (a ledger's via-root move: `root'), else the
+%% write's own class. A write priced `root' while no root price is known is
+%% refused for now (503), never undercharged.
+action_priced(C = #{ i := I, prices := Prices, proc := ProcID, msg := Msg, opts := Opts,
+        class := <<"write">> }) ->
+    Actions = maps:get(actions, Prices, #{}),
+    Class =
+        case {maps:get(key(ProcID), Actions, undefined), action_of(Msg, Opts)} of
+            {#{} = ByAction, A} when is_binary(A) -> maps:get(A, ByAction, undefined);
+            _ -> undefined
+        end,
+    case Class of
+        undefined -> C;
+        <<"root">> ->
+            case lib_gas_chain:root_price(I, Opts) of
+                N when is_integer(N) -> C#{ price => N, priced => <<"root">> };
+                undefined -> C#{ price => undefined }
+            end;
+        Other -> C#{ price => class_price(Prices, Other, key(ProcID)), priced => Other }
+    end;
+action_priced(C) -> C.
 
 %% @doc Whether a path is a signed control's (`?CONTROLS'): its first two
 %% segments, without a query, compared without case.
@@ -2742,6 +3022,17 @@ parse_prices(Raw) when is_map(Raw) ->
             maps:from_list(
                 [{key(P), nonneg(V)} || {P, V} <- maps:to_list(as_map(field(<<"processes">>, Raw, #{})))]
             ),
+        % The class each `(process, Action)' is priced at, where it is not
+        % the write's own (`action_priced/1').
+        actions =>
+            maps:from_list(
+                [
+                    {key(P), maps:from_list([{hb_util:bin(A), string:lowercase(hb_util:bin(Cl))}
+                        || {A, Cl} <- maps:to_list(as_map(ByAction))])}
+                ||
+                    {P, ByAction} <- maps:to_list(as_map(field(<<"actions">>, Raw, #{})))
+                ]
+            ),
         welcome =>
             #{
                 writes => nonneg(field(<<"writes">>, W, 0)),
@@ -2934,9 +3225,24 @@ index_desk(I, Desk, Slot, State, Opts) ->
             {Grantee, Gs} <- maps:to_list(Grants)
         ],
     PoolEntries = [{{pooldep, key(T)}, nonneg(N)} || {T, N} <- maps:to_list(Pool)],
+    % What settlements credited each sending key's clearing account (`c',
+    % per token, cumulative), in PUSD units (`clearing_reserve/5').
+    Clearing =
+        [
+            {Acc, lists:sum([nonneg(N) * Den div Num
+                || {T, N} <- maps:to_list(C), {Num, Den} <- [rate_of(Prices, key(T))]])}
+        ||
+            {AccRaw, Rec} <- maps:to_list(Accounts),
+            Acc <- [key(AccRaw)],
+            C <- [as_map(field(<<"c">>, as_map(Rec), #{}))],
+            map_size(C) > 0
+        ],
+    ClearingEntries =
+        [{{clr, Acc}, N} || {Acc, N} <- Clearing] ++
+            [{clearing_accounts, [Acc || {Acc, _} <- Clearing]}],
     lib_gas_ledger:desk_replace(
         I,
-        PricesEntries ++ AccountEntries ++ GrantEntries ++ PoolEntries ++
+        PricesEntries ++ AccountEntries ++ GrantEntries ++ PoolEntries ++ ClearingEntries ++
             [
                 {desk, Desk},
                 {slot, Slot},
@@ -2946,6 +3252,9 @@ index_desk(I, Desk, Slot, State, Opts) ->
     ),
     _ = Prices,
     ok.
+
+rate_of(undefined, _T) -> {1, 1};
+rate_of(Prices, T) -> rate(Prices, T).
 
 parse_grant(Granter, G) ->
     case as_list(G) of
@@ -3356,6 +3665,9 @@ opt_int(undefined) -> 0;
 opt_int(V) -> nonneg(V).
 
 now_ms() -> erlang:system_time(millisecond).
+
+null_if(undefined) -> null;
+null_if(V) -> V.
 day() -> erlang:system_time(second) div 86400.
 hour() -> erlang:system_time(second) div 3600.
 
@@ -4856,6 +5168,16 @@ chain_opts(Extra) ->
     test_opts(maps:merge(
         #{ <<"gas-chain-mode">> => <<"enforce">>, <<"gas-chain-default-writes">> => 1 }, Extra)).
 
+%% A desk account whose clearing account settlements credited `Units'.
+clearing(Opts, Address, Units) -> #{ Address => #{ <<"c">> => #{ token(Opts) => Units } } }.
+
+%% What the pushes a key signed hold, or held, of its clearing account here.
+clr_used(Opts, Wallet) ->
+    lib_gas_ledger:get(instance(Opts), {real, <<"clrused">>, key(address(Wallet))}, 0).
+
+credit(Opts, Wallet) ->
+    lib_gas_ledger:get(instance(Opts), {real, credit, key(address(Wallet)), key(token(Opts))}, 0).
+
 held(Opts, Wallet) -> held(Opts, Wallet, real).
 held(Opts, Wallet, L) -> lib_gas_ledger:get(instance(Opts), {L, <<"held">>, key(address(Wallet))}, 0).
 
@@ -5076,8 +5398,11 @@ chain_cross_node() ->
                 #{ <<"remote">> => true, <<"location">> => <<Loc/binary, "/", Far/binary, "~process@1.0/schedule">> })
         end,
     ?assertMatch({{ok, _}, _}, Leave(1)),
-    % The forward is drawn and the chain is quiet: 50 + 200, 50 back.
+    % The forward is drawn; the hop is in flight until it lands there.
     ?assertEqual(250, spent(Opts, W)),
+    ?assertEqual(50, held(Opts, W)),
+    lib_gas_chain:entry_finished(A, 1, <<"1">>, false, Opts),
+    % Landed, and the chain is quiet: 50 + 200, 50 back.
     ?assertEqual(0, held(Opts, W)),
     #{ <<"recent">> := [Last | _] } = chains_json(Opts),
     ?assertMatch(#{ <<"forwarded">> := #{ Loc := 200 }, <<"drawn">> := 250 }, Last),
@@ -5665,12 +5990,14 @@ chain_idle_in_flight_is_parked_test() ->
     Opts = chain_opts(),
     I = instance(Opts),
     Peer = ar_wallet:new(),
-    set_desk(Opts, deposit(Opts, address(Peer), 1000), #{}),
+    set_desk(Opts, maps:merge(deposit(Opts, address(Peer), 1000), clearing(Opts, address(Peer), 1000)), #{}),
     [X, Y, Z] = [new_id(), new_id(), new_id()],
     Push = #{ <<"from-process">> => new_id(), <<"from-slot">> => <<"1">>,
         <<"from-outbox-key">> => <<"1">>, <<"gas-forward">> => integer_to_binary(3 * ?PRICE) },
     {{ok, _}, Assignment} = c_root(Opts, Peer, X, Push),
-    ?assertEqual(2 * ?PRICE, held(Opts, Peer)),
+    % Held from the sending key's clearing account, never its balance here.
+    ?assertEqual(3 * ?PRICE, clr_used(Opts, Peer)),
+    ?assertEqual(0, held(Opts, Peer)),
     [CId] = lib_gas_ledger:select(I, [{{{real, <<"chain">>, '$1'}, '_'}, [], ['$1']}]),
     Sweep = fun() ->
         lib_gas_ledger:cache_delete(I, chain_sweep),
@@ -5688,11 +6015,13 @@ chain_idle_in_flight_is_parked_test() ->
     {{ok, _}, HopY} = c_hop(Opts, X, 1, <<"1">>, Y, #{}, #{}),
     c_compute(Opts, Y, 1, HopY, 1),
     {{ok, _}, HopZ} = c_hop(Opts, Y, 1, <<"1">>, Z, #{}, #{}),
-    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
-    % What was forwarded is spent: nothing past it pays, parked or not.
+    ?assertEqual(0, spent(Opts, Peer)),
+    % What was forwarded is spent: past it only the sender's backers pay
+    % (Z has none), parked or not.
     c_compute(Opts, Z, 1, HopZ, 1),
     ?assertMatch({{error, #{ <<"gas">> := <<"exhausted">> }}, _}, c_hop(Opts, Z, 1, <<"1">>, X, #{}, #{})),
-    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    ?assertEqual(0, spent(Opts, Peer)),
+    ?assertEqual(3 * ?PRICE, clr_used(Opts, Peer)),
     lib_gas_chain:entry_done(Z, 1, Opts),
     #{ <<"recent">> := [Last | _] } = chains_json(Opts),
     ?assertMatch(#{ <<"chain">> := CId, <<"drawn">> := 150, <<"released">> := <<"quiet">> }, Last),
@@ -5974,42 +6303,65 @@ chain_departure_draws_signed_units_test() ->
     ?assertMatch(#{ <<"peers">> := #{ <<"forwarded">> := #{ Loc := 170 } } }, chains_json(Opts)).
 
 %% @doc The node a push reaches holds exactly the units its sender signed
-%% into it, billed to the sender's float here, and nothing past them: no
-%% overrun, no grants, a terminal 402 when they are spent. A push whose units
-%% no signature commits holds one estimate, capped the same way; one that
-%% forwards less than the write costs here does not run.
+%% into it, from the clearing account it keeps for the key that signed it,
+%% never from that key's balance here (paralith-mono LEDGERS_V3.md 12.3):
+%% past them the grants made to the sending process pay, then a terminal
+%% 402. Short of room the push waits for a settlement (402
+%% `awaiting-settlement', retryable), and lands once one is credited. A push
+%% whose units no signature commits holds one estimate, billed to its signer
+%% as before; one that forwards less than the write costs here does not run.
 chain_push_runs_on_forwarded_units_test() ->
     Opts = chain_opts(),
     Peer = ar_wallet:new(),
     Fan = ar_wallet:new(),
     [X, Y] = [new_id(), new_id()],
-    set_desk(Opts,
-        maps:merge(deposit(Opts, address(Peer), 10000),
-            #{ address(Fan) => #{ <<"d">> => #{ token(Opts) => 1000 }, <<"g">> => #{ X => [1000, 0, null, 1] } } }),
-        #{}),
+    Desk =
+        fun(Clearing) ->
+            set_desk(Opts,
+                maps:merge(
+                    #{ address(Peer) => #{ <<"d">> => #{ token(Opts) => 10000 },
+                        <<"c">> => #{ token(Opts) => Clearing } } },
+                    #{ address(Fan) => #{ <<"d">> => #{ token(Opts) => 1000 },
+                        <<"g">> => #{ X => [1000, 0, null, 1] } } }),
+                #{})
+        end,
+    Desk(100),
     Push = fun(Tags) -> maps:merge(#{ <<"from-process">> => new_id(), <<"from-slot">> => <<"1">>,
         <<"from-outbox-key">> => <<"1">> }, Tags) end,
-    {{ok, _}, Root} = c_root(Opts, Peer, X, Push(#{ <<"gas-forward">> => <<"120">>, <<"gas-limit">> => <<"5000">> })),
-    ?assertEqual(120 - ?PRICE, held(Opts, Peer)),
+    First = Push(#{ <<"gas-forward">> => <<"120">>, <<"gas-limit">> => <<"5000">> }),
+    % 100 credited by settlements, 120 forwarded: it waits, never refused.
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"awaiting-settlement">>,
+        <<"retry-after">> := <<"15">>, <<"room">> := 100, <<"needed">> := 120 }}, _},
+        c_root(Opts, Peer, X, First)),
+    ?assertEqual(0, clr_used(Opts, Peer)),
+    % A settlement lands: the same push is admitted.
+    Desk(1000),
+    {{ok, _}, Root} = c_root(Opts, Peer, X, First),
+    ?assertEqual(120, clr_used(Opts, Peer)),
+    ?assertEqual(0, held(Opts, Peer)),
     c_compute(Opts, X, 1, Root, 1),
     {{ok, _}, H1} = c_hop(Opts, X, 1, <<"1">>, X, #{}, #{}),
     c_compute(Opts, X, 2, H1, 1),
-    % 20 left: X's backer is not asked, nor the sender's float.
-    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
-        c_hop(Opts, X, 2, <<"1">>, X, #{}, #{})),
-    ?assertEqual(2 * ?PRICE, spent(Opts, Peer)),
-    ?assertEqual(0, spent(Opts, Fan)),
-    lib_gas_chain:entry_done(X, 2, Opts),
-    ?assertEqual(0, held(Opts, Peer)),
+    % 20 left: X's backer pays, never the sender's balance here.
+    {{ok, _}, H2} = c_hop(Opts, X, 2, <<"1">>, X, #{}, #{}),
+    ?assertEqual(?PRICE, spent(Opts, Fan)),
+    c_compute(Opts, X, 3, H2, 1),
+    ?assertEqual(0, spent(Opts, Peer)),
+    ?assertEqual(120, clr_used(Opts, Peer)),
+    lib_gas_chain:entry_done(X, 3, Opts),
     Sender = key(address(Peer)),
     ?assertMatch(#{ <<"peers">> := #{ <<"received">> := #{ Sender := 120 } } }, chains_json(Opts)),
-    % Units no signature commits are no units: one estimate (one write here).
+    {ok, #{ <<"body">> := Settle }} = settlement(#{}, #{}, Opts),
+    ?assertMatch(#{ <<"clearing">> := [#{ <<"account">> := Sender, <<"credited">> := 1000,
+        <<"used">> := 120, <<"received">> := 120, <<"room">> := 880 }] }, hb_json:decode(Settle)),
+    % Units no signature commits are no units: one estimate (one write
+    % here), billed to the signer as before.
     Unsigned = hb_message:commit(Push(#{ <<"target">> => Y, <<"action">> => <<"Go">>, <<"n">> => new_id() }),
         #{ <<"priv-wallet">> => Peer }, <<"ans104@1.0">>),
     ?assertMatch({ok, _}, hook(<<"http">>, Unsigned#{ <<"gas-forward">> => <<"9000">> }, Y,
         #{ <<"priv">> => #{ <<"hook-caller">> => <<"kernel">> } }, Opts)),
     ?assertEqual(0, held(Opts, Peer)),
-    ?assertEqual(3 * ?PRICE, spent(Opts, Peer)),
+    ?assertEqual(?PRICE, spent(Opts, Peer)),
     % Less than the write costs here: refused, for good.
     ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
         c_root(Opts, Peer, new_id(), Push(#{ <<"gas-forward">> => <<"10">> }))).
@@ -6039,7 +6391,7 @@ chain_answer_goes_home_test() ->
                 #{})
         end,
     HomeDesk(1000),
-    set_desk(Far, deposit(Far, address(HomeKey), 10000), #{}),
+    set_desk(Far, maps:merge(deposit(Far, address(HomeKey), 10000), clearing(Far, address(HomeKey), 10000)), #{}),
     [Market, Token, Recipient] = [new_id(), new_id(), new_id()],
     [LocHome, LocFar] = [<<"https://home.test:8443">>, <<"https://far.test:8443">>],
     [lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS) || {I, Loc} <- [{HI, LocFar}, {FI, LocHome}]],
@@ -6056,16 +6408,19 @@ chain_answer_goes_home_test() ->
                 <<"from-slot">> => Slot }, Token, At(LocFar, Token), Home),
             ?assertMatch(#{ <<"gas-forward">> := <<"100">> }, Transfer),
             {{ok, _}, _} = c_hop(Home, Market, Slot, <<"1">>, Token, Transfer, Leave(LocFar, Token)),
+            % It lands there: no longer in flight here.
+            lib_gas_chain:entry_finished(Market, Slot, <<"1">>, false, Home),
             ?assertEqual(Before + 3 * ?PRICE, spent(Home, Payer))
         end,
     Send(W, 1),
-    % Far: the push holds the 100 forwarded, billed to home's float here.
+    % Far: the push holds the 100 forwarded, from home's clearing account.
     Push = #{ <<"action">> => <<"Transfer">>, <<"from-process">> => Market, <<"from-slot">> => <<"1">>,
         <<"from-outbox-key">> => <<"1">>, <<"gas-forward">> => <<"100">> },
     {{ok, _}, Pushed} = c_root(Far, HomeKey, Token, Push),
     c_compute(Far, Token, 1, Pushed, 2),
     {{ok, _}, _} = c_hop(Far, Token, 1, <<"1">>, Recipient, #{ <<"action">> => <<"Credit-Notice">> }, #{}),
-    ?assertEqual(2 * ?PRICE, spent(Far, HomeKey)),
+    ?assertEqual(0, spent(Far, HomeKey)),
+    ?assertEqual(2 * ?PRICE, clr_used(Far, HomeKey)),
     % The Debit-Notice back to the market: a forward to home would be 20
     % writes, with nothing of the 100 left. It leaves with none, naming the
     % slot it answers; nothing the process wrote under that name survives.
@@ -6081,7 +6436,7 @@ chain_answer_goes_home_test() ->
     % the market is a push like any other, on what is left of the forward.
     ?assertEqual(Answer, Again),
     ?assertMatch(#{ <<"gas-forward">> := <<"1000">> } = M when not is_map_key(<<"gas-origin">>, M), Other),
-    ?assertEqual(2 * ?PRICE, spent(Far, HomeKey)),
+    ?assertEqual(0, spent(Far, HomeKey)),
     % Home: the answer, signed by the far node, is a hop of the chain that
     % sent the Transfer (released since): its payer pays, not the far float.
     Back = Answer#{ <<"from-slot">> => <<"1">>, <<"from-outbox-key">> => <<"2">> },
@@ -6142,12 +6497,12 @@ chain_answer_goes_home_test() ->
 %% outbox key is claimed by its slot, as before.
 chain_answers_per_hop_test() ->
     Home = chain_opts(),
-    Far = chain_opts(#{ <<"gas-chain-default-writes">> => 20 }),
+    Far = chain_opts(#{ <<"gas-chain-default-writes">> => 20, <<"gas-chain-refund">> => true }),
     [HI, FI] = [instance(Home), instance(Far)],
     [HomeKey, FarKey] = [maps:get(<<"priv-wallet">>, O) || O <- [Home, Far]],
     W = ar_wallet:new(),
     set_desk(Home, maps:merge(deposit(Home, address(W), 5000), deposit(Home, address(FarKey), 10000)), #{}),
-    set_desk(Far, deposit(Far, address(HomeKey), 10000), #{}),
+    set_desk(Far, clearing(Far, address(HomeKey), 10000), #{}),
     [Vault, Token, Other] = [new_id(), new_id(), new_id()],
     [LocHome, LocFar] = [<<"https://home.test:8443">>, <<"https://far.test:8443">>],
     [lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS) || {I, Loc} <- [{HI, LocFar}, {FI, LocHome}]],
@@ -6173,22 +6528,35 @@ chain_answers_per_hop_test() ->
                 c_compute(Far, Token, N, Pushed, 1),
                 Answer = lib_gas_chain:stamp(#{ <<"action">> => <<"Debit-Notice">>, <<"from-process">> => Token,
                     <<"from-slot">> => N, <<"from-outbox-key">> => <<"1">> }, Vault, At(LocHome, Vault), Far),
+                % The answer is all that is left in flight of the push's
+                % chain: it returns what the push did not use (100 - 50).
                 ?assertMatch(#{ <<"gas-forward">> := <<"0">>, <<"gas-origin">> := <<"1">>,
-                    <<"gas-origin-key">> := K }, Answer),
+                    <<"gas-origin-key">> := K, <<"gas-refund">> := <<"50">> }, Answer),
+                ?assertEqual(Answer, lib_gas_chain:stamp(#{ <<"action">> => <<"Debit-Notice">>,
+                    <<"from-process">> => Token, <<"from-slot">> => N, <<"from-outbox-key">> => <<"1">> },
+                    Vault, At(LocHome, Vault), Far)),
                 {{ok, _}, _} = c_hop(Far, Token, N, <<"1">>, Vault, Answer, Leave(LocHome, Vault)),
                 Answer#{ <<"from-slot">> => integer_to_binary(N) }
             end
         ||
             {N, K} <- lists:zip([1, 2, 3], Keys)
         ],
-    % Home: all three come home, each paid by the payout's chain.
+    ?assertEqual(3 * ?PRICE, clr_used(Far, HomeKey)),
+    % Home: all three come home, each paid by the payout's chain, and what
+    % each returned is the payer's again, once per hop.
     [?assertMatch({{ok, _}, _}, c_root(Home, FarKey, Vault, A)) || A <- Answers],
     ?assertEqual(?PRICE + 3 * 2 * ?PRICE + 3 * ?PRICE, spent(Home, W)),
+    ?assertEqual(3 * ?PRICE, credit(Home, W)),
     ?assertEqual(0, spent(Home, FarKey)),
+    {ok, #{ <<"body">> := Owed }} = settlement(#{}, #{}, Home),
+    FarSigner = address(HomeKey),
+    ?assertMatch(#{ <<"owed">> := [#{ <<"node">> := LocFar, <<"account">> := FarSigner,
+        <<"forwarded">> := 300, <<"refunded">> := 150, <<"owed">> := 150 }] }, hb_json:decode(Owed)),
     [First | _] = Answers,
     % A second answer to a hop already answered: refused for good.
     ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"exhausted">> }}, _},
         c_root(Home, FarKey, Vault, First)),
+    ?assertEqual(3 * ?PRICE, credit(Home, W)),
     % A hop that never was, or that went to another process: not held here.
     ?assertMatch({{error, #{ <<"status">> := 503 }}, _},
         c_root(Home, FarKey, Vault, First#{ <<"gas-origin-key">> => <<"9">> })),
@@ -6203,6 +6571,236 @@ chain_answers_per_hop_test() ->
     ?assertMatch({{ok, _}, _}, c_root(Home, FarKey, Vault, Old)),
     ?assertMatch({{error, #{ <<"status">> := 402 }}, _}, c_root(Home, FarKey, Vault, Old)),
     ?assertEqual(0, spent(Home, FarKey)).
+
+%% @doc The worked example of paralith-mono LEDGERS_V3.md section 13: Alice's
+%% Transfer on L1 (node P) pushes to L2 (node R), which credits Casino (node
+%% U) and answers L1. Write price 50 everywhere; U quotes 100 for Casino, R
+%% 150 for L2 (its slot and the onward forward), P holds 500 for L1. Alice
+%% pays 250, all at home; P keeps 100, R 50 and U 100, and no node's own
+%% balance pays any of it. R's clearing account for P is empty at first: the
+%% push waits (402 `awaiting-settlement'), P's view says so, and it lands
+%% once P's settlement is credited.
+ledgers_v3_worked_example_test_() ->
+    {timeout, 120, fun ledgers_v3_worked_example/0}.
+ledgers_v3_worked_example() ->
+    [P, R, U] = [chain_opts(#{ <<"gas-chain-default-writes">> => 20 }) || _ <- [1, 2, 3]],
+    [PI, RI, UI] = [instance(O) || O <- [P, R, U]],
+    [PKey, RKey, _] = [maps:get(<<"priv-wallet">>, O) || O <- [P, R, U]],
+    Alice = ar_wallet:new(),
+    [L1, L2, Casino, Vault] = [new_id(), new_id(), new_id(), new_id()],
+    [LocP, LocR, LocU] = [<<"https://p.test:8443">>, <<"https://r.test:8443">>, <<"https://u.test:8443">>],
+    At = fun(Loc, Proc) -> <<Loc/binary, "/", Proc/binary, "~process@1.0/schedule">> end,
+    Leave = fun(Loc, Proc) -> #{ <<"remote">> => true, <<"location">> => At(Loc, Proc) } end,
+    [lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS)
+        || {I, Loc} <- [{PI, LocR}, {RI, LocU}, {RI, LocP}]],
+    lib_gas_ledger:cache_put(PI, {peer_est, LocR, key(L2), <<"Transfer">>}, 150, ?PEER_MS),
+    lib_gas_ledger:cache_put(RI, {peer_est, LocU, key(Casino), <<"Credit-Notice">>}, 100, ?PEER_MS),
+    lib_gas_chain:update_estimate(PI, real, key(L1), <<"Transfer">>, new_id(), 250, []),
+    set_desk(P, deposit(P, address(Alice), 1000), #{}),
+    set_desk(R, #{}, #{}),
+    set_desk(U, clearing(U, address(RKey), 100), #{}),
+    % P: h0, Alice's signed Transfer, holds 500 and pays 50.
+    {{ok, _}, H0} = c_root(P, Alice, L1, #{ <<"action">> => <<"Transfer">> }),
+    ?assertEqual(450, held(P, Alice)),
+    c_compute(P, L1, 1, H0, 1),
+    % h1 leaves for R carrying 150, drawn from Alice's hold: owed to R.
+    H1 = lib_gas_chain:stamp(#{ <<"action">> => <<"Transfer">>, <<"from-process">> => L1,
+        <<"from-slot">> => 1, <<"from-outbox-key">> => <<"1">> }, L2, At(LocR, L2), P),
+    ?assertMatch(#{ <<"gas-forward">> := <<"150">> }, H1),
+    {{ok, _}, _} = c_hop(P, L1, 1, <<"1">>, L2, H1, Leave(LocR, L2)),
+    ?assertEqual(200, spent(P, Alice)),
+    % R: nothing settled yet, so h1 waits; P's view says it is waiting.
+    Push = maps:merge(H1, #{ <<"from-slot">> => <<"1">> }),
+    ?assertMatch({{error, #{ <<"status">> := 402, <<"gas">> := <<"awaiting-settlement">> }}, _},
+        c_root(R, PKey, L2, Push)),
+    lib_gas_chain:awaiting(At(LocR, L2), P),
+    PSigner = address(PKey),
+    ?assertMatch(#{ <<"owed">> := [#{ <<"node">> := LocR, <<"account">> := PSigner,
+        <<"forwarded">> := 150, <<"owed">> := 150, <<"waiting">> := true }] }, settlement_json(P)),
+    % P's settlement (GasSettle=P's key, Cumulative=150) is credited at R.
+    set_desk(R, clearing(R, PSigner, 150), #{}),
+    {{ok, _}, Pushed} = c_root(R, PKey, L2, Push),
+    ?assertEqual(150, clr_used(R, PKey)),
+    % R: the L2 slot (50) sends h2 to Casino on U (100) and answers L1.
+    c_compute(R, L2, 1, Pushed, 2),
+    H2 = lib_gas_chain:stamp(#{ <<"action">> => <<"Credit-Notice">>, <<"from-process">> => L2,
+        <<"from-slot">> => 1, <<"from-outbox-key">> => <<"1">> }, Casino, At(LocU, Casino), R),
+    ?assertMatch(#{ <<"gas-forward">> := <<"100">> }, H2),
+    {{ok, _}, _} = c_hop(R, L2, 1, <<"1">>, Casino, H2, Leave(LocU, Casino)),
+    lib_gas_chain:entry_finished(L2, 1, <<"1">>, false, R),
+    Ans = lib_gas_chain:stamp(#{ <<"action">> => <<"Peer-Mark">>, <<"from-process">> => L2,
+        <<"from-slot">> => 1, <<"from-outbox-key">> => <<"2">> }, L1, At(LocP, L1), R),
+    % The hold is spent (50 + 100): nothing to return.
+    ?assertEqual(#{ <<"action">> => <<"Peer-Mark">>, <<"from-process">> => L2, <<"from-slot">> => 1,
+        <<"from-outbox-key">> => <<"2">>, <<"gas-forward">> => <<"0">>, <<"gas-origin">> => <<"1">>,
+        <<"gas-origin-key">> => <<"1">> }, Ans),
+    {{ok, _}, _} = c_hop(R, L2, 1, <<"2">>, L1, Ans, Leave(LocP, L1)),
+    % U: h2 holds 100 from R's clearing account: Casino's slot and its hop.
+    {{ok, _}, H2In} = c_root(U, RKey, Casino, maps:merge(H2, #{ <<"from-slot">> => <<"1">> })),
+    c_compute(U, Casino, 1, H2In, 1),
+    {{ok, _}, Last} = c_hop(U, Casino, 1, <<"1">>, Vault, #{}, #{}),
+    c_compute(U, Vault, 1, Last, 0),
+    % P: the answer is a hop of Alice's chain (50); h1 landed; quiet.
+    {{ok, _}, Back} = c_root(P, RKey, L1, Ans#{ <<"from-slot">> => <<"1">> }),
+    c_compute(P, L1, 2, Back, 0),
+    lib_gas_chain:entry_finished(L1, 1, <<"1">>, false, P),
+    lib_gas_chain:entry_finished(L2, 1, <<"2">>, false, R),
+    ?assertEqual(250, spent(P, Alice)),
+    ?assertEqual(0, held(P, Alice)),
+    % Who keeps what: P 250 - 150 owed; R 150 - 100 owed; U 100.
+    RSigner = address(RKey),
+    ?assertMatch(#{ <<"owed">> := [#{ <<"owed">> := 150 }] }, settlement_json(P)),
+    ?assertMatch(#{ <<"owed">> := [#{ <<"node">> := LocU, <<"account">> := RSigner, <<"owed">> := 100 }],
+        <<"clearing">> := [#{ <<"credited">> := 150, <<"used">> := 150, <<"room">> := 0 }] },
+        settlement_json(R)),
+    ?assertMatch(#{ <<"clearing">> := [#{ <<"credited">> := 100, <<"used">> := 100, <<"room">> := 0 }] },
+        settlement_json(U)),
+    % No node's own balance paid: no key of P, R or U spent anything.
+    [?assertEqual(0, spent(O, K)) || O <- [P, R, U], K <- [PKey, RKey]].
+
+settlement_json(Opts) ->
+    {ok, #{ <<"body">> := Body }} = settlement(#{}, #{}, Opts),
+    hb_json:decode(Body).
+
+%% @doc A hop that leaves draws its units once per entry, across a restart
+%% that empties the hook's memory, and stays in flight until it lands or ends
+%% (paralith-mono LEDGERS_V3.md 12.8 a6). Ended for good there (any status
+%% but 200, 409 or a retryable one), what it forwarded goes back to the
+%% chain's payer and is owed to nobody, and its +1 is closed once.
+departure_once_and_closed_once_test() ->
+    Opts = chain_opts(),
+    I = instance(Opts),
+    W = ar_wallet:new(),
+    set_desk(Opts, deposit(Opts, address(W), 1000), #{}),
+    [A, Far] = [new_id(), new_id()],
+    Loc = <<"https://peer.test:8443">>,
+    lib_gas_ledger:cache_put(I, {peer, Loc}, payable, ?PEER_MS),
+    {{ok, _}, Root} = c_root(Opts, W, A, #{ <<"gas-limit">> => <<"600">> }),
+    c_compute(Opts, A, 1, Root, 1),
+    Leave = fun() ->
+        c_hop(Opts, A, 1, <<"1">>, Far, #{ <<"gas-forward">> => <<"200">> },
+            #{ <<"remote">> => true, <<"location">> => <<Loc/binary, "/", Far/binary, "~process@1.0/schedule">> })
+    end,
+    {{ok, _}, _} = Leave(),
+    ?assertEqual(250, spent(Opts, W)),
+    [CId] = lib_gas_ledger:select(I, [{{{real, <<"chain">>, '$1'}, '_'}, [], ['$1']}]),
+    ?assertEqual(1, lib_gas_ledger:get(I, {real, <<"cfly">>, CId}, 0)),
+    % The node restarts: the hook remembers nothing; the entry is signed
+    % again and posted again. Nothing more is drawn.
+    lib_gas_ledger:cache_delete(I, {conce, real, key(Far), {origin, key(A), 1, <<"1">>}}),
+    {{ok, _}, _} = Leave(),
+    ?assertEqual(250, spent(Opts, W)),
+    ?assertEqual(1, lib_gas_ledger:get(I, {real, <<"cfly">>, CId}, 0)),
+    ?assertMatch(#{ <<"owed">> := [#{ <<"forwarded">> := 200 }] }, settlement_json(Opts)),
+    % Ended for good there (a 403): the 200 is the payer's again and owed to
+    % nobody; the chain is quiet and released.
+    lib_gas_chain:entry_finished(A, 1, <<"1">>, true, Opts),
+    ?assertEqual(200, credit(Opts, W)),
+    ?assertEqual(0, held(Opts, W)),
+    ?assertMatch(#{ <<"owed">> := [#{ <<"forwarded">> := 0, <<"owed">> := 0 }] }, settlement_json(Opts)),
+    ?assertEqual(undefined, lib_gas_ledger:get(I, {real, <<"chain">>, CId}, undefined)),
+    % Finished again: closed once.
+    lib_gas_chain:entry_finished(A, 1, <<"1">>, true, Opts),
+    ?assertEqual(200, credit(Opts, W)).
+
+%% @doc A spawn is estimated by its module: the first spawn of a module holds
+%% two spawn prices, and once one is measured each holds what spawns of the
+%% module cost, so a wallet holding two spawn prices spawns twice in a row
+%% (paralith-mono LEDGERS_V3.md 12.8 c). `/balance' without a target says
+%% what is held and what is spendable; a refusal names both and the amount
+%% needed.
+spawn_estimate_and_spendable_test() ->
+    Opts = chain_opts(),
+    SP = 1000,
+    Prices = #{ <<"classes">> => #{ <<"write">> => ?PRICE, <<"spawn">> => SP },
+        <<"welcome">> => #{ <<"writes">> => 0 } },
+    [W, W2] = [ar_wallet:new(), ar_wallet:new()],
+    set_desk(Opts, maps:merge(deposit(Opts, address(W), 2 * SP), deposit(Opts, address(W2), 2 * SP)),
+        #{}, Prices),
+    Module = new_id(),
+    Spawn = fun(Wallet) ->
+        P = new_id(),
+        {Res, A} = c_root(Opts, Wallet, P, #{ <<"type">> => <<"Process">>, <<"module">> => Module }),
+        {Res, P, A}
+    end,
+    {{ok, _}, P1, A1} = Spawn(W),
+    ?assertEqual(SP, spent(Opts, W)),
+    ?assertEqual(SP, held(Opts, W)),
+    ?assertEqual(#{ <<"balance">> => SP, <<"held">> => SP, <<"spendable">> => 0 }, balance_json(Opts, W)),
+    {{error, Refused}, _, _} = Spawn(W),
+    ?assertMatch(#{ <<"status">> := 402, <<"spendable">> := 0, <<"held">> := SP,
+        <<"needed">> := 2000 }, Refused),
+    % Slot 0 runs with nothing more to pay: the module's spawns cost one price.
+    c_compute(Opts, P1, 0, A1, 0),
+    ?assertEqual(0, held(Opts, W)),
+    {{ok, _}, _, _} = Spawn(W),
+    % Measured: two spawns in a row on two spawn prices.
+    {{ok, _}, _, _} = Spawn(W2),
+    {{ok, _}, _, _} = Spawn(W2),
+    ?assertEqual(2 * SP, spent(Opts, W2)).
+
+balance_json(Opts, Wallet) ->
+    {ok, #{ <<"body">> := Body }} =
+        balance(#{}, #{ <<"request">> => write_req(Wallet, new_id()) }, Opts),
+    hb_json:decode(Body).
+
+%% @doc The `root' class: this node's carrier fee at AR/USD plus a margin,
+%% in PUSD units, rounded up (paralith-mono LEDGERS_V3.md section 14: 34M
+%% winston at $10/AR is 340 units, 408 with 20%). A desk can price a
+%% `(process, Action)' at another class (a ledger's via-root move at
+%% `root'); with no root price known such a write is refused for now (503),
+%% never undercharged. The endorsement of a root operation a holder authored
+%% is a `root' control; any other root operation's is a write.
+root_class_test() ->
+    ?assertEqual(340, lib_gas_chain:root_units(34000000, 10000000, 0)),
+    ?assertEqual(408, lib_gas_chain:root_units(34000000, 10000000, 2000)),
+    ?assertEqual(1, lib_gas_chain:root_units(1, 1, 0)),
+    Opts = chain_opts(#{ <<"gas-root-usd-source">> => <<"http://127.0.0.1:1/none">>,
+        <<"gateway">> => <<"http://127.0.0.1:1">> }),
+    I = instance(Opts),
+    W = ar_wallet:new(),
+    Ledger = new_id(),
+    Actions = #{ <<"actions">> => #{ Ledger => #{ <<"Move-Via-Root">> => <<"root">> } } },
+    set_desk(Opts, deposit(Opts, address(W), 10000), #{}, Actions),
+    ?assertMatch({{error, #{ <<"status">> := 503 }}, _},
+        c_root(Opts, W, Ledger, #{ <<"action">> => <<"Move-Via-Root">> })),
+    ?assertEqual(0, spent(Opts, W)),
+    % The desk states a root price: it is used until a live one is known.
+    set_desk(Opts, deposit(Opts, address(W), 10000), #{},
+        Actions#{ <<"classes">> => #{ <<"write">> => ?PRICE, <<"root">> => 408 } }),
+    {{ok, _}, _} = c_root(Opts, W, Ledger, #{ <<"action">> => <<"Move-Via-Root">> }),
+    ?assertEqual(408, spent(Opts, W)),
+    {{ok, _}, _} = c_root(Opts, W, Ledger, #{ <<"action">> => <<"Transfer">> }),
+    ?assertEqual(408 + ?PRICE, spent(Opts, W)),
+    lib_gas_ledger:cache_put(I, root_price, 500, 60000),
+    ?assertEqual(500, lib_gas_chain:root_price(I, Opts)),
+    Endorse = fun(Action) ->
+        classify(#{ <<"method">> => <<"POST">>, <<"path">> => <<"/~bridge-attestor@1.0/root-endorse">>,
+            <<"action">> => Action }, Opts)
+    end,
+    ?assertMatch(#{ class := <<"root">>, control := true }, Endorse(<<"Ledger-Enter">>)),
+    ?assertMatch(#{ class := <<"root">> }, Endorse(<<"Transfer">>)),
+    ?assertMatch(#{ class := <<"write">> }, Endorse(<<"Bridge-Mint">>)).
+
+%% @doc The hook's once check reads the scheduler's own dedup index: an
+%% outbox entry is indexed under the ID its admission computes, so the same
+%% entry signed again is found already assigned and not charged again
+%% (paralith-mono LEDGERS_V3.md 12.8 a2). The ID is the one
+%% `dev_scheduler_admission:ids/2' computes for the same entry
+%% (`admission_id_is_the_entry_not_the_signature_test' there).
+already_assigned_by_admission_id_test() ->
+    ?assertEqual(<<"4Z4WfN_7Dr9_FxwGeU5WK58YTkmybqgwDO1YqkAOpeg">>,
+        lib_gas_chain:admission_id(<<"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>, 7, <<"2">>)),
+    Opts = chain_opts(),
+    [P, From] = [new_id(), new_id()],
+    Msg = #{ <<"from-process">> => From, <<"from-slot">> => <<"3">>, <<"from-outbox-key">> => <<"1">> },
+    ?assertNot(already_assigned(P, Msg, Opts)),
+    Store = hb_opts:get(store, no_store, Opts),
+    ok = hb_store:write(Store,
+        #{ hb_path:to_binary([<<"~scheduler@1.0">>, <<"message-slots">>, P,
+            lib_gas_chain:admission_id(From, 3, <<"1">>)]) => <<"5">> },
+        Opts#{ <<"store-failure">> => throw }),
+    ?assert(already_assigned(P, Msg, Opts)).
 
 %% @doc A sweep visits each kind of row a batch at a time, from where it last
 %% stopped, and runs again at the next tick until it has seen them all, so it

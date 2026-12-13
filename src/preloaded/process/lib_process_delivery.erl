@@ -1098,12 +1098,10 @@ terminal_all(Target, Reason, State = #{ queues := Queues }) ->
 %% few targets that ever sent an entry back have.
 finish(Slot, Key, Receipt, State = #{ entries := Entries, owed := Owed }) ->
     {#{ target := Target }, Rest} = maps:take({Slot, Key}, Entries),
-    % An entry finished without an assignment leaves its gas chain.
-    case Receipt of
-        #{ <<"status">> := <<"terminal">> } ->
-            lib_gas_chain:entry_done(maps:get(proc_id, State), Slot, maps:get(opts, State));
-        _ -> ok
-    end,
+    % An entry that left for another node closes its gas chain's +1 once it
+    % lands or ends; one finished without an assignment leaves its chain.
+    lib_gas_chain:entry_finished(maps:get(proc_id, State), Slot, Key,
+        maps:get(<<"status">>, Receipt, undefined) == <<"terminal">>, maps:get(opts, State)),
     State2 =
         case maps:get(Target, Owed) of
             1 ->
@@ -1546,11 +1544,15 @@ remote_path(Target, _Type, RedirectPath)
     <<"/", ProcID/binary, "/schedule">>;
 remote_path(_Target, _Type, RedirectPath) -> RedirectPath.
 
-%% @doc What a scheduler's answer to a POST means for the entry. Only an
-%% answer that proves the message was assigned (with its integer slot), or
-%% that this node's own scheduler (`local') refuses these exact bytes for
-%% good, finishes it. A 307 or 422 asks for it to be signed again. Anything
-%% else is retried.
+%% @doc What a scheduler's answer to a POST means for the entry
+%% (paralith-mono LEDGERS_V3.md 12.8 a3). Done: a 200 or 409 carrying the
+%% integer slot it was assigned. Signed again: a 307 or 422. Retried: 503
+%% and 429 (after their `retry-after'), 408, 425, 502, 504, a transport
+%% error, and a 402 that is not the end of the entry's gas chain; a 402
+%% `awaiting-settlement' is retried once the sending node settles
+%% (`awaiting'). Terminal, its gas chain's +1 closed: every other status.
+%% This node's own scheduler (`local') is the exception for 404, which it
+%% answers while a message it is to schedule is still loading.
 classify({ok, Res}, Where, Opts) when is_map(Res) ->
     by_status(status(Res, 200, Opts), Where, Res, Opts);
 classify({error, Res}, Where, Opts) when is_map(Res) ->
@@ -1570,26 +1572,35 @@ by_status(422, _Where, _Res, _Opts) -> downgrade;
 by_status(402, _Where, Res, Opts) ->
     case hb_ao:get(<<"gas">>, Res, undefined, Opts) of
         G when G == <<"exhausted">>; G == <<"unpayable">> -> {terminal, 402};
+        <<"awaiting-settlement">> ->
+            case told(Res, Opts) of
+                {retry, Ms} -> {awaiting, Ms};
+                retry -> {awaiting, undefined}
+            end;
         _ -> retry
     end;
-by_status(S, local, _Res, _Opts) when S == 400; S == 413 -> {terminal, S};
-% A target its node retired (`process-compute-deny'): it is assigned nothing,
-% ever. Retried, every entry to it stayed in flight, and so did the chain
-% that sent it: ~400k parked chains a day on each Paralith game shard, whose
-% Market.Cancel went to the dead companion market (2026-12-10).
-by_status(410, _Where, Res, Opts) ->
-    case hb_ao:get(<<"body">>, Res, undefined, Opts) of
-        <<"retired">> -> {terminal, 410};
-        _ -> retry
-    end;
-by_status(503, _Where, Res, Opts) ->
+by_status(S, _Where, Res, Opts) when S == 503; S == 429 ->
     % A verifying door names when the entry is worth posting again
     % (`dev_scheduler_follower:retry_after/3').
+    told(Res, Opts);
+by_status(S, _Where, _Res, _Opts) when S == 408; S == 425; S == 502; S == 504 -> retry;
+by_status(404, local, _Res, _Opts) -> retry;
+% A target its node retired (`process-compute-deny', 410), a sender no
+% policy admits (403), a message the node cannot read or will not take:
+% assigned nothing, ever. Retried, every entry to it stayed in flight, and
+% so did the chain that sent it: ~400k parked chains a day on each Paralith
+% game shard, whose Market.Cancel went to the dead companion market
+% (2026-12-10).
+by_status(S, _Where, _Res, _Opts) when is_integer(S), S >= 400, S =< 599 -> {terminal, S};
+by_status(_, _Where, _Res, _Opts) -> retry.
+
+%% A retry after the `retry-after' the answer names, in seconds; an
+%% ordinary retry without a readable one.
+told(Res, Opts) ->
     case hb_util:safe_int(hb_ao:get(<<"retry-after">>, Res, undefined, Opts)) of
         {ok, Secs} when Secs > 0 -> {retry, Secs * 1000};
         _ -> retry
-    end;
-by_status(_, _Where, _Res, _Opts) -> retry.
+    end.
 
 %% A receipt carries the slot the target gave, as an integer, or there is no
 %% receipt yet: the repost is answered 409 with it.
@@ -1637,6 +1648,14 @@ outcome(Slot, Key, ID, {Codec, Location}, Outcome, State = #{ proc_id := ProcID,
             resign(Slot, Key, Signing, State#{ hints := Hints#{ Target => Signing } });
         {retry, AfterMs} ->
             backoff(Slot, Key, AfterMs, State);
+        {awaiting, AfterMs} ->
+            % The target's node holds this hop until this node settles what
+            % it owes it: say so, so the settlement goes now.
+            lib_gas_chain:awaiting(Location, maps:get(opts, State)),
+            case AfterMs of
+                undefined -> backoff(Slot, Key, State);
+                _ -> backoff(Slot, Key, AfterMs, State)
+            end;
         _ ->
             backoff(Slot, Key, State)
     end.
@@ -1654,6 +1673,7 @@ trace(Slot, Key, ID, Outcome, Posted, State = #{ proc_id := ProcID }) ->
             {K, S} when K == assigned; K == already; K == terminal; K == redirect -> {K, S};
             K when is_atom(K) -> {K, null};
             {retry, _} -> {retry, null};
+            {awaiting, _} -> {retry, null};
             _ -> {other, null}
         end,
     hb_msg_trace:delivered(ProcID, Slot, target_of(Slot, Key, State), Kind,
@@ -1665,7 +1685,8 @@ outcome_counter({terminal, _}) -> delivery_terminal;
 outcome_counter({redirect, _}) -> delivery_resign;
 outcome_counter(downgrade) -> delivery_resign;
 outcome_counter(retry) -> delivery_retry;
-outcome_counter({retry, _}) -> delivery_retry.
+outcome_counter({retry, _}) -> delivery_retry;
+outcome_counter({awaiting, _}) -> delivery_retry.
 
 wake(ProcID, Slot, Receipts) ->
     ensure_table(?WAITERS, ordered_set),
@@ -2376,14 +2397,20 @@ classify_test() ->
         L({ok, #{ <<"status">> => 307, <<"location">> => <<"http://x/y">> }})),
     ?assertEqual(retry, L({ok, #{ <<"status">> => 307 }})),
     ?assertEqual(downgrade, Rm({error, #{ <<"status">> => 422 }})),
-    % Only this node's own scheduler can refuse bytes for good.
-    [ ?assertEqual({terminal, S}, L({error, #{ <<"status">> => S }})) || S <- [400, 413] ],
-    [ ?assertEqual(retry, Rm({error, #{ <<"status">> => S }})) || S <- [400, 401, 403, 413] ],
-    % Nothing that might yet be assigned is ever finished.
-    [ ?assertEqual(retry, L({error, #{ <<"status">> => S }}))
-    || S <- [401, 402, 403, 404, 405, 408, 410, 425, 429, 500, 502, 503, 504] ],
+    % Every +1 has one closing event (paralith-mono LEDGERS_V3.md 12.8 a3):
+    % a status that cannot change by waiting finishes the entry, here or on
+    % another node, and closes its gas chain's +1.
+    [ ?assertEqual({terminal, S}, Where({error, #{ <<"status">> => S }}))
+    || S <- [400, 401, 403, 405, 410, 413, 500, 501], Where <- [L, Rm] ],
+    ?assertEqual({terminal, 404}, Rm({error, #{ <<"status">> => 404 }})),
+    % Waiting can change these: retried.
+    [ ?assertEqual(retry, Where({error, #{ <<"status">> => S }}))
+    || S <- [402, 408, 425, 429, 502, 503, 504], Where <- [L, Rm] ],
+    % This node's own scheduler answers 404 while it loads what it schedules.
     ?assertEqual(retry, L({error, #{ <<"status">> => 404,
         <<"body">> => <<"Cannot fully load message to schedule.">> }})),
+    % A 429 names when to post again, as a 503 does.
+    ?assertEqual({retry, 5000}, Rm({error, #{ <<"status">> => 429, <<"retry-after">> => <<"5">> }})),
     % A retired target is assigned nothing, here or on any node.
     ?assertEqual({terminal, 410}, L({error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }})),
     ?assertEqual({terminal, 410}, Rm({error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }})),
@@ -2762,6 +2789,32 @@ missing_target_memory_test() ->
     forget_missing(ID),
     ?assertNot(recently_missing(ID, 600)).
 
+%% @doc Every delivery carries its sender's `from-base' (paralith-mono
+%% LEDGERS_V3.md N1, hyper-token's `from-base'): the ID of the sender's
+%% definition with `scheduler' and `authority' removed, unsigned. The node
+%% sets it under the delivery's signature; one the process wrote is replaced.
+%% A process moved to another scheduler keeps its base.
+from_base_is_the_nodes_test() ->
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(),
+        <<"store">> => [hb_test_utils:test_store()] },
+    Def = fun(Sched) ->
+        hb_message:commit(#{ <<"type">> => <<"Process">>, <<"device">> => <<"process@1.0">>,
+            <<"scheduler">> => Sched, <<"authority">> => Sched, <<"module">> => <<"m">> },
+            #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>)
+    end,
+    [A, B] = [Def(hb_util:human_id(crypto:strong_rand_bytes(32))) || _ <- [1, 2]],
+    Base = calculate_base_id(A, Opts),
+    ?assertEqual(Base, calculate_base_id(B, Opts)),
+    {ok, Expected} = hb_ao:resolve(maps:without([<<"scheduler">>, <<"authority">>],
+        hb_message:uncommitted(A)), #{ <<"path">> => <<"id">>, <<"committers">> => <<"none">> }, Opts),
+    ?assertEqual(Expected, Base),
+    ProcID = hb_util:human_id(hb_message:id(A, all, Opts)),
+    Origin = (origin(ProcID, A, Opts))#{ <<"from-slot">> => 3, <<"from-outbox-key">> => <<"1">>,
+        <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+    Out = augment_message(Origin,
+        #{ <<"target">> => <<"t">>, <<"from-base">> => <<"forged">> }, Opts),
+    ?assertEqual(Base, maps:get(<<"from-base">>, Out)).
+
 %% @doc The node's gas hook ending an entry's chain (`gas' `exhausted' or
 %% `unpayable') is terminal wherever the entry was going; any other 402 is
 %% retried.
@@ -2775,4 +2828,12 @@ gas_refusal_is_terminal_test() ->
     ],
     ?assertEqual(retry, classify({error, #{ <<"status">> => 402 }}, local, O)),
     ?assertEqual(retry,
-        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"other">> }}, remote, O)).
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"other">> }}, remote, O)),
+    % The target's node holds the hop until this node settles: retried,
+    % never terminal, and said so (`lib_gas_chain:awaiting/2').
+    ?assertEqual({awaiting, 15000},
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"awaiting-settlement">>,
+            <<"retry-after">> => <<"15">> }}, remote, O)),
+    ?assertEqual({awaiting, undefined},
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"awaiting-settlement">> }}, remote, O)),
+    ?assertEqual(delivery_retry, outcome_counter({awaiting, 15000})).
