@@ -88,6 +88,11 @@
 -define(PROGRESS, dev_scheduler_follower_progress).
 %% Each follower's state for operators (`status/1'): `{P, Row}'.
 -define(STATUS, dev_scheduler_follower_status).
+%% Followers waiting on another's index: `{{Process, Waiter}, Slot}'.
+-define(WAITERS, dev_scheduler_follower_waiters).
+%% A push that waits for a slot not yet indexed brings the next pass this
+%% close; a burst of them is one pass.
+-define(WANT_MS, 200).
 %% How long a deliverer is told to wait before asking a stopped follower again.
 -define(STOPPED_RETRY_S, 600).
 %% How far past its index a follower's replica verifies: well inside what the
@@ -331,15 +336,44 @@ stopped(F) ->
     receive _ -> stopped(F) end.
 
 %% Sleep until the next pass. A push refused for a slot not yet indexed
-%% brings it forward to `poll-ms' from now, if it was further off.
+%% brings it forward to `?WANT_MS' from now, and the follower this one waits
+%% on wakes it the moment it indexes the slot (`wake/2'): a wait on another
+%% follower cost a whole `poll-ms' per hop, and followers that feed each
+%% other (a casino and its tables) crawled at 3.7 slots a second, one hop
+%% per poll (RNG, 2026-12-13).
 wait(F = #{ next_at := At }) ->
     receive
-        {wanted, Slot} -> wait(wanted(F, Slot, now_ms()))
+        {wanted, Slot} -> wait(wanted(F, Slot, now_ms()));
+        {dependency, _P} -> loop(F)
     after max(0, At - now_ms()) -> loop(F)
     end.
 
-wanted(F = #{ wanted := Wanted, next_at := At, poll := Poll }, Slot, Now) ->
-    F#{ wanted := max(Wanted, Slot), next_at := min(At, Now + Poll) }.
+wanted(F = #{ wanted := Wanted, next_at := At }, Slot, Now) ->
+    F#{ wanted := max(Wanted, Slot), next_at := min(At, Now + ?WANT_MS) }.
+
+%% Ask to be woken when `P''s follower has indexed `Slot': at once if it has.
+await_index(P0, Slot0) ->
+    try
+        P = hb_util:human_id(P0), Slot = hb_util:int(Slot0),
+        ensure_progress_table(),
+        ets:insert(?WAITERS, {{P, self()}, Slot}),
+        case progress_of(P) of
+            {Indexed, _} when Indexed >= Slot -> wake(P, Indexed);
+            _ -> ok
+        end
+    catch _:_ -> ok
+    end.
+
+%% Wake every follower waiting for `P' to index a slot at or below `Indexed'.
+wake(P, Indexed) ->
+    Ready = ets:select(?WAITERS,
+        [{{{P, '$1'}, '$2'}, [{'=<', '$2', Indexed}], [{{'$1', '$2'}}]}]),
+    lists:foreach(
+        fun({Pid, Slot}) ->
+            ets:delete_object(?WAITERS, {{P, Pid}, Slot}),
+            Pid ! {dependency, P}
+        end,
+        Ready).
 
 %% Fast while a push waits for a slot not yet indexed; slow otherwise.
 %% A replica still verifying below the index (catching up after a
@@ -463,6 +497,7 @@ progress(F = #{ p := P, indexed := Indexed }) ->
         undefined -> ok;
         _ -> ets:insert(?PROGRESS, {P, Indexed, Rate})
     end,
+    wake(P, Indexed),
     F#{ progress => {Now, Indexed, Rate} }.
 
 progress_of(P) ->
@@ -474,7 +509,7 @@ progress_of(P) ->
 
 %% Owned by a process that never exits: a table dies with its owner.
 ensure_progress_table() ->
-    lists:foreach(fun ensure_table/1, [?PROGRESS, ?STATUS]).
+    lists:foreach(fun ensure_table/1, [?PROGRESS, ?STATUS, ?WAITERS]).
 
 ensure_table(Name) ->
     case ets:whereis(Name) of
@@ -543,6 +578,10 @@ index(From, Top, R, F) ->
     case Halt of
         none -> index(Last + 1, Top, R, F2#{ waiting => none });
         not_yet -> F2;
+        {not_yet, Waiting = #{ <<"on">> := <<"input">>, <<"process">> := Dep,
+                <<"process-slot">> := DepSlot }} when Dep =/= null, DepSlot =/= null ->
+            await_index(Dep, DepSlot),
+            F2#{ waiting => Waiting };
         {not_yet, Waiting} -> F2#{ waiting => Waiting };
         {fork, N, Archived, A} -> freeze(F2, N, Archived, A);
         {refused, N, Why} -> stop(F2, N, Why);
@@ -1505,6 +1544,30 @@ unit_fixture() ->
     F = (archive_state([]))#{ p => P, dir => Dir, opts => Opts },
     {F, Verified, Cursor}.
 
+%% A follower waiting on another's index is woken the moment that follower
+%% indexes the slot, once, and at once when it already has.
+dependency_wakes_its_waiter_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    F = fun(N) -> #{ p => P, indexed => N, progress => {now_ms() - 1000, 0, undefined} } end,
+    ok = await_index(P, 7),
+    _ = progress(F(6)),
+    ?assertEqual(none, receive {dependency, P} -> woken after 50 -> none end),
+    _ = progress(F(7)),
+    ?assertEqual(woken, receive {dependency, P} -> woken after 500 -> none end),
+    _ = progress(F(8)),
+    ?assertEqual(none, receive {dependency, P} -> again after 50 -> none end),
+    % Already indexed: woken at once.
+    ok = await_index(P, 8),
+    ?assertEqual(woken, receive {dependency, P} -> woken after 500 -> none end).
+
+%% A push for a slot not yet indexed brings the next pass within
+%% `?WANT_MS', whatever `poll-ms' is.
+wanted_passes_soon_test() ->
+    Now = now_ms(),
+    F = wanted(#{ wanted => 0, next_at => Now + 600000, poll => 600000 }, 5, Now),
+    ?assertEqual(Now + ?WANT_MS, maps:get(next_at, F)),
+    ?assertEqual(5, maps:get(wanted, F)).
+
 %% A replica verifying below the index (after a re-verify) passes again at
 %% once; one at or past it waits `poll-ms' or `idle-poll-ms' as before.
 catch_up_passes_at_once_test() ->
@@ -1783,7 +1846,7 @@ no_polling_when_nothing_pending_test() ->
     ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(F)),
     Now = now_ms(),
     Waiting = wanted(F#{ next_at => Now + ?DEFAULT_IDLE_POLL_MS }, 6, Now),
-    ?assertEqual(Now + 5000, maps:get(next_at, Waiting)),
+    ?assertEqual(Now + ?WANT_MS, maps:get(next_at, Waiting)),
     ?assertEqual(5000, interval(Waiting)),
     % A push for a slot already indexed is not a reason to poll fast.
     ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(wanted(F#{ next_at => Now }, 3, Now))),
