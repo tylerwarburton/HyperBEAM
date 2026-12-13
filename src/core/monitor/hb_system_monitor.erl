@@ -201,7 +201,23 @@ maybe_deep_inspect(Pid, Info, #{opts := Opts, last_deep_inspect := Last} = State
 %% to tell what region of the codebase was active without exploding
 %% prometheus cardinality.
 deep_inspect(Pid, ScheduleInfo) ->
-    ProcInfo = safe_process_info(Pid, [
+    ProcInfo = inspect(Pid),
+    ?event(system_monitor, {deep_inspect, Pid, ScheduleInfo, ProcInfo}),
+    Stack = proplists:get_value(current_stacktrace, ProcInfo, []),
+    Entry = stack_entry(Stack),
+    Location = stack_location(Stack),
+    hb_prometheus:inc(counter, system_monitor_deep_inspect_total,
+        [Entry, Location]).
+
+%% @doc What a deep inspection copies of a process: fixed-size items only,
+%% never `dictionary'. A process worker's dictionary holds its caches, and a
+%% copy referenced every binary in them from this long-lived process. On
+%% Paralith (2026-12-12) the monitor held 10.2 GB of the node's 13.8 GB of
+%% binaries and a 5.2 GB heap; each release of a literal area (an old
+%% `persistent_term' value) scans every process, so releases fell behind the
+%% node's updates and it died with its 1 GB literal area full.
+inspect(Pid) ->
+    safe_process_info(Pid, [
         registered_name,
         current_function,
         current_stacktrace,
@@ -209,15 +225,8 @@ deep_inspect(Pid, ScheduleInfo) ->
         message_queue_len,
         memory,
         reductions,
-        dictionary,
         status
-    ]),
-    ?event(system_monitor, {deep_inspect, Pid, ScheduleInfo, ProcInfo}),
-    Stack = proplists:get_value(current_stacktrace, ProcInfo, []),
-    Entry = stack_entry(Stack),
-    Location = stack_location(Stack),
-    hb_prometheus:inc(counter, system_monitor_deep_inspect_total,
-        [Entry, Location]).
+    ]).
 
 %% @doc Extract the outermost non-glue frame as the entry point.
 stack_entry([]) ->
@@ -279,6 +288,23 @@ deep_inspect_live_process_test() ->
     deep_inspect(Pid, Info),
     ProcInfo = safe_process_info(Pid, [status, memory]),
     ?assertMatch([{status, _}, {memory, _}], ProcInfo),
+    Pid ! stop.
+
+%% @doc Inspecting a process keeps nothing of its dictionary: the inspector
+%% holds no reference to a binary the inspected process keeps there.
+deep_inspect_copies_no_dictionary_test() ->
+    Size = 8 * 1024 * 1024,
+    Self = self(),
+    Pid = spawn(fun() ->
+        put(cache, binary:copy(<<0>>, Size)),
+        Self ! cached,
+        receive stop -> ok end
+    end),
+    receive cached -> ok end,
+    ProcInfo = inspect(Pid),
+    {binary, Bins} = erlang:process_info(self(), binary),
+    ?assertEqual([], [ B || B = {_, S, _} <- Bins, S =:= Size ]),
+    ?assertMatch([_ | _], ProcInfo),
     Pid ! stop.
 
 %% @doc Test that deep_inspect handles a dead process gracefully.
