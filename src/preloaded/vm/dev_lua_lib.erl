@@ -209,12 +209,32 @@ return(Result, ExecState, Opts) ->
 %% (using `hb_ao:resolve_many/2') variants.
 resolve([SingletonMsg], ExecState, ExecOpts) ->
     ?event({ao_core_resolver, {msg, SingletonMsg}}),
-    ParsedMsgs = hb_singleton:from(SingletonMsg, ExecOpts),
-    ?event({parsed_msgs_to_resolve, ParsedMsgs}),
-    resolve({many, ParsedMsgs}, ExecState, ExecOpts);
+    % Another process's state, read while a slot computes, is read as of that
+    % slot (`lib_process_asof'): every node computing the slot reads the same.
+    AsOf =
+        case lib_process_asof:path(SingletonMsg) of
+            {Target, Keys} ->
+                lib_process_asof:read(Target, Keys,
+                    hb_maps:get(<<"process-as-of-reader">>, ExecOpts, undefined, #{}),
+                    ExecOpts);
+            false -> passthrough
+        end,
+    case AsOf of
+        {ok, Value} -> {[<<"ok">>, Value], ExecState};
+        not_found -> {[<<"error">>, <<"not_found">>], ExecState};
+        passthrough -> resolve_singleton(SingletonMsg, ExecState, ExecOpts)
+    end;
 resolve(Msgs, ExecState, ExecOpts) when is_list(Msgs) ->
     resolve({many, Msgs}, ExecState, ExecOpts);
 resolve({many, Msgs}, ExecState, ExecOpts) ->
+    resolve_many(Msgs, ExecState, ExecOpts).
+
+resolve_singleton(SingletonMsg, ExecState, ExecOpts) ->
+    ParsedMsgs = hb_singleton:from(SingletonMsg, ExecOpts),
+    ?event({parsed_msgs_to_resolve, ParsedMsgs}),
+    resolve_many(ParsedMsgs, ExecState, ExecOpts).
+
+resolve_many(Msgs, ExecState, ExecOpts) ->
     % The messages are what the device executes; private keys in them are
     % caller input from Lua.
     MaybeAsMsgs = lists:map(fun convert_as/1, hb_private:reset(Msgs)),

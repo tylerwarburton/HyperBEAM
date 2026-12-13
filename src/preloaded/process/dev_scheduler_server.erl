@@ -97,6 +97,10 @@ start(ProcID, Proc, Opts) ->
                         % the writes, so at most the last batch's. Write
                         % those rows again.
                         ok = repair_index(ProcID, Slot, Latest, Opts),
+                        % No assignment of this process is stamped at or
+                        % before its last, whatever the clock says now.
+                        ok = raise_clock(hb_util:int(hb_ao:get(<<"timestamp">>,
+                            Latest, 0, #{ <<"hashpath">> => ignore })), Opts),
                         % The next assignment applies to the state after the
                         % latest one, as `do_assign/3' sets it.
                         {
@@ -807,6 +811,17 @@ new_assignment(State, Message, First, Pending) ->
 %% woken (`dev_scheduler_uploader:wake/2') once the write is made, while its
 %% flush is under way: off the server, which never waits for it.
 commit(ProcID, Writes, Opts) ->
+    case claim([ A || {A, _, _, _} <- Writes ]) of
+        ok -> commit_claimed(ProcID, Writes, Opts);
+        abandoned ->
+            % A reader of this scheduler read past one of these stamps
+            % (`lib_process_asof'): the batch is never written. A refused
+            % write stops the server, and it assigns those slots again.
+            ?event(warning, {scheduler_batch_abandoned, {proc_id, ProcID}}),
+            {error, abandoned_assignment}
+    end.
+
+commit_claimed(ProcID, Writes, Opts) ->
     {ok, Commit} =
         dev_scheduler_cache:hold(
             fun() ->
@@ -827,16 +842,20 @@ commit(ProcID, Writes, Opts) ->
                         end)
                     end,
                     Writes
-                )
+                ),
+                ok = write_clock(Opts)
             end,
             Opts
         ),
-    case Commit() of
-        ok ->
-            wake([ D || {_, _, _, Joins} <- Writes, D <- Joins ], Opts),
-            ok;
-        Refused -> Refused
-    end.
+    Result =
+        case Commit() of
+            ok ->
+                wake([ D || {_, _, _, Joins} <- Writes, D <- Joins ], Opts),
+                ok;
+            Refused -> Refused
+        end,
+    [ ok = settled(A, Opts) || {A, _, _, _} <- Writes ],
+    Result.
 
 wake(Joined, Opts) ->
     [ spawn(fun() -> dev_scheduler_uploader:wake(D, Opts) end) || D <- Joined ],
@@ -954,11 +973,25 @@ do_assign(State, Message, OnlyAttested, IDs, ReplyPID) ->
     Opts = maps:get(opts, State),
     {Assignment, Built} = build_assignment(State, Message, OnlyAttested),
     {Joins, Next} = joins(Built, Message),
+    Server = self(),
     spawn(
         fun() ->
             maybe_inform_recipient(aggressive, ReplyPID, Message, Assignment, State),
+            % A reader read past this stamp: the slot is never written, and
+            % the server stops, so that no later slot is written after a
+            % hole; it assigns from what is on disk when it starts again.
+            case claim([Assignment]) of
+                ok -> ok;
+                abandoned ->
+                    ?event(warning, {scheduler_assignment_abandoned,
+                        {proc_id, maps:get(id, State)}}),
+                    exit(Server, abandoned_assignment),
+                    exit(normal)
+            end,
             [ ok = dev_scheduler_uploader:mark(D, Opts) || D <- Joins ],
             ok = dev_scheduler_cache:write(maps:get(id, State), Assignment, Opts),
+            ok = write_clock(Opts),
+            ok = settled(Assignment, Opts),
             ok = dev_scheduler_cache:write_message_slot(
                 maps:get(id, State), IDs, maps:get(current, Next), Opts),
             ok = wake(Joins, Opts),
@@ -993,8 +1026,10 @@ build_assignment(State, Message, OnlyAttested) ->
                 <<"block-height">> => Height,
                 <<"block-hash">> => Hash,
                 <<"block-timestamp">> => Timestamp,
-                % Note: Local time on the SU, not Arweave
-                <<"timestamp">> => scheduler_time(),
+                % Note: Local time on the SU, not Arweave, and later than
+                % every assignment this scheduler stamped before
+                % (`assignment_time/1').
+                <<"timestamp">> => assignment_time(hb_util:human_id(maps:get(id, State)), Opts),
                 <<"base-hashpath">> => BaseStateHashpath,
                 <<"body">> => OnlyAttested,
                 <<"type">> => <<"Assignment">>
@@ -1109,7 +1144,184 @@ next_hashpath(
 scheduler_time() ->
     erlang:system_time(millisecond).
 
+%%% The assignment clock.
+%%%
+%%% Every assignment this node's scheduler stamps, of any process, is stamped
+%%% later than the one before: `max(previous + 1, wall clock)'. A process that
+%%% reads another while it computes a slot reads it as of its own stamp
+%%% (`lib_process_asof'), so on one scheduler a slot assigned after the reader
+%%% is never read by it, and every node can tell, from the two schedules,
+%%% exactly what the reader read. The newest stamp is written beside the
+%%% assignments, and the clock starts from it (and from each process's last
+%%% assignment, as its server starts), so a restart never stamps below it.
+-define(CLOCK, {?MODULE, assignment_clock}).
+-define(CLOCK_KEY, <<"~scheduler@1.0/assignment-clock">>).
+%% Stamps given and not yet written: `{Stamp, Status, GivenAtMs, ProcID}', `Status'
+%% `pending' (given), `writing' (its writer claimed it) or `skipped' (a
+%% reader read past it, so it is never written). Read and written by name by
+%% `lib_process_asof' (another package). Every change of status is one
+%% compare-and-swap (`ets:select_replace/2'), so a stamp is either written or
+%% read past, never both.
+-define(UNSETTLED, dev_scheduler_server_unsettled).
+-define(SKIPPED_KEEP_MS, 3600000).
+
+assignment_time(ProcID, Opts) ->
+    Ref = clock(Opts),
+    Stamp = stamp(Ref, erlang:system_time(millisecond)),
+    Tab = unsettled(),
+    Now = erlang:monotonic_time(millisecond),
+    ets:insert(Tab, {Stamp, pending, Now, ProcID}),
+    % Stamps a reader read past are kept a while, for a late writer to find.
+    ets:select_delete(Tab,
+        [{{'_', skipped, '$1', '_'}, [{'<', '$1', Now - ?SKIPPED_KEEP_MS}], [true]}]),
+    Stamp.
+
+stamp(Ref, Wall) ->
+    Prev = atomics:get(Ref, 1),
+    Next = max(Prev + 1, Wall),
+    case atomics:compare_exchange(Ref, 1, Prev, Next) of
+        ok -> Next;
+        _ -> stamp(Ref, Wall)
+    end.
+
+%% No stamp at or below `Floor' from now on.
+raise_clock(Floor, Opts) when is_integer(Floor) ->
+    Ref = clock(Opts),
+    raise(Ref, Floor);
+raise_clock(_, _Opts) -> ok.
+
+raise(Ref, Floor) ->
+    Prev = atomics:get(Ref, 1),
+    case Prev >= Floor of
+        true -> ok;
+        false ->
+            case atomics:compare_exchange(Ref, 1, Prev, Floor) of
+                ok -> ok;
+                _ -> raise(Ref, Floor)
+            end
+    end.
+
+clock(Opts) ->
+    case persistent_term:get(?CLOCK, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, true}]),
+            Saved =
+                try
+                    Store = hb_opts:get(scheduler_store,
+                        hb_opts:get(store, no_viable_store, Opts), Opts),
+                    {ok, Bin} = hb_store:read(Store,
+                        #{ <<"read">> => ?CLOCK_KEY, <<"exact">> => true }, Opts),
+                    binary_to_integer(Bin)
+                catch _:_ -> 0
+                end,
+            atomics:put(Ref, 1, Saved),
+            % One clock per node, whoever asked first.
+            case persistent_term:get(?CLOCK, undefined) of
+                undefined -> persistent_term:put(?CLOCK, Ref), Ref;
+                Other -> Other
+            end;
+        Ref -> Ref
+    end.
+
+%% The newest stamp, written with the assignments.
+write_clock(Opts) ->
+    try
+        Store = hb_opts:get(scheduler_store,
+            hb_opts:get(store, no_viable_store, Opts), Opts),
+        ok = hb_store:write(Store,
+            #{ ?CLOCK_KEY => integer_to_binary(atomics:get(clock(Opts), 1)) }, Opts)
+    catch Class:Reason ->
+        ?event(warning, {assignment_clock_not_written, {Class, Reason}}),
+        ok
+    end.
+
+%% @doc Claim the stamps of assignments about to be written: `ok', or
+%% `abandoned' when a reader has read past one of them, which is then never
+%% written (nor any of the others).
+claim(Assignments) ->
+    Tab = unsettled(),
+    Stamps = [ S || A <- Assignments, S <- [catch hb_util:int(maps:get(<<"timestamp">>, A))],
+        is_integer(S) ],
+    Claimed =
+        [ {S, ets:select_replace(Tab,
+            [{{'$1', pending, '$2', '$3'}, [{'=:=', '$1', S}], [{{'$1', writing, '$2', '$3'}}]}])}
+        || S <- Stamps ],
+    case [ S || {S, 0} <- Claimed ] of
+        [] -> ok;
+        _ ->
+            [ ets:select_delete(Tab, [{{'$1', writing, '_', '_'}, [{'=:=', '$1', S}], [true]}])
+                || {S, 1} <- Claimed ],
+            abandoned
+    end.
+
+%% The assignment is written: its stamp no longer holds a reader back.
+settled(Assignment, _Opts) ->
+    case catch hb_util:int(maps:get(<<"timestamp">>, Assignment)) of
+        Stamp when is_integer(Stamp) -> ets:delete(unsettled(), Stamp), ok;
+        _ -> ok
+    end.
+
+unsettled() ->
+    case ets:whereis(?UNSETTLED) of
+        undefined ->
+            Caller = self(),
+            spawn(fun() ->
+                try ets:new(?UNSETTLED, [named_table, public, set,
+                        {write_concurrency, true}])
+                catch error:badarg -> ok
+                end,
+                Caller ! {?UNSETTLED, ready},
+                receive never -> ok end
+            end),
+            receive {?UNSETTLED, ready} -> ok after 5000 -> ok end,
+            ?UNSETTLED;
+        _ -> ?UNSETTLED
+    end.
+
 %%% Tests
+
+%% @doc Every assignment is stamped later than the one before it, of any
+%% process, whatever the wall clock says, and never at or below a floor the
+%% clock was raised to (a process's last assignment, as its server starts).
+assignment_clock_is_monotonic_test() ->
+    Opts = #{ <<"store">> => [hb_test_utils:test_store()] },
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Stamps = [ assignment_time(P, Opts) || _ <- lists:seq(1, 1000) ],
+    ?assertEqual(Stamps, lists:usort(Stamps)),
+    Far = lists:last(Stamps) + 10000000,
+    ok = raise_clock(Far, Opts),
+    ?assert(assignment_time(P, Opts) > Far),
+    [ ok = settled(#{ <<"timestamp">> => S }, Opts) || S <- Stamps ].
+
+%% @doc A stamp a reader read past (`lib_process_asof' marks it `skipped')
+%% is never written: its batch is abandoned, before anything of it is
+%% written, and the server that assigned it stops. One its writer claimed
+%% first cannot be read past.
+skipped_stamp_is_never_written_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Opts = #{ <<"store">> => [Store] },
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Skip = fun(S) ->
+        ets:select_replace(?UNSETTLED,
+            [{{'$1', pending, '$2', '$3'}, [{'=:=', '$1', S}], [{{'$1', skipped, '$2', '$3'}}]}])
+    end,
+    Skipped = assignment_time(P, Opts),
+    ?assertEqual(1, Skip(Skipped)),
+    Other = assignment_time(P, Opts),
+    Batch = [ {#{ <<"timestamp">> => S, <<"slot">> => N }, [], N, []}
+        || {S, N} <- [{Skipped, 0}, {Other, 1}] ],
+    ?assertEqual({error, abandoned_assignment}, commit(P, Batch, Opts)),
+    ?assertEqual(not_found, dev_scheduler_cache:read(P, 0, Opts)),
+    ?assertEqual(not_found, dev_scheduler_cache:read(P, 1, Opts)),
+    % The other stamp of the batch is not left behind to hold readers back.
+    ?assertEqual([], ets:lookup(?UNSETTLED, Other)),
+    % Claimed by its writer first: a reader can no longer read past it.
+    Claimed = assignment_time(P, Opts),
+    ?assertEqual(ok, claim([#{ <<"timestamp">> => Claimed }])),
+    ?assertEqual(0, Skip(Claimed)),
+    ok = settled(#{ <<"timestamp">> => Claimed }, Opts),
+    ?assertEqual([], ets:lookup(?UNSETTLED, Claimed)).
 
 %% @doc Test the basic functionality of the server.
 new_proc_test() ->

@@ -1,6 +1,7 @@
 %%% @doc A device that calls a Lua module upon a request and returns the result.
 -module(dev_lua).
 -implements(<<"lua@5.3a">>).
+-device_libraries([lib_process, lib_process_asof, lib_bridge_replica, lib_arweave_scheduler_blocks]).
 -specification("../../../specs/lua@5.3a.md").
 -export([device_info/1, init/3, snapshot/3, normalize/3, functions/3]).
 %%% Public Utilities
@@ -445,7 +446,8 @@ call_function(Function, ReqParams, Base, Req, OldPriv, State, Opts) ->
             luerl:call_function_dec(
                 [Function],
                 encode(ResolvedParams, Opts),
-                luerl:put_private(<<"node-message">>, Opts, State)
+                luerl:put_private(<<"node-message">>,
+                    lib_process_asof:node_message(true, Base, Req, Opts), State)
             ),
             OldPriv,
             Opts
@@ -497,7 +499,13 @@ process_response({lua_error, RawError, State}, _Priv, Opts) ->
         <<"body">> => Error,
         <<"trace">> => hb_ao:normalize_keys(StackTrace, Opts)
     }};
-process_response({error, Reason, Trace}, _Priv, _Opts) ->
+process_response({error, Reason, Trace}, Priv, Opts) ->
+    case lib_process_asof:not_yet(Reason) of
+        {true, Why} -> lib_process_asof:not_yet_error_result(Why);
+        false -> erlang_error(Reason, Trace, Priv, Opts)
+    end.
+
+erlang_error(Reason, Trace, _Priv, _Opts) ->
     % An Erlang exception of the Lua call, for example inside a library call
     % into the node, or of decoding its result. The node does not attest to
     % it, so it is a failure, not a result of the computation.

@@ -118,6 +118,14 @@ check(Signer, Stamps, Req, ProcID, Opts) ->
         true -> throw({refused, 403, <<"the sender's scheduler forked its schedule">>});
         false -> ok
     end,
+    % An index the operator asked to verify again (`one_unit/1') is not
+    % believed while it waits for its follower to reset it: the push waits.
+    case reverify_requested(P, Opts) of
+        {yes, _} ->
+            want(ensure(P, S, Opts), P, hb_util:int(Slot)),
+            throw({refused, 503, <<"the sender's index is being verified again">>});
+        no -> ok
+    end,
     case entry(P, Slot, Key, Opts) of
         not_found ->
             % The follower has verified and indexed the slot, and its outbox
@@ -247,14 +255,18 @@ follow(P, S, Opts) ->
     Dir = hb_util:bin(hb_maps:get(<<"replica-dir">>, Cfg, replica_dir(Opts), Opts)),
     Ms = fun(Key, Default) -> hb_util:int(hb_maps:get(Key, Cfg, Default, Opts)) end,
     Indexed = indexed(P, Opts),
-    loop(#{ p => hb_util:human_id(P), s => S, url => Url, dir => Dir, opts => Opts,
+    F0 = #{ p => hb_util:human_id(P), s => S, url => Url, dir => Dir, opts => Opts,
         poll => Ms(<<"poll-ms">>, ?DEFAULT_POLL_MS),
         idle_poll => Ms(<<"idle-poll-ms">>, ?DEFAULT_IDLE_POLL_MS),
         archive_poll => Ms(<<"archive-poll-ms">>, ?DEFAULT_ARCHIVE_POLL_MS),
         depth => Ms(<<"confirmations">>, ?DEFAULT_DEPTH),
         gateways => gateways(Opts), archive_at => now_ms(),
         indexed => Indexed, wanted => Indexed, windows => [],
-        progress => {now_ms(), Indexed, undefined} }).
+        progress => {now_ms(), Indexed, undefined} },
+    % Seen from the moment it starts, not after its first pass: a first pass
+    % can verify and index for an hour (RNG, 2026-12-13).
+    publish_status(F0#{ starting => true }),
+    loop(F0).
 
 %% @doc Where replicas live by default: `admission-replica' beside the
 %% node's first LMDB store, on the store volume. Relative to the working
@@ -363,7 +375,13 @@ publish_status(F = #{ p := P }) ->
         <<"verified">> => maps:get(verified, F, -1),
         <<"wanted">> => maps:get(wanted, F, -1),
         <<"rate">> => Rate,
-        <<"state">> => case maps:get(stopped, F, false) of true -> <<"stopped">>; false -> <<"running">> end,
+        <<"state">> =>
+            case {maps:get(stopped, F, false), maps:get(starting, F, false)} of
+                {true, _} -> <<"stopped">>;
+                {false, true} -> <<"starting">>;
+                {false, false} -> <<"running">>
+            end,
+        <<"reset">> => maps:get(reset, F, null),
         <<"waiting">> => case maps:get(waiting, F, none) of none -> null; W -> W end,
         <<"stopped">> => maps:get(stop, F, null),
         <<"last-error">> => maps:get(last_error, F, null),
@@ -475,8 +493,12 @@ ensure_table(Name) ->
 
 %% One pass: bring the replica forward, then index every slot that is
 %% verified, archived deep enough and whose inputs we re-admit.
-pass(F = #{ p := P, url := Url, dir := Dir, opts := Opts, indexed := Indexed }) ->
-    R0 = lib_bridge_replica:load(P, Url, Opts, Dir, keep),
+pass(F0) ->
+    F = #{ p := P, url := Url, dir := Dir, opts := Opts, indexed := Indexed } = one_unit(F0),
+    % A snapshot from the cold tier is past the index, and the index needs
+    % every slot after its own: computing below a snapshot is what crashed
+    % every pass of a follower whose index was fresh (`one_unit/1').
+    R0 = lib_bridge_replica:load(P, Url, Opts#{ <<"replica-restore">> => false }, Dir, keep),
     % Verify further only while the replica is not far ahead of the index:
     % what it verified and the follower has not indexed must still be held
     % locally when the follower comes to it, and the cold tier keeps only
@@ -511,8 +533,13 @@ pass_indexed(F, R, Indexed) ->
 index(From, Top, _R, F) when From > Top -> F;
 index(From, Top, R, F) ->
     Last = min(Top, From + ?INDEX_BATCH - 1),
-    {Ready, Halt} = judge(lists:seq(From, Last), R, F, []),
-    F2 = index_batch(lists:reverse(Ready), R, F),
+    {Ready, Halt0} = judge(lists:seq(From, Last), R, F, []),
+    {F2, Halt} =
+        case index_batch(lists:reverse(Ready), R, F) of
+            {ok, Indexed} -> {Indexed, Halt0};
+            {not_yet, CannotCompute} -> {F, {not_yet, CannotCompute}}
+        end,
+    publish_status(F2),
     case Halt of
         none -> index(Last + 1, Top, R, F2#{ waiting => none });
         not_yet -> F2;
@@ -525,16 +552,128 @@ index(From, Top, R, F) ->
 %% A slot the follower must index is no longer held by its replica (shipped
 %% to the cold tier and pruned locally, and not readable back): verify the
 %% sender's schedule again, from the scheduler that serves it, as on first
-%% follow. What was indexed stays indexed, and the computed states stay; the
-%% next pass verifies from slot 0 and indexes on from where the index stands.
-%% Every pass failed on that slot for ever otherwise, and every push of the
-%% sender waited 503 (WIN, YAP and a PUSD lane on Paralith, 2026-12-10).
-reverify(F = #{ p := P, indexed := Indexed }, #{ verified := Verified, cursor := Cursor }, N) ->
-    ?event(warning, {foreign_follower_reverifies, {process, P}, {slot, N}, {indexed, Indexed}}),
-    ok = hb_store:reset([Verified]),
-    _ = file:delete(Cursor),
-    F;
-reverify(F, _R, _N) -> F.
+%% follow, and index it again with it (`reset_unit/3'). Every pass failed on
+%% that slot for ever otherwise, and every push of the sender waited 503
+%% (WIN, YAP and a PUSD lane on Paralith, 2026-12-10).
+reverify(F, _R, N) ->
+    reset_unit(F, <<"slot ", (integer_to_binary(N))/binary, " is no longer held">>, none).
+
+%%% One unit ------------------------------------------------------------------
+%%%
+%%% A follower's index and its replica are one unit: the index holds what the
+%%% replica computed, so they are reset together or not at all. A unit has an
+%%% id, written beside each (the index's under `admission-unit', the
+%%% replica's in `<dir>/<P>.unit'); the index's rows live under it. A pass
+%%% that finds the two ids differ, or one side with state and the other
+%%% without, resets both: a fresh index beside an old replica crashed every
+%%% pass for 50 minutes (169 times) computing below the replica's pruned
+%%% states, and an old index beside a replica verified again stayed believed.
+%%% An index and a replica from before units, both with state or both
+%%% without, are one unit as they stand (`legacy': the rows where they are).
+%%%
+%%% An operator resets a process's unit with `scheduler-follower-reverify':
+%%% `<pid>:<tag>' resets it once for each new tag (after a change to what a
+%%% replica computes, such as a read of another process as of the slot,
+%%% `lib_process_asof').
+
+one_unit(F = #{ p := P, dir := Dir, opts := Opts }) ->
+    case reverify_requested(P, Opts) of
+        {yes, Tag} -> reset_unit(F, <<"the operator asked (", Tag/binary, ")">>, Tag);
+        no ->
+            case {unit(P, Opts), replica_unit(Dir, P)} of
+                {U, U} when is_binary(U) -> F;
+                {none, none} ->
+                    case (indexed(P, Opts) >= 0) =:= replica_exists(Dir, P) of
+                        true -> adopt_unit(F, <<"legacy">>);
+                        false -> reset_unit(F, <<"the index and the replica disagree">>, none)
+                    end;
+                _ -> reset_unit(F, <<"the index and the replica are of different units">>, none)
+            end
+    end.
+
+adopt_unit(F = #{ p := P, dir := Dir, opts := Opts }, U) ->
+    ok = hb_store:write(store(Opts), #{ unit_path(P) => U }, Opts),
+    ok = hb_store:flush(store(Opts), Opts),
+    ok = write_replica_unit(Dir, P, U),
+    F.
+
+%% Reset the index and the replica of P together: in an order where a crash
+%% at any point leaves them different, so the next pass resets both again.
+reset_unit(F = #{ p := P, dir := Dir, opts := Opts }, Why, Tag) ->
+    ?event(warning, {foreign_follower_resets, {process, P}, {why, Why},
+        {indexed, maps:get(indexed, F, -1)}}),
+    _ = file:delete(replica_unit_file(Dir, P)),
+    Base = <<Dir/binary, "/", P/binary>>,
+    Stores = [ #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Name }
+        || Name <- [Base, <<Base/binary, ".computed">>] ],
+    ok = hb_store:start(Stores),
+    ok = hb_store:reset(Stores),
+    _ = file:delete(<<Base/binary, ".cursor.json">>),
+    U = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Rows = #{ unit_path(P) => U },
+    ok = hb_store:write(store(Opts),
+        case Tag of none -> Rows; _ -> Rows#{ reverified_path(P) => Tag } end, Opts),
+    ok = hb_store:flush(store(Opts), Opts),
+    ok = write_replica_unit(Dir, P, U),
+    ensure_progress_table(),
+    ets:delete(?PROGRESS, P),
+    F#{ indexed => -1, verified => -1, waiting => none, windows => [],
+        progress => {now_ms(), -1, undefined},
+        reset => #{ <<"reason">> => Why, <<"at">> => erlang:system_time(millisecond) } }.
+
+reverify_requested(P, Opts) ->
+    Listed = hb_opts:get(<<"scheduler-follower-reverify">>, [], Opts),
+    Entries = case Listed of L when is_list(L) -> L; B when is_binary(B) ->
+        binary:split(B, <<",">>, [global, trim_all]); _ -> [] end,
+    Tags = [ case binary:split(string:trim(hb_util:bin(E)), <<":">>) of
+                 [Pid, Tag] -> {Pid, Tag};
+                 [Pid] -> {Pid, <<"1">>}
+             end || E <- Entries ],
+    case lists:keyfind(hb_util:human_id(P), 1, Tags) of
+        {_, Tag} ->
+            case read_marker(reverified_path(P), Opts) of
+                {ok, Tag} -> no;
+                _ -> {yes, Tag}
+            end;
+        false -> no
+    end.
+
+unit(P, Opts) ->
+    case read_marker(unit_path(P), Opts) of
+        {ok, U} -> U;
+        not_found -> none
+    end.
+
+read_marker(Path, Opts) ->
+    case hb_store:read(store(Opts), #{ <<"read">> => Path, <<"exact">> => true }, Opts) of
+        {ok, Bin} -> {ok, Bin};
+        _ -> not_found
+    end.
+
+%% The namespace of P's index rows: its unit's.
+ns(P, Opts) ->
+    case unit(P, Opts) of
+        U when U =:= none; U =:= <<"legacy">> -> hb_util:human_id(P);
+        U -> <<(hb_util:human_id(P))/binary, ".", U/binary>>
+    end.
+
+replica_unit_file(Dir, P) -> <<Dir/binary, "/", (hb_util:human_id(P))/binary, ".unit">>.
+
+replica_unit(Dir, P) ->
+    case file:read_file(replica_unit_file(Dir, P)) of
+        {ok, U} -> U;
+        _ -> none
+    end.
+
+replica_exists(Dir, P) ->
+    filelib:is_regular(<<Dir/binary, "/", (hb_util:human_id(P))/binary, ".cursor.json">>).
+
+write_replica_unit(Dir, P, U) ->
+    File = replica_unit_file(Dir, P),
+    ok = filelib:ensure_dir(binary_to_list(File)),
+    Tmp = <<File/binary, ".tmp">>,
+    ok = file:write_file(Tmp, U),
+    file:rename(Tmp, File).
 
 %% `{Ready, Halt}': the slots from the first of `Slots' on that may be
 %% indexed, newest first, each with the entries its input took, and why the
@@ -572,18 +711,39 @@ replica_assignment(P, N, ROpts) ->
         _ -> throw({gone, N})
     end.
 
-index_batch([], _R, F) -> F;
+%% `{ok, F}' with the batch indexed, or `{not_yet, Waiting}' when its last
+%% slot cannot be computed yet: nothing of it is indexed, and the follower
+%% says what it waits on (a read of another process it cannot know yet,
+%% `lib_process_asof', or why the computation failed) and tries again.
+index_batch([], _R, F) -> {ok, F};
 index_batch(Ready, #{ proc := Proc, opts := ROpts }, F = #{ p := P, opts := Opts }) ->
     {Last, _} = lists:last(Ready),
     % Behind the live slots: a follower's replica computes another node's
     % process for its own index, at low priority (`lib_bridge_replica').
     Prev = process_flag(priority, low),
-    {ok, _} =
+    Computed =
         try hb_ao:resolve(Proc, #{ <<"path">> => <<"compute">>, <<"slot">> => Last }, ROpts)
+        catch Class:Reason -> {error, {Class, Reason}}
         after process_flag(priority, Prev)
         end,
-    ok = write_entries(P, Ready, Proc, ROpts, Opts),
-    progress(F#{ indexed := Last }).
+    case Computed of
+        {ok, _} ->
+            ok = write_entries(P, Ready, Proc, ROpts, Opts),
+            {ok, progress(F#{ indexed := Last })};
+        Other ->
+            ?event(warning, {foreign_follower_cannot_compute, {process, P}, {slot, Last},
+                {result, Other}}),
+            {not_yet, #{ <<"slot">> => Last, <<"on">> => <<"compute">>,
+                <<"reason">> => compute_reason(Other) }}
+    end.
+
+compute_reason({error, #{ <<"not-yet">> := true, <<"body">> := Why }}) -> Why;
+compute_reason({error, Err}) when is_map(Err) ->
+    short(hb_maps:get(<<"body">>, Err, Err, #{}));
+compute_reason(Other) -> short(Other).
+
+short(B) when is_binary(B) -> binary:part(B, 0, min(byte_size(B), 300));
+short(T) -> short(iolist_to_binary(io_lib:format("~0p", [T]))).
 
 %% Windows wholly at or below the indexed slot can no longer hold back or
 %% fork a slot to index: `archived/3' scans the rest for every slot.
@@ -885,18 +1045,19 @@ archived_ids([{Size, ID} | Rest], Items) ->
 %% stored results of the slot, the entries its input took, and the new
 %% `indexed' mark (the last slot): one write, one flush.
 write_entries(P, Ready, Proc, ROpts, Opts) ->
+    NS = ns(P, Opts),
     Origin = lib_process_delivery:origin(P, Proc, ROpts),
     ProcID = lib_process:process_id(Proc, #{}, ROpts),
     Rows =
         maps:from_list(lists:append(
-            [ [ {entry_path(P, N, K),
+            [ [ {entry_path(NS, N, K),
                  term_to_binary(#{ <<"entry">> => E, <<"origin">> => Origin })}
               || {K, E} <- maps:to_list(outbox(results(ProcID, N, ROpts), ROpts)) ]
-              ++ [ {taken_path(P, ID), integer_to_binary(N)} || ID <- Taken ]
+              ++ [ {taken_path(NS, ID), integer_to_binary(N)} || ID <- Taken ]
             || {N, Taken} <- Ready ])),
     {Last, _} = lists:last(Ready),
     Store = store(Opts),
-    ok = hb_store:write(Store, Rows#{ indexed_path(P) => integer_to_binary(Last) }, Opts),
+    ok = hb_store:write(Store, Rows#{ indexed_path(NS) => integer_to_binary(Last) }, Opts),
     hb_store:flush(Store, Opts).
 
 %% A computed slot's results, as stored: without materializing its state.
@@ -916,7 +1077,7 @@ outbox(Results, Opts) ->
     end.
 
 entry(P, Slot, Key, Opts) ->
-    Req = #{ <<"read">> => entry_path(P, hb_util:int(Slot), hb_util:bin(Key)),
+    Req = #{ <<"read">> => entry_path(ns(P, Opts), hb_util:int(Slot), hb_util:bin(Key)),
         <<"exact">> => true },
     case hb_store:read(store(Opts), Req, Opts) of
         {ok, Bin} -> {ok, binary_to_term(Bin, [safe])};
@@ -924,14 +1085,14 @@ entry(P, Slot, Key, Opts) ->
     end.
 
 indexed(P, Opts) ->
-    Req = #{ <<"read">> => indexed_path(P), <<"exact">> => true },
+    Req = #{ <<"read">> => indexed_path(ns(P, Opts)), <<"exact">> => true },
     case hb_store:read(store(Opts), Req, Opts) of
         {ok, Bin} -> hb_util:int(Bin);
         _ -> -1
     end.
 
 taken(P, ID, Opts) ->
-    Req = #{ <<"read">> => taken_path(P, ID), <<"exact">> => true },
+    Req = #{ <<"read">> => taken_path(ns(P, Opts), ID), <<"exact">> => true },
     case hb_store:read(store(Opts), Req, Opts) of
         {ok, _} -> true;
         _ -> false
@@ -963,13 +1124,21 @@ stop(F = #{ p := P }, N, Why) ->
 store(Opts) ->
     hb_opts:get(scheduler_store, hb_opts:get(store, no_viable_store, Opts), Opts).
 
+%% `P' is a process ID, or the namespace of its index (`ns/2').
 entry_path(P, N, Key) ->
-    hb_path:to_binary([?PREFIX, <<"admission-entries">>, hb_util:human_id(P),
+    hb_path:to_binary([?PREFIX, <<"admission-entries">>, seg(P),
         integer_to_binary(N), Key]).
 taken_path(P, ID) ->
-    hb_path:to_binary([?PREFIX, <<"admission-taken">>, hb_util:human_id(P), ID]).
+    hb_path:to_binary([?PREFIX, <<"admission-taken">>, seg(P), ID]).
 indexed_path(P) ->
-    hb_path:to_binary([?PREFIX, <<"admission-indexed">>, hb_util:human_id(P)]).
+    hb_path:to_binary([?PREFIX, <<"admission-indexed">>, seg(P)]).
+unit_path(P) ->
+    hb_path:to_binary([?PREFIX, <<"admission-unit">>, hb_util:human_id(P)]).
+reverified_path(P) ->
+    hb_path:to_binary([?PREFIX, <<"admission-reverified">>, hb_util:human_id(P)]).
+
+seg(P) when byte_size(P) =:= 32 -> hb_util:human_id(P);
+seg(P) -> P.
 fork_path(S) ->
     hb_path:to_binary([?PREFIX, <<"admission-forks">>, hb_util:human_id(S)]).
 
@@ -1256,28 +1425,85 @@ stamped_push_is_the_verified_entry_test() ->
 
 %% A slot the follower must index that its replica no longer holds (pruned to
 %% the cold tier and not readable back) is verified again from the sender's
-%% schedule: the replica's verified store and cursor are dropped, the index
-%% stays where it was, and the follower carries on (never stopped, never a
-%% failed pass for ever, as WIN, YAP and a PUSD lane on Paralith did,
-%% 2026-12-10). Reading windows never rests on one gateway
-%% (`gateway_failover_test_'): a refusing one hands the read to the next.
+%% schedule, and indexed again with it: the index and the replica are one
+%% unit (`reset_unit/3'). The follower carries on, never stopped and never a
+%% failed pass for ever, as WIN, YAP and a PUSD lane on Paralith were
+%% (2026-12-10).
 gone_slot_is_verified_again_test() ->
-    Verified = hb_test_utils:test_store(hb_store_lmdb),
-    ok = hb_store:start([Verified]),
-    Dir = <<"cache-mainnet/test-follower-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
-    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
-    Cursor = <<Dir/binary, "/", P/binary, ".cursor.json">>,
-    ok = filelib:ensure_dir(binary_to_list(Cursor)),
-    ok = file:write_file(Cursor, <<"{\"layout\":2,\"slot\":9,\"computed\":-1}">>),
-    ok = hb_store:write(Verified, #{ <<"kept">> => <<"1">> }, #{}),
+    {F, Verified, Cursor} = unit_fixture(),
     R = #{ opts => #{ <<"store">> => [Verified] }, slot => 9, verified => Verified,
         cursor => Cursor, proc => #{} },
-    F = (archive_state([]))#{ p => P, indexed => 4, opts => #{} },
-    F2 = index(5, 9, R, F),
+    F2 = index(5, 9, R, F#{ indexed => 4 }),
     ?assertNot(maps:get(stopped, F2, false)),
-    ?assertEqual(4, maps:get(indexed, F2)),
+    ?assertEqual(-1, maps:get(indexed, F2)),
     ?assertEqual({error, enoent}, file:read_file(Cursor)),
-    ?assertNotEqual({ok, <<"1">>}, hb_store:read(Verified, <<"kept">>, #{})).
+    ?assertNotEqual({ok, <<"1">>}, hb_store:read(Verified, <<"kept">>, #{})),
+    #{ p := P, dir := Dir, opts := Opts } = F,
+    ?assertEqual(unit(P, Opts), replica_unit(Dir, P)),
+    ?assertEqual(-1, indexed(P, Opts)).
+
+%% A follower whose replica has state and whose index has none (or the other
+%% way round) resets both before it computes anything: a fresh index beside
+%% an old replica crashed every pass, computing below the replica's pruned
+%% states (RNG lane test, 2026-12-13: 169 passes in 50 minutes).
+index_and_replica_are_one_unit_test() ->
+    {F = #{ p := P, dir := Dir, opts := Opts }, Verified, Cursor} = unit_fixture(),
+    F2 = one_unit(F),
+    ?assertMatch(#{ <<"reason">> := <<"the index and the replica disagree">> },
+        maps:get(reset, F2)),
+    ?assertEqual({error, enoent}, file:read_file(Cursor)),
+    ?assertNotEqual({ok, <<"1">>}, hb_store:read(Verified, <<"kept">>, #{})),
+    U = unit(P, Opts),
+    ?assertEqual(U, replica_unit(Dir, P)),
+    % One unit now: nothing more is reset.
+    ?assertNot(maps:is_key(reset, one_unit(maps:remove(reset, F2)))),
+    % A replica of another unit (written by hand, or its file lost) resets both.
+    ok = write_replica_unit(Dir, P, <<"other">>),
+    ?assertMatch(#{ reset := _ }, one_unit(maps:remove(reset, F2))),
+    ?assertNotEqual(U, unit(P, Opts)).
+
+%% An index and a replica from before units, both with state, are one unit
+%% as they stand: the index's rows stay where they are and stay believed.
+legacy_index_and_replica_are_kept_test() ->
+    {F = #{ p := P, dir := Dir, opts := Opts }, Verified, _Cursor} = unit_fixture(),
+    ok = hb_store:write(store(Opts), #{ indexed_path(P) => <<"7">> }, Opts),
+    F2 = one_unit(F),
+    ?assertNot(maps:is_key(reset, F2)),
+    ?assertEqual(<<"legacy">>, unit(P, Opts)),
+    ?assertEqual(<<"legacy">>, replica_unit(Dir, P)),
+    ?assertEqual(7, indexed(P, Opts)),
+    ?assertEqual({ok, <<"1">>}, hb_store:read(Verified, <<"kept">>, #{})).
+
+%% `scheduler-follower-reverify' resets a process's unit once per tag.
+operator_reverify_resets_once_per_tag_test() ->
+    {F = #{ p := P, opts := Opts0 }, _Verified, _Cursor} = unit_fixture(),
+    ok = hb_store:write(store(Opts0), #{ indexed_path(P) => <<"7">> }, Opts0),
+    F1 = one_unit(F),
+    ?assertEqual(<<"legacy">>, unit(P, Opts0)),
+    Opts = Opts0#{ <<"scheduler-follower-reverify">> => [<<P/binary, ":asof">>] },
+    F2 = one_unit(maps:remove(reset, F1#{ opts => Opts })),
+    ?assertMatch(#{ <<"reason">> := <<"the operator asked (asof)">> }, maps:get(reset, F2)),
+    ?assertEqual(-1, indexed(P, Opts)),
+    ?assertNot(maps:is_key(reset, one_unit(maps:remove(reset, F2)))).
+
+%% A follower of a fresh process: an index store, and a replica directory
+%% whose verified store and cursor have state.
+unit_fixture() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Opts = #{ <<"store">> => [Store] },
+    Dir = <<"cache-mainnet/test-follower-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Base = <<Dir/binary, "/", P/binary>>,
+    Verified = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Base },
+    ok = filelib:ensure_dir(binary_to_list(<<Base/binary, "/">>)),
+    ok = hb_store:start([Verified]),
+    ok = hb_store:write(Verified, #{ <<"kept">> => <<"1">> }, #{}),
+    ok = hb_store:flush(Verified, #{}),
+    Cursor = <<Base/binary, ".cursor.json">>,
+    ok = file:write_file(Cursor, <<"{\"layout\":2,\"slot\":9,\"computed\":-1}">>),
+    F = (archive_state([]))#{ p => P, dir => Dir, opts => Opts },
+    {F, Verified, Cursor}.
 
 %% A replica verifying below the index (after a re-verify) passes again at
 %% once; one at or past it waits `poll-ms' or `idle-poll-ms' as before.

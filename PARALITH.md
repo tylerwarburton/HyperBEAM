@@ -81,6 +81,50 @@ reads the slot. That POST returns before the slot is computed, so the bound
 never sees the backlog; the load gate's own path collapses as before (40 msg/s:
 15.1 confirmed; 60: 11.1).
 
+## A read of another process is as of the slot (2026-12-13)
+
+A Lua process may read another process's published state while it computes:
+`ao.resolve("/<pid>~process@1.0/now/<key>")`. Inside a slot that read is
+answered **as of the slot** (`lib_process_asof`): the target's state after the
+longest prefix of its slots stamped below the reader's own assignment stamp.
+Every node that computes the slot, live or replaying it, reads the same thing.
+Read as `now`, the Loan Wolf hub's `Market.Register` listed a market on public
+from public's own view of it, and a replica on RNG, which had none, refused it:
+the market's `Hub.List` was never in the hub's verified outbox, its follower
+stopped at slot 2, and VBK2x and ULxq waited behind it.
+
+- The scheduler stamps every assignment, of any process, later than the one
+  before (`max(previous + 1, wall clock)`), keeps the newest stamp beside the
+  assignments, and starts above it and above each process's last. So on the
+  reader's own scheduler the prefix is decided the moment the reader is
+  assigned. A target on another scheduler is decided once it holds a slot
+  stamped at or after the reader's; until then the slot is not computed (503,
+  `not-yet`), on a live node and in a replica alike.
+- A stamp given and not yet written holds back a same-scheduler read for up
+  to 5 s. Then the read skips it, by one compare-and-swap, and its writer
+  abandons it (the server stops and assigns those slots again): a slot a read
+  skipped is never in the schedule.
+- A live node reads a target it schedules from its own scheduler cache; any
+  other through a verified replica of it. A follower's replica reads every
+  target through a replica (`lib_bridge_replica:as_of_source/3`).
+- Reads of a process's own state, of spawn fields (`/<pid>/<key>`) and reads
+  outside a slot are unchanged.
+
+Audit before the change: in all history only the Loan Wolf hubs read another
+process's `now` (Register: `marketinfo`; Delist: `marketinfo` and 16
+position buckets; `Lock.Register`: `lockinfo`), plus Rugless, which is not
+live. The as-of answer reproduces every recorded one (us3dZEiS's four
+registers replayed; PyYTXbyR's registers read the market's slot 1, its
+delists the target's last slot, on reduce-only markets that only empty).
+
+A follower's index and its replica are one unit (`dev_scheduler_follower`,
+`one_unit/1`): a unit id is kept beside each, a pass that finds them differ
+resets both, and `scheduler-follower-reverify` (`<pid>:<tag>`) resets one
+process's once per tag; the door answers that process's pushes 503 until it
+has. A slot the replica can no longer compute waits, with its reason
+(`/~scheduler@1.0/followers`, `waiting.on = compute`), instead of crashing the
+pass, and a follower shows as `starting` from the moment it starts.
+
 ## Ship gate: ms per game slot (required before a node build ships)
 
 Every functional suite passed on the build that made the test-net game 14x

@@ -68,6 +68,8 @@
 %% that ledger's registration.
 -export([spawned/3, schedulers/2]).
 -export([compute_key/1, compute_modules/1]).
+%% For `lib_process_asof': what a replica reads of another process.
+-export([as_of_source/3]).
 -ifdef(TEST).
 -export([compute/2, compute_path/2, off_compute_modules/1, execution_opts/3]).
 -endif.
@@ -136,8 +138,8 @@
     {<<"bridge-attestor@1.0">>, [bridge_replica]},
     {<<"process@1.0">>, [root, process, process_cache, worker]},
     {<<"scheduler@1.0">>, [root, cache, process]},
-    {<<"lua@5.3a">>, [root, lib, require]},
-    {<<"lua-patch@1.0">>, [root, patch_exec]},
+    {<<"lua@5.3a">>, [root, lib, require, process_asof, process]},
+    {<<"lua-patch@1.0">>, [root, patch_exec, process_asof, process]},
     {<<"message@1.0">>, [root]},
     {<<"structured@1.0">>, [root]},
     {<<"httpsig@1.0">>, [root, arweave_common, conv, siginfo]},
@@ -413,11 +415,18 @@ load(Pusd, Url, NodeOpts, Dir, OnOtherBuild) ->
     ok = hb_store_cold:register_source(Verified),
     % Nothing computed here: start from this build's newest replica snapshot
     % on the cold tier, if there is one (`hb_store_cold').
-    case ComputedTo =:= -1 andalso newest_snapshot(Computed, Pusd) =:= -1 of
+    % A follower never does (`replica-restore' false): it needs every slot
+    % after its index computed, not a state past them.
+    case ComputedTo =:= -1 andalso newest_snapshot(Computed, Pusd) =:= -1
+            andalso hb_opts:get(<<"replica-restore">>, true, NodeOpts) =/= false of
         true -> _ = hb_store_cold:restore_replica(Pusd, Computed, NodeOpts, -1);
         false -> ok
     end,
-    ROpts = execution_opts(NodeOpts, Verified, Computed),
+    ROpts =
+        (execution_opts(NodeOpts, Verified, Computed))#{
+            <<"process-as-of-source">> =>
+                as_of_source(NodeOpts, as_of_dir(Dir), fun(_) -> Url end)
+        },
     R = #{ pusd => Pusd, url => Url, opts => ROpts, http => NodeOpts,
         verified => Verified, cursor => Cursor, compute => Key,
         proc => undefined, schedulers => [], scheduler_device => <<"scheduler@1.0">>,
@@ -427,6 +436,104 @@ load(Pusd, Url, NodeOpts, Dir, OnOtherBuild) ->
     R1#{ computed := min(Slot, ComputedTo) }.
 
 lmdb(Name) -> #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Name }.
+
+%%% Reading other processes as of a slot -------------------------------------
+
+%% Where a replica keeps the replicas of the processes it reads.
+as_of_dir(Dir) ->
+    case binary:longest_common_suffix([Dir, <<"/asof">>]) of
+        5 -> Dir;
+        _ -> <<Dir/binary, "/asof">>
+    end.
+
+%% @doc What a replica reads of another process while it computes a slot
+%% (`lib_process_asof'): only what it verified of it, in a replica of that
+%% process under `Dir', from the scheduler `UrlFor(Target)' names. The same
+%% verification as this replica's own: each assignment its scheduler signed,
+%% in the chain; nothing the URL says is believed.
+as_of_source(NodeOpts, Dir, UrlFor) ->
+    Get = fun(Target) -> as_of_replica(Target, NodeOpts, Dir, UrlFor) end,
+    #{
+        tag => {replica, Dir},
+        definition =>
+            fun(Target) ->
+                case Get(Target) of
+                    undefined -> not_found;
+                    #{ proc := undefined, stopped := Why } ->
+                        {not_yet, as_of_why(Target, Why)};
+                    #{ proc := Proc } -> {ok, Proc}
+                end
+            end,
+        head =>
+            fun(Target, T, _Same) ->
+                case Get(Target) of
+                    undefined -> -1;
+                    R -> as_of_head(Target, T, R, Dir)
+                end
+            end,
+        timestamp =>
+            fun(Target, S) ->
+                #{ opts := ROpts, scheduler_device := Device } = Get(Target),
+                {ok, A} = hb_cache:read(slot_path(Target, S, Device), ROpts),
+                hb_util:int(hb_maps:get(<<"timestamp">>,
+                    hb_cache:ensure_all_loaded(A, ROpts), 0, ROpts))
+            end,
+        state =>
+            fun(Target, N) ->
+                case compute(Get(Target), N) of
+                    {ok, State} -> {ok, State};
+                    error -> {not_yet, did_not_compute(N)}
+                end
+            end
+    }.
+
+%% The replica of `Target' this process holds, loaded once.
+as_of_replica(Target, NodeOpts, Dir, UrlFor) ->
+    Key = {?MODULE, as_of, Dir, Target},
+    case get(Key) of
+        undefined ->
+            case UrlFor(Target) of
+                undefined -> undefined;
+                Url ->
+                    R = load(Target, Url, NodeOpts, Dir, keep),
+                    put(Key, R),
+                    R
+            end;
+        R -> R
+    end.
+
+%% The last slot `Target''s replica verified, once that is enough to read it
+%% as of `T': it holds a slot stamped at or after `T', or it is at the head of
+%% the schedule. Verifies further until then; `{not_yet, Why}' when it cannot.
+as_of_head(Target, T, R = #{ slot := Slot }, Dir) ->
+    Stamp = fun(S) ->
+        {ok, A} = hb_cache:read(slot_path(Target, S, maps:get(scheduler_device, R)),
+            maps:get(opts, R)),
+        hb_util:int(hb_maps:get(<<"timestamp">>,
+            hb_cache:ensure_all_loaded(A, maps:get(opts, R)), 0, maps:get(opts, R)))
+    end,
+    AtHead = maps:get(head, R) =/= undefined andalso Slot >= maps:get(head, R)
+        andalso maps:get(stopped, R) =:= null,
+    case Slot >= 0 andalso Stamp(Slot) >= T of
+        true -> Slot;
+        false when AtHead -> Slot;
+        false ->
+            R1 = #{ slot := Slot1 } = forward(R),
+            put({?MODULE, as_of, Dir, Target}, R1),
+            case Slot1 > Slot of
+                true -> as_of_head(Target, T, R1, Dir);
+                false ->
+                    case maps:get(stopped, R1) of
+                        null -> Slot1;
+                        Why -> {not_yet, as_of_why(Target, Why)}
+                    end
+            end
+    end.
+
+as_of_why(Target, Why) when is_binary(Why) ->
+    <<"reading ", Target/binary, ": ", Why/binary>>;
+as_of_why(Target, _) ->
+    <<"reading ", Target/binary, ": not available yet">>.
 
 %% The newest snapshot slot in a computed store, or -1.
 newest_snapshot(Computed, Pusd) ->

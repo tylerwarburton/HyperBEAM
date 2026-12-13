@@ -18,7 +18,7 @@
 %%% worker. The device deliberately does not change `lua@5.3a' semantics.
 -module(dev_lua_patch).
 -implements(<<"lua-patch@1.0">>).
--device_libraries([lib_patch_exec]).
+-device_libraries([lib_patch_exec, lib_process, lib_process_asof, lib_bridge_replica, lib_arweave_scheduler_blocks]).
 -export([device_info/1, init/3, compute/4, snapshot/3, normalize/3, functions/3]).
 -export([head_to_head_benchmark/2, incremental_gc_benchmark/3]).
 -include("include/hb.hrl").
@@ -105,7 +105,7 @@ compute(Key, RawBase, RawReq, Opts) ->
         luerl:put_private(
             <<"host-errors">>,
             case InSlot of true -> raise; false -> lua end,
-            luerl:put_private(<<"node-message">>, Opts, State)
+            luerl:put_private(<<"node-message">>, lib_process_asof:node_message(InSlot, Base, Req, Opts), State)
         ),
     Response =
         try call_lua(Function, lib_patch_exec:encode(InputParams, luerl, Opts),
@@ -241,6 +241,12 @@ process_response({lua_error, RawError, State}, _Base, _Priv, Opts) ->
         end,
     lib_patch_exec:error_result(Error);
 process_response({error, Reason, Trace}, _Base, _Priv, _Opts) ->
+    case lib_process_asof:not_yet(Reason) of
+        {true, Why} -> lib_process_asof:not_yet_error_result(Why);
+        false -> erlang_error(Reason, Trace)
+    end.
+
+erlang_error(Reason, Trace) ->
     {error, #{
         <<"status">> => 500,
         <<"body">> =>
@@ -1323,6 +1329,75 @@ now_http_read_does_not_store_state_test_() ->
         Compute(3),
         ?assertMatch({ok, <<"4">>}, Get(<<"now/count">>))
     end}.
+
+%% @doc A process that reads another while it computes reads it as of its
+%% slot (`lib_process_asof'): the target's slots assigned after the reader's
+%% are not read, though this node computed them before it computed the
+%% reader, and a replica that computes the reader later, with the target
+%% further on still, puts the same entry in its outbox, byte for byte.
+as_of_read_is_the_same_live_and_replayed_test_() ->
+    {timeout, 180, fun as_of_read_is_the_same_live_and_replayed/0}.
+
+as_of_read_is_the_same_live_and_replayed() ->
+    hb:init(),
+    Opts = #{
+        <<"store">> => hb_test_utils:test_store(hb_store_lmdb),
+        <<"priv-wallet">> => ar_wallet:new(),
+        <<"port">> => 10000 + rand:uniform(20000),
+        <<"process-workers">> => false,
+        <<"spawn-worker">> => false,
+        <<"scheduler-publish-remote">> => false,
+        <<"scheduling-mode">> => local_confirmation
+    },
+    Node = hb_http_server:start_node(Opts),
+    Counter = delta_process(Opts, <<
+        "N = N or 0\n"
+        "function compute(req)\n"
+        "  N = N + 1\n"
+        "  return { patches = {{ path = '/count', value = tostring(N) }}, results = {} }\n"
+        "end\n">>),
+    CounterID = hb_util:human_id(hb_message:id(Counter, all, Opts)),
+    Reader = delta_process(Opts, <<
+        "function compute(req)\n"
+        "  local ok, status, value = pcall(ao.resolve, '/", CounterID/binary,
+            "~process@1.0/now/count')\n"
+        "  local seen = (ok and status == 'ok') and tostring(value) or 'none'\n"
+        "  return { patches = {{ path = '/seen', value = seen }},\n"
+        "    results = { outbox = { ['read'] = { target = '", CounterID/binary,
+            "', action = 'Saw', count = seen } } } }\n"
+        "end\n">>),
+    ReaderID = hb_util:human_id(hb_message:id(Reader, all, Opts)),
+    {ok, _} = hb_cache:write(Counter, Opts),
+    {ok, _} = hb_cache:write(Reader, Opts),
+    Schedule = fun(P, N) -> {ok, _} = hb_ao:resolve(P, schedule_request(P, N, Opts), Opts) end,
+    Compute = fun(P, Slot) ->
+        hb_ao:resolve(P, #{ <<"path">> => <<"compute">>, <<"slot">> => Slot }, Opts)
+    end,
+    % The counter's slots 0 and 1, then the reader's 0 and 1, then two more
+    % of the counter's, computed before the reader is.
+    lists:foreach(fun({P, N}) -> Schedule(P, N) end,
+        [{Counter, 1}, {Counter, 2}, {Reader, 1}, {Reader, 2}, {Counter, 3}, {Counter, 4}]),
+    {ok, C3} = Compute(Counter, 3),
+    ?assertEqual(<<"4">>, hb_ao:get(<<"count">>, C3, Opts)),
+    {ok, R1} = Compute(Reader, 1),
+    ?assertEqual(<<"2">>, hb_ao:get(<<"seen">>, R1, Opts)),
+    Outbox = fun(State, O) ->
+        hb_private:reset(hb_cache:ensure_all_loaded(
+            hb_ao:get(<<"results/outbox">>, State, not_found, O), O))
+    end,
+    Live = Outbox(R1, Opts),
+    ?assertMatch(#{ <<"read">> := #{ <<"count">> := <<"2">> } }, Live),
+    % The counter goes on; a replica computes the reader from the node's
+    % schedule, reading the counter only as it verified it.
+    Schedule(Counter, 5),
+    Dir = <<"/tmp/asof-replica-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+    R = lib_bridge_replica:forward(lib_bridge_replica:load(ReaderID, hb_util:bin(Node), Opts, Dir, keep)),
+    ?assert(maps:get(slot, R) >= 1),
+    {ok, Replayed} = lib_bridge_replica:compute(R, 1),
+    ?assertEqual(<<"2">>, hb_ao:get(<<"seen">>, Replayed, maps:get(opts, R))),
+    Replica = Outbox(Replayed, maps:get(opts, R)),
+    ?assertEqual(hb_message:id(Live, all, Opts), hb_message:id(Replica, all, Opts)),
+    ?assertEqual(Live, Replica).
 
 %% @doc Run `Fun' and count the `hb_cache:write/2' calls, in any process, whose
 %% message is a process state (it carries `last-action').
