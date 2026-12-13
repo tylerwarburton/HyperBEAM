@@ -163,8 +163,11 @@
 
 %% Posts in flight to one target, at most.
 -define(TARGET_INFLIGHT, 8).
-%% Gateway lookups in flight from one deliverer, at most.
+%% Gateway lookups in flight from one deliverer, at most, for targets with
+%% any entry that is not a notice (`lookup/3').
 -define(LOOKUPS, 4).
+%% Notice-only lookups in flight when no host is paced (`notice_slots/1').
+-define(NOTICE_LOOKUPS_UNPACED, 16).
 %% How many more of a target's entries a step signs with the ones it posts.
 -define(SIGN_AHEAD, 16).
 %% How often a deliverer looks for waited-on slots left only with lookups.
@@ -565,8 +568,11 @@ start_state(ProcID, Opts) ->
 %%             | missing, while it is owed anything
 %%   hints     Target => {Codec, Location} it last asked to be signed with,
 %%             kept while the deliverer runs
-%%   helpers   Pid => {Monitor, {post, Slot, Key} | {lookup, Target}, StartedMs}
+%%   helpers   Pid => {Monitor, {post, Slot, Key} | {lookup, Target}
+%%             | {notice, Target}, StartedMs}
 %%   lookups   targets waiting for one of the `?LOOKUPS' lookup places
+%%   notices   notice-only targets waiting for a place in their own lane
+%%             (`free_notice' of `notice_slots/1')
 %%   timers    gb_set of {DueMs, Slot, Key}: entries backing off
 %%   touched   targets to move in the next step
 %%   signed    Slot => #{ Key => Signed }: signed this step, not in `q' yet
@@ -591,6 +597,8 @@ fresh(State = #{ opts := Opts }) ->
         helpers => #{},
         lookups => queue:new(),
         free_lookups => ?LOOKUPS,
+        notices => queue:new(),
+        free_notice => notice_slots(Opts),
         timers => gb_sets:empty(),
         touched => #{},
         signed => #{},
@@ -789,6 +797,9 @@ handle({looked_up, Pid, Result}, State = #{ helpers := Helpers }) ->
         {{Mon, {lookup, Target}, _}, Rest} ->
             erlang:demonitor(Mon, [flush]),
             looked_up(Target, Result, State#{ helpers := Rest });
+        {{Mon, {notice, Target}, _}, Rest} ->
+            erlang:demonitor(Mon, [flush]),
+            notice_looked_up(Target, Result, State#{ helpers := Rest });
         _ -> State
     end;
 handle({'DOWN', _Mon, process, Pid, Reason}, State = #{ helpers := Helpers, proc_id := ProcID }) ->
@@ -802,6 +813,8 @@ handle({'DOWN', _Mon, process, Pid, Reason}, State = #{ helpers := Helpers, proc
             backoff(Slot, Key, landed(Slot, Key, State#{ helpers := Rest }));
         {{_, {lookup, Target}, _}, Rest} ->
             looked_up(Target, {error, {lookup_crashed, Reason}}, State#{ helpers := Rest });
+        {{_, {notice, Target}, _}, Rest} ->
+            notice_looked_up(Target, {error, {lookup_crashed, Reason}}, State#{ helpers := Rest });
         _ -> State
     end;
 handle({lookup_retry, Target}, State = #{ targets := Targets }) ->
@@ -899,7 +912,8 @@ add_slot(Slot, Outbox, Signed, State = #{ slots := Slots, done := Done }) ->
                         end,
                     enqueue(Slot, Key,
                         Acc#{
-                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q } },
+                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q,
+                                notice => notice(maps:get(Key, Outbox)) } },
                             owed := Owed#{ Target => maps:get(Target, Owed, 0) + 1 }
                         })
             end
@@ -1210,9 +1224,23 @@ target_process(Target, State = #{ targets := Targets, opts := Opts }) ->
 missing_ttl(Opts) ->
     hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts).
 
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
+%% A target whose queued entries are all notices (`Credit-Notice',
+%% `Debit-Notice', ...) is most often a wallet: a bulk payout or an airdrop
+%% notifies thousands, none of them a process anywhere, and each is looked up
+%% the same way any target is (`read_target/2', every source, a miss proven
+%% only twice). They have a lane of their own, so a message to a process never
+%% queues behind them (public, 2026-12-13: 25,000 YAP and WIN notices, four
+%% hours old), and as many places as the node's slowest paced host keeps busy
+%% without making anyone wait past `http-gate-max-wait-ms' (`notice_slots/1').
+lookup(Target, Delay, State) ->
+    case notice_only(Target, State) of
+        true -> lookup_notice(Target, Delay, State);
+        false -> lookup_one(Target, Delay, State)
+    end.
+
+lookup_one(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
     State#{ targets := Targets#{ Target => {looking, Delay} }, lookups := queue:in(Target, Waiting) };
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
+lookup_one(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
     ServerID = get(server_id),
     Self = self(),
     {Pid, Mon} =
@@ -1226,9 +1254,59 @@ lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpe
         helpers := Helpers#{ Pid => {Mon, {lookup, Target}, now_ms()} }
     }.
 
+lookup_notice(Target, Delay, State = #{ targets := Targets, free_notice := 0, notices := Waiting }) ->
+    State#{ targets := Targets#{ Target => {looking, Delay} }, notices := queue:in(Target, Waiting) };
+lookup_notice(Target, Delay, State = #{ targets := Targets, free_notice := Free, helpers := Helpers, opts := Opts }) ->
+    ServerID = get(server_id),
+    Self = self(),
+    {Pid, Mon} =
+        spawn_monitor(fun() ->
+            put(server_id, ServerID),
+            Self ! {looked_up, self(), read_target(Target, Opts)}
+        end),
+    State#{
+        targets := Targets#{ Target => {looking, Delay} },
+        free_notice := Free - 1,
+        helpers := Helpers#{ Pid => {Mon, {notice, Target}, now_ms()} }
+    }.
+
+%% Whether every queued entry of `Target' is a notice.
+notice_only(Target, #{ queues := Queues, entries := Entries }) ->
+    Queued = queue:to_list(maps:get(Target, Queues, queue:new())),
+    Queued =/= [] andalso
+        lists:all(fun(E) -> maps:get(notice, maps:get(E, Entries, #{}), false) end, Queued).
+
+%% Whether an outbox entry is a notice: an action ending in `-Notice'.
+notice(Msg) when is_map(Msg) ->
+    case hb_maps:get(<<"action">>, Msg, undefined, #{}) of
+        A when is_binary(A), byte_size(A) > 7 ->
+            string:lowercase(binary:part(A, byte_size(A) - 7, 7)) == <<"-notice">>;
+        _ -> false
+    end;
+notice(_) -> false.
+
+%% The notice lane's places: what the slowest host in `http-gate-rates'
+%% serves in half of `http-gate-max-wait-ms', so a lookup's turn at the gate
+%% never waits long enough to be refused there, and a lookup in the other
+%% lane waits at most that half behind them. Never fewer than `?LOOKUPS'.
+notice_slots(Opts) ->
+    Rates = [R || R <- maps:values(hb_opts:get(http_gate_rates, #{}, Opts)),
+        is_number(R), R > 0],
+    MaxWaitMs = hb_util:int(hb_opts:get(http_gate_max_wait_ms, 5000, Opts)),
+    case Rates of
+        [] -> ?NOTICE_LOOKUPS_UNPACED;
+        _ -> max(?LOOKUPS, trunc(lists:min(Rates) * MaxWaitMs / 2000))
+    end.
+
 %% A lookup answered: its place goes to the next target waiting for one.
-looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_lookups := Free }) ->
-    State2 =
+looked_up(Target, Result, State = #{ free_lookups := Free }) ->
+    next_lookup((resolve(Target, Result, State))#{ free_lookups := Free + 1 }).
+
+notice_looked_up(Target, Result, State = #{ free_notice := Free }) ->
+    next_notice((resolve(Target, Result, State))#{ free_notice := Free + 1 }).
+
+%% What a lookup found for a target it was looking for.
+resolve(Target, Result, State = #{ targets := Targets, opts := Opts }) ->
         case Targets of
             #{ Target := {looking, Delay} } ->
                 case Result of
@@ -1256,8 +1334,7 @@ looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_look
                         State#{ targets := Targets#{ Target := {waiting, Next} } }
                 end;
             _ -> State
-        end,
-    next_lookup(State2#{ free_lookups := Free + 1 }).
+        end.
 
 next_lookup(State = #{ lookups := Waiting, targets := Targets }) ->
     case queue:out(Waiting) of
@@ -1265,8 +1342,19 @@ next_lookup(State = #{ lookups := Waiting, targets := Targets }) ->
         {{value, Target}, Rest} ->
             case Targets of
                 #{ Target := {looking, Delay} } ->
-                    lookup(Target, Delay, State#{ lookups := Rest });
+                    lookup_one(Target, Delay, State#{ lookups := Rest });
                 _ -> next_lookup(State#{ lookups := Rest })
+            end
+    end.
+
+next_notice(State = #{ notices := Waiting, targets := Targets }) ->
+    case queue:out(Waiting) of
+        {empty, _} -> State;
+        {{value, Target}, Rest} ->
+            case Targets of
+                #{ Target := {looking, Delay} } ->
+                    lookup_notice(Target, Delay, State#{ notices := Rest });
+                _ -> next_notice(State#{ notices := Rest })
             end
     end.
 
@@ -2661,6 +2749,113 @@ soft_miss_then_found_test() ->
     timer:sleep(250),
     ?assertEqual({error, not_found}, read_target(Wallet, Opts)),
     ?assert(missing(Wallet, 3600, Opts)).
+
+%% @doc Notice-only targets have their own lane, sized by the paced hosts; a
+%% target with any other entry never waits behind them (public, 2026-12-13:
+%% 25,000 YAP and WIN notices to wallets held the node's lookups for hours).
+notice_lane_test() ->
+    ?assert(notice(#{ <<"action">> => <<"Credit-Notice">> })),
+    ?assert(notice(#{ <<"action">> => <<"debit-notice">> })),
+    ?assertNot(notice(#{ <<"action">> => <<"Hello">> })),
+    ?assertNot(notice(#{ <<"action">> => <<"Notice">> })),
+    ?assertNot(notice(#{})),
+    ?assertEqual(20, notice_slots(#{ <<"http-gate-rates">> => #{ <<"arweave.net">> => 8, <<"b.test">> => 50 } })),
+    ?assertEqual(?LOOKUPS, notice_slots(#{ <<"http-gate-rates">> => #{ <<"slow.test">> => 1 } })),
+    ?assertEqual(?NOTICE_LOOKUPS_UNPACED, notice_slots(#{ <<"http-gate-rates">> => #{} })),
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"store">> => [Store] },
+    ok = hb_store:start([Store], #{}, Opts),
+    Id = fun() -> hb_util:human_id(crypto:strong_rand_bytes(32)) end,
+    Wallets = [Id() || _ <- lists:seq(1, 5)],
+    P = Id(),
+    Entry = fun(N, T, Notice) -> {{N, <<"1">>}, #{ target => T, q => new, notice => Notice }} end,
+    Es = [Entry(N, W, true) || {N, W} <- lists:zip(lists:seq(1, 5), Wallets)] ++ [Entry(6, P, false)],
+    St0 = #{ targets => #{}, helpers => #{}, opts => Opts,
+        queues => maps:from_list([{T, queue:from_list([K])} || {K, #{ target := T }} <- Es]),
+        entries => maps:from_list(Es),
+        lookups => queue:new(), free_lookups => ?LOOKUPS, notices => queue:new(), free_notice => 2 },
+    ?assert(notice_only(hd(Wallets), St0)),
+    ?assertNot(notice_only(P, St0)),
+    St1 = lists:foldl(fun(W, S) -> lookup(W, undefined, S) end, St0, Wallets),
+    ?assertMatch(#{ free_notice := 0, free_lookups := ?LOOKUPS }, St1),
+    ?assertEqual(3, queue:len(maps:get(notices, St1))),
+    % The process target is looked up at once, whatever the notices queue.
+    St2 = lookup(P, undefined, St1),
+    ?assertEqual(?LOOKUPS - 1, maps:get(free_lookups, St2)),
+    ?assertMatch(#{ P := {looking, undefined} }, maps:get(targets, St2)),
+    % A notice lookup answered frees its place for the next waiting notice.
+    St3 = notice_looked_up(hd(Wallets), {error, {soft_miss, 60000}}, St2),
+    ?assertEqual(0, maps:get(free_notice, St3)),
+    ?assertEqual(2, queue:len(maps:get(notices, St3))),
+    timer:sleep(200),
+    flush_looked_up().
+
+flush_looked_up() ->
+    receive {looked_up, _, _} -> flush_looked_up() after 0 -> ok end.
+
+%% @doc The drain of `HB_NOTICE_DRAIN' wallets (e.g. 3247) through a real
+%% gateway, as a node's stores reach it: the old single lane (four places)
+%% against the notice lane (`notice_slots/1' places), both passes of each
+%% (the first, and the confirming one; the window between them is the same
+%% for both). Run only when asked, once.
+notice_drain_measure_test_() ->
+    case os:getenv("HB_NOTICE_DRAIN") =/= false andalso ets:whereis(notice_drain_measured) == undefined of
+        false -> [];
+        true ->
+            ets:new(notice_drain_measured, [named_table, public]),
+            {timeout, 14400, fun() -> notice_drain(list_to_integer(os:getenv("HB_NOTICE_DRAIN"))) end}
+    end.
+notice_drain(N) ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Gw = #{ <<"store-module">> => hb_store_gateway, <<"local-store">> => [Store] },
+    Opts = #{ <<"store">> => [Store,
+            #{ <<"store-module">> => hb_store_remote_node, <<"node">> => <<"https://arweave.net">>,
+                <<"local-store">> => [Store] },
+            Gw#{ <<"subindex">> => [#{ <<"name">> => <<"Data-Protocol">>, <<"value">> => <<"ao">> }] }, Gw],
+        <<"http-gate-rates">> => #{ <<"arweave.net">> => 8, <<"turbo-gateway.com">> => 8,
+            <<"ar-io.dev">> => 8, <<"ardrive.net">> => 8 },
+        <<"push-missing-confirm-ms">> => 1, <<"priv-wallet">> => ar_wallet:new() },
+    ok = hb_store:start([Store], #{}, Opts),
+    Ids = fun(K) -> [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, K)] end,
+    Say = fun(F, A) -> io:format(user, "~nnotice drain: " ++ F ++ "~n", A) end,
+    Pass = fun(Ts, Places) ->
+        {Us, Rs} = timer:tc(fun() -> drain_map(fun(T) -> read_target(T, Opts) end, Ts, Places) end),
+        {Us / 1.0e6, length([x || {error, not_found} <- Rs]), length([x || {error, {soft_miss, _}} <- Rs]),
+            length(Rs) - length([x || {error, not_found} <- Rs]) - length([x || {error, {soft_miss, _}} <- Rs])}
+    end,
+    Sample = min(N, 40),
+    Old = Ids(Sample),
+    {O1, _, _, OE1} = Pass(Old, ?LOOKUPS),
+    timer:sleep(5),
+    {O2, OP, _, OE2} = Pass(Old, ?LOOKUPS),
+    Say("old lane, ~p places: ~p wallets ~.1f s + ~.1f s (~p proven, ~p errors): ~.1f min for ~p",
+        [?LOOKUPS, Sample, O1, O2, OP, OE1 + OE2, (O1 + O2) / Sample * N / 60, N]),
+    Places = notice_slots(Opts),
+    New = Ids(N),
+    {N1, _, S1, E1} = Pass(New, Places),
+    Say("notice lane, ~p places: first pass ~.1f s (~p soft, ~p errors)", [Places, N1, S1, E1]),
+    timer:sleep(5),
+    {N2, P2, _, E2} = Pass(New, Places),
+    Say("notice lane, ~p places: confirming pass ~.1f s (~p proven, ~p errors); total ~.1f min for ~p",
+        [Places, N2, P2, E2, (N1 + N2) / 60, N]).
+
+%% `F' over `Xs', at most `N' at a time, results in order.
+drain_map(F, Xs, N) ->
+    Self = self(),
+    {Running, Rest} = lists:split(min(N, length(Xs)), lists:zip(lists:seq(1, length(Xs)), Xs)),
+    [spawn_link(fun() -> Self ! {drain, I, F(X)} end) || {I, X} <- Running],
+    drain_collect(F, Rest, length(Running), #{}).
+drain_collect(_F, [], 0, Acc) -> [V || {_, V} <- lists:sort(maps:to_list(Acc))];
+drain_collect(F, Rest, Live, Acc) ->
+    receive {drain, I, V} ->
+        Self = self(),
+        case Rest of
+            [{J, X} | More] ->
+                spawn_link(fun() -> Self ! {drain, J, F(X)} end),
+                drain_collect(F, More, Live, Acc#{ I => V });
+            [] -> drain_collect(F, [], Live - 1, Acc#{ I => V })
+        end
+    end.
 
 %% @doc A proven miss outlives the in-memory table (a restart): read back from
 %% the delivery store, aged as written; a stale one is not a miss.
