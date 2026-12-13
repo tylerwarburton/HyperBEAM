@@ -112,6 +112,7 @@
 -export([set_opts/1, set_opts/2, get_opts/0, get_opts/1, with_node_committer/1]).
 -export([update_opts/2, set_default_opts/1, set_proc_server_id/1]).
 -export([static/3, static/4]).
+-export([await_listener/1]).
 -export([start_node/0, start_node/1]).
 -export([install_tls/2]).
 -export([resolve_request/3, error_reply/4, commit_reply/3]).
@@ -220,11 +221,11 @@ start(Opts) ->
         gun,
         os_mon
     ]),
-    hb:init(),
-    BaseOpts = set_default_opts(Opts),
-    ok = hb_process_sampler:ensure_started(BaseOpts),
-    ok = hb_system_monitor:ensure_started(BaseOpts),
-    {ok, Listener, _Port} = new_server(BaseOpts),
+    boot_phase(init, fun() -> hb:init() end),
+    BaseOpts = boot_phase(default_opts, fun() -> set_default_opts(Opts) end),
+    ok = boot_phase(sampler, fun() -> hb_process_sampler:ensure_started(BaseOpts) end),
+    ok = boot_phase(system_monitor, fun() -> hb_system_monitor:ensure_started(BaseOpts) end),
+    {ok, Listener, _Port} = boot_phase(new_server, fun() -> new_server(BaseOpts) end),
     {ok, Listener}.
 
 %% @doc Print the greeter message to the console if we are not running tests.
@@ -390,6 +391,32 @@ advertise_delivery(NodeMsg) ->
 %% that is owed an outbox delivery from before the restart
 %% (`process@1.0/deliveries'). It runs in the background and never fails the
 %% start.
+%% Run one step of the node's start, and say how long it took: what keeps a
+%% node from serving after a restart is read off its own log (Paralith,
+%% 2026-12-10: seven minutes between its banner and a bound listener).
+boot_phase(Name, Fun) ->
+    T0 = erlang:monotonic_time(millisecond),
+    Res = Fun(),
+    ?event(warning, {boot_phase, Name, {ms, erlang:monotonic_time(millisecond) - T0}}),
+    Res.
+
+start_gas_ledger(NodeMsg) ->
+    case hb_opts:get(gas_desk, undefined, NodeMsg) of
+        undefined -> ok;
+        _ ->
+            spawn(fun() ->
+                T0 = erlang:monotonic_time(millisecond),
+                try
+                    {ok, Ledger} = hb_device_load:reference(<<"gas-ledger@1.0">>, NodeMsg),
+                    ok = Ledger:boot(NodeMsg),
+                    ?event(warning, {boot_gas_ledger_up,
+                        {ms, erlang:monotonic_time(millisecond) - T0}})
+                catch Class:Reason ->
+                    ?event(warning, {boot_gas_ledger_failed, {class, Class}, {reason, Reason}})
+                end
+            end)
+    end.
+
 start_delivery_sweep(NodeMsg) ->
     spawn(fun() ->
         timer:sleep(1000),
@@ -462,6 +489,7 @@ arweave_follow(Interval, NodeMsg) ->
 %% before it is used to configure the server. The `start' hook expects gives and
 %% expects the node message to be in the `body' key.
 new_server(RawNodeMsg) ->
+    persistent_term:put({?MODULE, booting}, true),
     RawNodeMsgWithDefaults =
         hb_maps:merge(
             hb_opts:default_message_with_env(),
@@ -469,7 +497,7 @@ new_server(RawNodeMsg) ->
         ),
     HookMsg = #{ <<"body">> => RawNodeMsgWithDefaults },
     NodeMsg =
-        case hb_hook:on(<<"start">>, HookMsg, RawNodeMsgWithDefaults) of
+        case boot_phase(start_hook, fun() -> hb_hook:on(<<"start">>, HookMsg, RawNodeMsgWithDefaults) end) of
             {ok, #{ <<"body">> := NodeMsgAfterHook }} ->
                 % With an `irreplaceable-store', start it, make it the
                 % scheduler's store and add it (read-only) to the node's
@@ -477,14 +505,11 @@ new_server(RawNodeMsg) ->
                 % Then start store retention, if it is on.
                 % Store modules as atoms, whatever the config format gave.
                 NodeMsgIrr =
-                    advertise_delivery(
-                        hb_store_irreplaceable:node_message(
-                            hb_store:normalize_opts(NodeMsgAfterHook))),
-                _ = hb_store_retention:maybe_start(NodeMsgIrr),
-                _ = hb_store_cold:maybe_start(NodeMsgIrr),
-                _ = start_delivery_sweep(NodeMsgIrr),
-                _ = start_fingerprint_sweep(NodeMsgIrr),
-                _ = start_arweave_follow(NodeMsgIrr),
+                    boot_phase(stores, fun() ->
+                        advertise_delivery(
+                            hb_store_irreplaceable:node_message(
+                                hb_store:normalize_opts(NodeMsgAfterHook)))
+                    end),
                 NodeMsgIrr;
             Unexpected ->
                 ?event(http,
@@ -520,6 +545,9 @@ new_server(RawNodeMsg) ->
     % Put server ID into node message so it's possible to update current server
     % params.
     NodeMsgWithID = hb_maps:put(<<"http-server">>, ServerID, NodeMsg),
+    % The gas ledger loads beside the listener, from this node message: a
+    % write whose gas needs it waits for it alone, and nothing else does.
+    _ = start_gas_ledger(NodeMsgWithID),
     hb_phase_timer:configure(NodeMsg),
     ProtoOpts = listener_protocol_options(ServerID, NodeMsgWithID),
     PrometheusOpts =
@@ -557,7 +585,13 @@ new_server(RawNodeMsg) ->
         _ -> prepare_tls(TLS, Wallet, ServerID, NodeMsg)
     end,
     admission_start(ServerID, NodeMsg),
-    {Port, Listener} = try
+    {Port, Listener} =
+        boot_phase(listener,
+            fun() -> start_listener(Protocol, TLSOpts, TLS, ServerID, PrometheusOpts, NodeMsg) end),
+    finish_server(Port, Listener, TLS, NodeMsg, NodeMsgWithID, ServerID, Protocol).
+
+start_listener(Protocol, TLSOpts, TLS, ServerID, PrometheusOpts, NodeMsg) ->
+    try
         case case {Protocol, TLSOpts} of
                 {http3, []} -> start_http3(ServerID, PrometheusOpts, NodeMsg);
                 {Pro, _} when Pro =:= http2; Pro =:= http1 ->
@@ -572,7 +606,9 @@ new_server(RawNodeMsg) ->
         Class:StartReason:Stack ->
             case TLS of false -> ok; _ -> stop_tls(ServerID) end,
             erlang:raise(Class, StartReason, Stack)
-    end,
+    end.
+
+finish_server(Port, Listener, TLS, NodeMsg, NodeMsgWithID, ServerID, Protocol) ->
     % Update the node message with the actual port that was used, in the event
     % that the OS assigned a different port. This happens, for example, when we
     % use port 0.
@@ -592,7 +628,39 @@ new_server(RawNodeMsg) ->
         }
     ),
     set_proc_server_id(ServerID),
+    % Catch-up runs behind the listener, never ahead of it: on Paralith the
+    % listener bound seven minutes after the node started (2026-12-10) while
+    % sweeps, retention, the cold tier and the bridge's replicas loaded.
+    persistent_term:erase({?MODULE, booting}),
+    start_behind(NodeMsg),
     {ok, Listener, Port}.
+
+%% The node's background work, started once the listener is bound.
+start_behind(NodeMsg) ->
+    _ = boot_phase(retention, fun() -> hb_store_retention:maybe_start(NodeMsg) end),
+    _ = boot_phase(cold_tier, fun() -> hb_store_cold:maybe_start(NodeMsg) end),
+    _ = start_delivery_sweep(NodeMsg),
+    _ = start_fingerprint_sweep(NodeMsg),
+    _ = start_arweave_follow(NodeMsg),
+    ok.
+
+%% @doc Wait, as long as `Timeout' ms, while a node start is binding its
+%% listener: a loop a `start' hook spawned (the bridge attestor, the RNG
+%% validator) begins its work behind the listener. Returns at once when no
+%% start is in progress.
+await_listener(Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    await_listener_until(Deadline).
+
+await_listener_until(Deadline) ->
+    case persistent_term:get({?MODULE, booting}, false) of
+        false -> ok;
+        true ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(500), await_listener_until(Deadline);
+                false -> ok
+            end
+    end.
 
 prepare_tls(false, _Wallet, ServerID, _NodeMsg) ->
     stop_tls(ServerID),

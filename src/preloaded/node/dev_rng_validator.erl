@@ -118,6 +118,8 @@ config(Opts) ->
 %%% The loop ------------------------------------------------------------------
 
 init(Cfg, Opts) ->
+    % Behind the node's listener, never ahead of it.
+    hb_http_server:await_listener(120000),
     St = initial_state(Cfg, Opts),
     ?event(rng_validator, {started, maps:get(me, St)}),
     self() ! pass,

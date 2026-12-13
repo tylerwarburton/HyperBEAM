@@ -409,6 +409,8 @@ served_table(Slot) -> list_to_atom(atom_to_list(?SERVED) ++ "_" ++ integer_to_li
 init(Cfg0, Opts) -> init(1, Cfg0, Opts).
 
 init(Slot, Cfg0, Opts) ->
+    % Its replicas load behind the node's listener, never ahead of it.
+    hb_http_server:await_listener(120000),
     St = (initial_state(Cfg0, Opts))#{ slot => Slot },
     ?event(bridge, {started, Slot, {ao, maps:get(me, St)}}),
     serve(Slot, {keys, maps:get(public, St)}),
