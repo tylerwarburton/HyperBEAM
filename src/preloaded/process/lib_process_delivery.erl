@@ -2092,13 +2092,9 @@ read_chain(Target, TTL, Opts) ->
 %% asked of the gateway in one GraphQL query: the IDs it has are read as
 %% `read_target/2' reads them, and of those it has not, a trusted peer's
 %% proven miss is a miss, a peer that holds one is a hit, and any other is a
-%% miss to confirm (`confirm_miss/3'): a soft miss first, and proven by a
-%% second probe `push-missing-confirm-ms' later only if every other source
-%% the single lookup reads misses it too (`direct_read/2': the node's own
-%% stores but the GraphQL ones, i.e. Arweave read directly and the chain
-%% index). Fail closed: a process the index has not caught up with is found
-%% there, never proven missing. A query that fails answers
-%% `gateway_unavailable' for every one, to retry.
+%% miss to confirm (`confirm_miss/3'): a soft miss first, proven by a second
+%% probe `push-missing-confirm-ms' later, exactly as a single lookup is. A
+%% query that fails answers `gateway_unavailable' for every one, to retry.
 probe_targets(Targets, Opts) ->
     TTL = hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts),
     {Known, Unknown} =
@@ -2160,37 +2156,8 @@ probe_unindexed(Target, TTL, Opts) ->
         false ->
             case peer_held(Target, Opts) of
                 {ok, _} = Found -> forget_soft_miss(Target), Found;
-                _ ->
-                    case confirm_due(Target, Opts) andalso direct_read(Target, Opts) of
-                        {ok, _} = Found -> forget_soft_miss(Target), Found;
-                        {error, gateway_unavailable} = Unavailable -> Unavailable;
-                        _ -> confirm_miss(Target, TTL, Opts)
-                    end
+                _ -> confirm_miss(Target, TTL, Opts)
             end
-    end.
-
-%% Whether a miss now would be the one that proves it (`confirm_miss/3').
-confirm_due(Target, Opts) ->
-    Confirm = hb_util:int(hb_opts:get(<<"push-missing-confirm-ms">>, ?DEFAULT_MISS_CONFIRM_MS, Opts)),
-    Confirm =< 0 orelse
-        case soft_miss_since(Target) of
-            undefined -> false;
-            At -> now_ms() - At >= Confirm
-        end.
-
-%% A read of `Target' from every store the single lookup reads but the
-%% GraphQL ones, whose answer the probe already has: Arweave read directly,
-%% the chain index, the peers. A source that cannot be reached is
-%% `gateway_unavailable': no proof of a miss.
-direct_read(Target, Opts) ->
-    Stores = [S || S = #{ <<"store-module">> := Mod } <- as_store_list(hb_opts:get(store, [], Opts)),
-        hb_util:atom(Mod) =/= hb_store_gateway],
-    try hb_cache:read(Target, Opts#{ store => Stores, <<"gateway-report-unavailable">> => true }) of
-        {ok, _} = Found -> Found;
-        {error, not_found} -> {error, not_found};
-        not_found -> {error, not_found};
-        _ -> {error, gateway_unavailable}
-    catch _:_ -> {error, gateway_unavailable}
     end.
 
 %% A target a trusted peer holds (the node's `hb_store_remote_node' stores
@@ -2954,34 +2921,6 @@ probe_targets_batch_test() ->
     ?assertEqual([{T, {error, gateway_unavailable}} || T <- Fresh], probe_targets(Fresh, Down)),
     [?assertNot(missing(T, 3600, Base)) || T <- Fresh].
 
-%% @doc Fail closed: a process the GraphQL index lacks but another source the
-%% single lookup reads has (here a node read directly, as arweave.net is) is
-%% found at the confirming probe, never proven missing; a wallet nowhere is.
-probe_finds_what_only_the_old_sources_have_test() ->
-    {Gateway, _} = probe_stub(),
-    Holder = #{ <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => ar_wallet:new() },
-    Node = hb_http_server:start_node(Holder),
-    Proc = hb_message:commit(#{ <<"type">> => <<"Process">>,
-        <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Holder, <<"ans104@1.0">>),
-    {ok, _} = hb_cache:write(Proc, Holder),
-    P = hb_util:human_id(hb_message:id(Proc, signed, Holder)),
-    Store = hb_test_utils:test_store(hb_store_lmdb),
-    Opts = #{ <<"store">> => [Store, #{ <<"store-module">> => hb_store_remote_node, <<"node">> => Node,
-            <<"local-store">> => [Store] }],
-        <<"priv-wallet">> => ar_wallet:new(), <<"push-missing-confirm-ms">> => 200,
-        <<"routes">> => [#{ <<"template">> => <<"/graphql">>,
-            <<"nodes">> => [#{ <<"prefix">> => Gateway, <<"opts">> => #{ <<"http-client">> => httpc } }] }] },
-    ok = hb_store:start([Store], #{}, Opts),
-    Wallet = hb_util:human_id(crypto:strong_rand_bytes(32)),
-    First = maps:from_list(probe_targets([P, Wallet], Opts)),
-    ?assertMatch({error, {soft_miss, _}}, maps:get(P, First)),
-    ?assertMatch({error, {soft_miss, _}}, maps:get(Wallet, First)),
-    timer:sleep(250),
-    Second = maps:from_list(probe_targets([P, Wallet], Opts)),
-    ?assertMatch({ok, _}, maps:get(P, Second)),
-    ?assertNot(missing(P, 3600, Opts)),
-    ?assertEqual({error, not_found}, maps:get(Wallet, Second)).
-
 %% Entries all notices are probed; a target with any other entry has its own
 %% lane.
 notice_lane_test() ->
@@ -3039,14 +2978,9 @@ probe_stub_headers(Socket, Len) ->
 %% (the per-target lane), against batched probes. Run only when asked; it
 %% prints both first passes. Skipped otherwise.
 probe_drain_measure_test_() ->
-    % The module runs once per device that loads it: measure once.
-    case os:getenv("HB_PROBE_DRAIN") =/= false andalso
-            ets:whereis(probe_drain_measured) == undefined of
+    case os:getenv("HB_PROBE_DRAIN") of
         false -> [];
-        true ->
-            ets:new(probe_drain_measured, [named_table, public]),
-            N = list_to_integer(os:getenv("HB_PROBE_DRAIN")),
-            {timeout, 7200, fun() -> probe_drain(N) end}
+        N -> {timeout, 7200, fun() -> probe_drain(list_to_integer(N)) end}
     end.
 probe_drain(N) ->
     Store = hb_test_utils:test_store(hb_store_lmdb),
@@ -3054,33 +2988,18 @@ probe_drain(N) ->
     Opts = #{ <<"store">> => [Store,
             #{ <<"store-module">> => hb_store_remote_node, <<"node">> => <<"https://arweave.net">>,
                 <<"local-store">> => [Store] },
-            #{ <<"store-module">> => hb_store_arweave, <<"name">> => <<"cache-TEST/probe-arweave">>,
-                <<"remote-index">> => <<"true">>, <<"arweave-node">> => <<"http://chain-1.arweave.xyz:1984">>,
-                <<"index-store">> => [Store], <<"local-store">> => [Store] },
             Gw#{ <<"subindex">> => [#{ <<"name">> => <<"Data-Protocol">>, <<"value">> => <<"ao">> }] }, Gw],
-        <<"http-gate-rates">> => #{ <<"arweave.net">> => 8, <<"turbo-gateway.com">> => 8,
-            <<"ar-io.dev">> => 8, <<"ardrive.net">> => 8 },
-        <<"push-missing-confirm-ms">> => 1,
+        <<"http-gate-rates">> => #{ <<"arweave.net">> => 8 },
         <<"priv-wallet">> => ar_wallet:new() },
     ok = hb_store:start([Store], #{}, Opts),
     Ids = fun(K) -> [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, K)] end,
-    Say = fun(F, A) -> io:format(user, "~nprobe drain: " ++ F ++ "~n", A) end,
-    Sample = min(N, 20),
-    Old = Ids(Sample),
-    {Old1, _} = timer:tc(fun() -> bounded_map(fun(T) -> read_target(T, Opts) end, Old, ?LOOKUPS) end),
-    Say("one by one, first pass: ~.1f s for ~p", [Old1 / 1.0e6, Sample]),
-    timer:sleep(5),
-    {Old2, _} = timer:tc(fun() -> bounded_map(fun(T) -> read_target(T, Opts) end, Old, ?LOOKUPS) end),
-    Say("one by one, confirming pass: ~.1f s for ~p", [Old2 / 1.0e6, Sample]),
-    New = Ids(N),
-    {New1, _} = timer:tc(fun() -> [probe_targets(B, Opts) || B <- chunks(New, ?PROBE_BATCH)] end),
-    Say("batched, first pass: ~.1f s for ~p", [New1 / 1.0e6, N]),
-    timer:sleep(5),
-    {New2, R2} = timer:tc(fun() -> lists:append([probe_targets(B, Opts) || B <- chunks(New, ?PROBE_BATCH)]) end),
-    Proven = length([x || {_, {error, not_found}} <- R2]),
-    Say("batched, confirming pass: ~.1f s for ~p (~p proven missing)", [New2 / 1.0e6, N, Proven]),
-    Say("~p wallets: one by one ~.1f min of lookups, batched ~.1f min, each plus the confirm window",
-        [N, (Old1 + Old2) / 1.0e6 / Sample * N / 60, (New1 + New2) / 1.0e6 / 60]).
+    Sample = min(N, 40),
+    {OneUs, _} = timer:tc(fun() -> bounded_map(fun(T) -> read_target(T, Opts) end, Ids(Sample), ?LOOKUPS) end),
+    {ProbeUs, _} = timer:tc(fun() ->
+        [probe_targets(B, Opts) || B <- chunks(Ids(N), ?PROBE_BATCH)] end),
+    io:format(user, "~nprobe drain, ~p wallets: one by one ~.1f s for ~p (so ~.1f min a pass); "
+        "batched ~.1f s a pass~n",
+        [N, OneUs / 1.0e6, Sample, OneUs / 1.0e6 / Sample * N / 60, ProbeUs / 1.0e6]).
 
 chunks([], _) -> [];
 chunks(L, N) when length(L) =< N -> [L];
