@@ -85,6 +85,7 @@ start(ProcID, Proc, Opts) ->
                 exit(normal)
             end,
             HashpathAlg = hb_path:hashpath_alg(Proc, Opts),
+            ok = forget_unsettled(hb_util:human_id(ProcID)),
             {CurrentSlot, BaseStateHashpath} =
                 try dev_scheduler_cache:latest(ProcID, Opts) of
                     not_found ->
@@ -484,6 +485,9 @@ flushed(State = #{ inflight := Inflight, flushing := Flushing }, Ref, ok) ->
                         fun({refused, Reply, Message, Error}) ->
                                Reply ! {refused, Message, Error};
                            ({Reply, Message, Assignment}) ->
+                               % Durable now: a reader as of a later stamp
+                               % reads it (`settled/2'), and it is confirmed.
+                               ok = settled(Assignment, maps:get(opts, State)),
                                confirm(Reply, Message, Assignment, State)
                         end,
                         lists:reverse(Written)
@@ -811,17 +815,6 @@ new_assignment(State, Message, First, Pending) ->
 %% woken (`dev_scheduler_uploader:wake/2') once the write is made, while its
 %% flush is under way: off the server, which never waits for it.
 commit(ProcID, Writes, Opts) ->
-    case claim([ A || {A, _, _, _} <- Writes ]) of
-        ok -> commit_claimed(ProcID, Writes, Opts);
-        abandoned ->
-            % A reader of this scheduler read past one of these stamps
-            % (`lib_process_asof'): the batch is never written. A refused
-            % write stops the server, and it assigns those slots again.
-            ?event(warning, {scheduler_batch_abandoned, {proc_id, ProcID}}),
-            {error, abandoned_assignment}
-    end.
-
-commit_claimed(ProcID, Writes, Opts) ->
     {ok, Commit} =
         dev_scheduler_cache:hold(
             fun() ->
@@ -847,15 +840,12 @@ commit_claimed(ProcID, Writes, Opts) ->
             end,
             Opts
         ),
-    Result =
-        case Commit() of
-            ok ->
-                wake([ D || {_, _, _, Joins} <- Writes, D <- Joins ], Opts),
-                ok;
-            Refused -> Refused
-        end,
-    [ ok = settled(A, Opts) || {A, _, _, _} <- Writes ],
-    Result.
+    case Commit() of
+        ok ->
+            wake([ D || {_, _, _, Joins} <- Writes, D <- Joins ], Opts),
+            ok;
+        Refused -> Refused
+    end.
 
 wake(Joined, Opts) ->
     [ spawn(fun() -> dev_scheduler_uploader:wake(D, Opts) end) || D <- Joined ],
@@ -973,29 +963,17 @@ do_assign(State, Message, OnlyAttested, IDs, ReplyPID) ->
     Opts = maps:get(opts, State),
     {Assignment, Built} = build_assignment(State, Message, OnlyAttested),
     {Joins, Next} = joins(Built, Message),
-    Server = self(),
     spawn(
         fun() ->
             maybe_inform_recipient(aggressive, ReplyPID, Message, Assignment, State),
-            % A reader read past this stamp: the slot is never written, and
-            % the server stops, so that no later slot is written after a
-            % hole; it assigns from what is on disk when it starts again.
-            case claim([Assignment]) of
-                ok -> ok;
-                abandoned ->
-                    ?event(warning, {scheduler_assignment_abandoned,
-                        {proc_id, maps:get(id, State)}}),
-                    exit(Server, abandoned_assignment),
-                    exit(normal)
-            end,
             [ ok = dev_scheduler_uploader:mark(D, Opts) || D <- Joins ],
             ok = dev_scheduler_cache:write(maps:get(id, State), Assignment, Opts),
             ok = write_clock(Opts),
-            ok = settled(Assignment, Opts),
             ok = dev_scheduler_cache:write_message_slot(
                 maps:get(id, State), IDs, maps:get(current, Next), Opts),
             ok = wake(Joins, Opts),
             ok = dev_scheduler_cache:flush(Opts),
+            ok = settled(Assignment, Opts),
             confirm(ReplyPID, Message, Assignment, State)
         end
     ),
@@ -1156,24 +1134,22 @@ scheduler_time() ->
 %%% assignment, as its server starts), so a restart never stamps below it.
 -define(CLOCK, {?MODULE, assignment_clock}).
 -define(CLOCK_KEY, <<"~scheduler@1.0/assignment-clock">>).
-%% Stamps given and not yet written: `{Stamp, Status, GivenAtMs, ProcID}', `Status'
-%% `pending' (given), `writing' (its writer claimed it) or `skipped' (a
-%% reader read past it, so it is never written). Read and written by name by
-%% `lib_process_asof' (another package). Every change of status is one
-%% compare-and-swap (`ets:select_replace/2'), so a stamp is either written or
-%% read past, never both.
+%% Stamps given and not yet durable: `{Stamp, ProcID, Server}'. A reader of
+%% `ProcID' as of a later stamp waits until none is left below it
+%% (`lib_process_asof'), so nothing assigned before the reader is missing
+%% from what it reads. A stamp leaves when its assignment is durable (its
+%% batch's flush; it is confirmed to its sender only then), or, when the
+%% write or flush failed and the server stopped, when `ProcID''s next server
+%% starts and reads what is on disk (`forget_unsettled/1'), assigning again
+%% later than all of them. No stamp is ever read past: a slot either is in
+%% what a reader reads, durable, or is assigned after the reader.
+%% Read by name by `lib_process_asof' (another package).
 -define(UNSETTLED, dev_scheduler_server_unsettled).
--define(SKIPPED_KEEP_MS, 3600000).
 
 assignment_time(ProcID, Opts) ->
     Ref = clock(Opts),
     Stamp = stamp(Ref, erlang:system_time(millisecond)),
-    Tab = unsettled(),
-    Now = erlang:monotonic_time(millisecond),
-    ets:insert(Tab, {Stamp, pending, Now, ProcID}),
-    % Stamps a reader read past are kept a while, for a late writer to find.
-    ets:select_delete(Tab,
-        [{{'_', skipped, '$1', '_'}, [{'<', '$1', Now - ?SKIPPED_KEEP_MS}], [true]}]),
+    ets:insert(unsettled(), {Stamp, ProcID, self()}),
     Stamp.
 
 stamp(Ref, Wall) ->
@@ -1235,24 +1211,12 @@ write_clock(Opts) ->
         ok
     end.
 
-%% @doc Claim the stamps of assignments about to be written: `ok', or
-%% `abandoned' when a reader has read past one of them, which is then never
-%% written (nor any of the others).
-claim(Assignments) ->
-    Tab = unsettled(),
-    Stamps = [ S || A <- Assignments, S <- [catch hb_util:int(maps:get(<<"timestamp">>, A))],
-        is_integer(S) ],
-    Claimed =
-        [ {S, ets:select_replace(Tab,
-            [{{'$1', pending, '$2', '$3'}, [{'=:=', '$1', S}], [{{'$1', writing, '$2', '$3'}}]}])}
-        || S <- Stamps ],
-    case [ S || {S, 0} <- Claimed ] of
-        [] -> ok;
-        _ ->
-            [ ets:select_delete(Tab, [{{'$1', writing, '_', '_'}, [{'=:=', '$1', S}], [true]}])
-                || {S, 1} <- Claimed ],
-            abandoned
-    end.
+%% The stamps a dead server of `ProcID' gave and never wrote: none of them
+%% will be. Its next server assigns from what is on disk, later than all of
+%% them (the clock is node-wide).
+forget_unsettled(ProcID) ->
+    ets:match_delete(unsettled(), {'_', ProcID, '_'}),
+    ok.
 
 %% The assignment is written: its stamp no longer holds a reader back.
 settled(Assignment, _Opts) ->
@@ -1293,35 +1257,30 @@ assignment_clock_is_monotonic_test() ->
     ?assert(assignment_time(P, Opts) > Far),
     [ ok = settled(#{ <<"timestamp">> => S }, Opts) || S <- Stamps ].
 
-%% @doc A stamp a reader read past (`lib_process_asof' marks it `skipped')
-%% is never written: its batch is abandoned, before anything of it is
-%% written, and the server that assigned it stops. One its writer claimed
-%% first cannot be read past.
-skipped_stamp_is_never_written_test() ->
+%% @doc A stamp stays until its assignment is written, whatever happens to
+%% the batch around it, so a reader never reads past an assignment a sender
+%% was or will be told of; a refused write takes its stamps with it, and a
+%% new server of the process forgets what a dead one never wrote.
+unsettled_stamps_are_never_read_past_test() ->
     Store = hb_test_utils:test_store(),
     ok = hb_store:start([Store]),
     Opts = #{ <<"store">> => [Store] },
     P = hb_util:human_id(crypto:strong_rand_bytes(32)),
-    Skip = fun(S) ->
-        ets:select_replace(?UNSETTLED,
-            [{{'$1', pending, '$2', '$3'}, [{'=:=', '$1', S}], [{{'$1', skipped, '$2', '$3'}}]}])
-    end,
-    Skipped = assignment_time(P, Opts),
-    ?assertEqual(1, Skip(Skipped)),
-    Other = assignment_time(P, Opts),
-    Batch = [ {#{ <<"timestamp">> => S, <<"slot">> => N }, [], N, []}
-        || {S, N} <- [{Skipped, 0}, {Other, 1}] ],
-    ?assertEqual({error, abandoned_assignment}, commit(P, Batch, Opts)),
-    ?assertEqual(not_found, dev_scheduler_cache:read(P, 0, Opts)),
-    ?assertEqual(not_found, dev_scheduler_cache:read(P, 1, Opts)),
-    % The other stamp of the batch is not left behind to hold readers back.
-    ?assertEqual([], ets:lookup(?UNSETTLED, Other)),
-    % Claimed by its writer first: a reader can no longer read past it.
-    Claimed = assignment_time(P, Opts),
-    ?assertEqual(ok, claim([#{ <<"timestamp">> => Claimed }])),
-    ?assertEqual(0, Skip(Claimed)),
-    ok = settled(#{ <<"timestamp">> => Claimed }, Opts),
-    ?assertEqual([], ets:lookup(?UNSETTLED, Claimed)).
+    S1 = assignment_time(P, Opts),
+    S2 = assignment_time(P, Opts),
+    ?assertMatch([{S1, P, _}], ets:lookup(?UNSETTLED, S1)),
+    % Durable: gone.
+    ok = settled(#{ <<"timestamp">> => S1 }, Opts),
+    ?assertEqual([], ets:lookup(?UNSETTLED, S1)),
+    % Not durable: held, whatever else happens
+    % (`failed_flush_holds_its_stamps_until_restart_test_').
+    ?assertMatch([_], ets:lookup(?UNSETTLED, S2)),
+    % Only the process's next server, from what is on disk, forgets them.
+    S3 = assignment_time(P, Opts),
+    ?assertMatch([_], ets:lookup(?UNSETTLED, S3)),
+    ok = forget_unsettled(P),
+    ?assertEqual([], ets:lookup(?UNSETTLED, S3)),
+    ?assert(assignment_time(P, Opts) > S3).
 
 %% @doc Test the basic functionality of the server.
 new_proc_test() ->
@@ -2199,6 +2158,75 @@ assigns_while_a_flush_is_in_flight_test_() ->
             ?assertEqual(none, receive {scheduled, _, _} -> early after 0 -> none end),
             ?assertEqual([{M1, C + 1}, {M2, C + 2}], confirmations([M1, M2], Opts))
         end)
+    end}.
+
+%% @doc A slot is acknowledged only once it is durable, and its stamp holds
+%% back a reader of the process (`lib_process_asof') until exactly then: no
+%% sender is ever told a slot a reader may not see. While the flush is
+%% delayed the stamps are held; each confirmation finds its own gone.
+stamp_is_held_until_the_slot_is_confirmed_test_() ->
+    {timeout, 60, fun() ->
+        {Opts, ProcID, _Proc, Server} = journal_server(<<"sched-asof-held">>),
+        Held = fun() -> length(ets:match_object(?UNSETTLED, {'_', ProcID, '_'})) end,
+        [M1, M2] = [ hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => I }, Opts)
+                   || I <- [1, 2] ],
+        with_sync_delay(500, fun() ->
+            Abort = scheduler_time() + ?DEFAULT_TIMEOUT,
+            Server ! {schedule, M1, self(), Abort},
+            Server ! {schedule, M2, self(), Abort},
+            timer:sleep(150),
+            ?assertEqual(none, receive {scheduled, _, _} -> early after 0 -> none end),
+            ?assertEqual(2, Held()),
+            lists:foreach(
+                fun(M) ->
+                    receive {scheduled, M, A} ->
+                        Stamp = hb_util:int(hb_ao:get(<<"timestamp">>, A, Opts)),
+                        ?assertEqual([], ets:lookup(?UNSETTLED, Stamp))
+                    after 10000 -> error(not_confirmed)
+                    end
+                end,
+                [M1, M2]),
+            ?assertEqual(0, Held())
+        end)
+    end}.
+
+%% @doc A batch whose flush fails is confirmed to nobody, and its stamps
+%% stay: a reader waits rather than read past slots that may be on disk. The
+%% process's next server, starting from what is on disk, forgets them, and
+%% only that server: the node and every other process's server go on.
+failed_flush_holds_its_stamps_until_restart_test_() ->
+    {timeout, 90, fun() ->
+        Wallet = hb:wallet(),
+        Inner = small_store(hb_test_utils:test_store(hb_store_lmdb, <<"asof-flushfail">>)),
+        Store = hb_store_offsite_journal:wrap(Inner,
+            #{ <<"path">> => <<(maps:get(<<"name">>, Inner))/binary, "-export">> }),
+        Opts = #{ <<"priv-wallet">> => Wallet, <<"store">> => [Store],
+                  <<"scheduling-mode">> => local_confirmation },
+        ok = hb_store:start([Store], #{}, Opts),
+        Proc = dedupe_proc(Opts),
+        ProcID = hb_util:human_id(hb_message:id(Proc, all, Opts)),
+        Server = start(ProcID, Proc, Opts),
+        M = hb_message:commit(#{ <<"type">> => <<"Message">>, <<"n">> => 1 }, Opts),
+        Ref = monitor(process, Server),
+        erlang:suspend_process(Server),
+        Abort = scheduler_time() + ?DEFAULT_TIMEOUT,
+        Server ! {schedule, M, self(), Abort},
+        persistent_term:put({hb_store_offsite_journal, fail_sync}, true),
+        try
+            erlang:resume_process(Server),
+            ?assertMatch({'DOWN', Ref, process, Server, {scheduler_flush_failed, _}},
+                receive {'DOWN', Ref, _, _, _} = D -> D after 10000 -> timeout end)
+        after
+            persistent_term:erase({hb_store_offsite_journal, fail_sync})
+        end,
+        ?assertMatch([_ | _], ets:match_object(?UNSETTLED, {'_', ProcID, '_'})),
+        % The journal is poisoned for good; the next server reads a store
+        % that works.
+        Fresh = hb_test_utils:test_store(hb_store_lmdb, <<"asof-flushfail-next">>),
+        ok = hb_store:start([Fresh], #{}, Opts),
+        Next = start(ProcID, Proc, Opts#{ <<"store">> => [Fresh] }),
+        ?assert(is_process_alive(Next)),
+        ?assertEqual([], ets:match_object(?UNSETTLED, {'_', ProcID, '_'}))
     end}.
 
 %% @doc The server does not wait for the journal writer either: with the

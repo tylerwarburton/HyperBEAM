@@ -284,7 +284,7 @@ live_source(Opts) ->
             fun(Target, T, Same) ->
                 case Local(Target) of
                     {ok, _} ->
-                        settle(Target, T, Same),
+                        settle(Target, T, Same, Opts),
                         case assignment_slots(Target, SOpts) of
                             [] -> -1;
                             Slots -> lists:max(Slots)
@@ -386,49 +386,43 @@ replica_dir(Opts) ->
         _ -> <<"cache-replicas/asof">>
     end.
 
-%% A live read on the reader's own scheduler waits, briefly, for any
-%% assignment stamped before the reader that is not written yet. The
-%% scheduler lists the stamps it gave and has not written in a table of that
-%% name (`dev_scheduler_server:assignment_time/1'). One still not claimed by
-%% its writer after `?SETTLE_MS' is read past: marked `skipped' by one
-%% compare-and-swap, and its writer then abandons it (`claim/1' there), so a
-%% slot a read skipped is never in the schedule. One its writer has claimed
-%% is waited for, and the read is `not_yet' if it is still being written.
+%% A live read on the reader's own scheduler waits for every assignment of
+%% the target stamped before the reader to be durable: the scheduler lists
+%% the stamps it gave and has not made durable in a table of that name
+%% (`dev_scheduler_server:assignment_time/2'). None is ever read past. One
+%% whose server died before writing it is forgotten when the target's next
+%% server starts, which this read starts (`scheduler@1.0/slot'). A read
+%% still waiting after `?SETTLE_MS' is `not_yet': the slot is not computed,
+%% and is computed again later.
 -define(UNSETTLED, dev_scheduler_server_unsettled).
-settle(_Target, _T, false) -> ok;
-settle(Target, T, true) ->
-    Start = erlang:monotonic_time(millisecond),
-    settle(Target, T, Start + ?SETTLE_MS, Start + 2 * ?SETTLE_MS).
-settle(Target, T, SkipAt, GiveUpAt) ->
-    case ets:whereis(?UNSETTLED) of
-        undefined -> ok;
-        _ ->
-            Now = erlang:monotonic_time(millisecond),
-            case unsettled_below(Target, T) of
-                [] -> ok;
-                Stamps when Now >= SkipAt ->
-                    [ skip(S) || {S, pending} <- Stamps ],
-                    case [ S || {S, writing} <- unsettled_below(Target, T) ] of
-                        [] -> ok;
-                        _ when Now < GiveUpAt ->
-                            timer:sleep(5), settle(Target, T, SkipAt, GiveUpAt);
-                        _ ->
-                            not_yet_error(<<"an assignment stamped before ",
-                                (integer_to_binary(T))/binary, " is still being written">>)
-                    end;
-                _ -> timer:sleep(5), settle(Target, T, SkipAt, GiveUpAt)
+settle(_Target, _T, false, _Opts) -> ok;
+settle(Target, T, true, Opts) ->
+    settle(Target, T, erlang:monotonic_time(millisecond) + ?SETTLE_MS, false, Opts).
+settle(Target, T, Deadline, Restarted, Opts) ->
+    case ets:whereis(?UNSETTLED) =/= undefined andalso unsettled_below(Target, T) of
+        Owners when Owners =:= false; Owners =:= [] -> ok;
+        Owners ->
+            Dead = [] =:= [ O || O <- Owners, is_process_alive(O) ],
+            Restarted2 = Restarted orelse (Dead andalso restart(Target, Opts)),
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(5), settle(Target, T, Deadline, Restarted2, Opts);
+                false ->
+                    not_yet_error(<<"an assignment of ", Target/binary,
+                        " stamped before ", (integer_to_binary(T))/binary,
+                        " is not durable yet">>)
             end
     end.
 
-%% `{Stamp, Status}' of `Target''s stamps below `T' not written yet.
+%% The servers holding `Target''s stamps below `T' that are not durable yet.
 unsettled_below(Target, T) ->
-    ets:select(?UNSETTLED,
-        [{{'$1', '$2', '_', '$3'}, [{'<', '$1', T}, {'=/=', '$2', skipped}, {'=:=', '$3', Target}],
-            [{{'$1', '$2'}}]}]).
+    ets:select(?UNSETTLED, [{{'$1', '$2', '$3'}, [{'<', '$1', T}, {'=:=', '$2', Target}], ['$3']}]).
 
-skip(S) ->
-    ets:select_replace(?UNSETTLED,
-        [{{'$1', pending, '$2', '$3'}, [{'=:=', '$1', S}], [{{'$1', skipped, '$2', '$3'}}]}]).
+%% Start `Target''s scheduler server again: it forgets what its dead
+%% predecessor never wrote.
+restart(Target, Opts) ->
+    _ = (catch hb_ao:resolve(#{ <<"device">> => <<"scheduler@1.0">> },
+        #{ <<"path">> => <<"slot">>, <<"target">> => Target }, Opts)),
+    true.
 
 %%% Tests
 

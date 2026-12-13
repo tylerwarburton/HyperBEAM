@@ -100,10 +100,13 @@ stopped at slot 2, and VBK2x and ULxq waited behind it.
   assigned. A target on another scheduler is decided once it holds a slot
   stamped at or after the reader's; until then the slot is not computed (503,
   `not-yet`), on a live node and in a replica alike.
-- A stamp given and not yet written holds back a same-scheduler read for up
-  to 5 s. Then the read skips it, by one compare-and-swap, and its writer
-  abandons it (the server stops and assigns those slots again): a slot a read
-  skipped is never in the schedule.
+- A stamp the scheduler gave and has not made durable holds back a
+  same-scheduler read of that process. It is released exactly when its batch
+  is flushed, which is also when its sender is told the slot; a failed flush
+  stops only that process's server, and its next server forgets the stamps
+  it never wrote. No read ever skips a stamp: one still waiting after 5 s is
+  `not-yet`, and the slot is computed later. Nothing a read does stops or
+  restarts a scheduler.
 - A live node reads a target it schedules from its own scheduler cache; any
   other through a verified replica of it. A follower's replica reads every
   target through a replica (`lib_bridge_replica:as_of_source/3`).
