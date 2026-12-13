@@ -18,8 +18,11 @@
 %%% A chain is released when nothing of it is in flight: +1 for its first
 %%% assignment, -1 when a slot of it is computed with no outbox, +N-1 when the
 %%% deliverer loads a computed slot's N outbox entries, -1 when an entry
-%%% leaves for another node or is finished without an assignment; a hop
-%%% assigned here is -1 for its entry and +1 for its assignment. What is left
+%%% that left for another node lands there or ends, or one is finished
+%%% without an assignment; a hop assigned here is -1 for its entry and +1 for
+%%% its assignment. A hop that left stays in flight while its node makes it
+%%% wait (`awaiting-settlement', an unverified push), so the chain parks
+%%% rather than releases (paralith-mono LEDGERS_V3.md 12.6). What is left
 %%% of the hold goes back to the payer, and the chain is recorded for
 %%% `/chains' and the estimate. A chain idle for `?IDLE_MS' is released too
 %%% if nothing of it is in flight, else parked (`idle/3').
@@ -40,7 +43,8 @@
 -export([computed/5, slot_loaded/4, entry_done/3, sweep/2]).
 -export([touch/3, fly/4, release/4, recent/2, decayed/2]).
 -export([new_id/0, pend/5, slot_chain/4, slot_entry/4, estimate/4, update_estimate/7, update_estimate/8]).
--export([sent/7, answered/7]).
+-export([sent/8, answered/7, refunded/7, entry_finished/5, give_back/6]).
+-export([awaiting/2, settlement/2, admission_id/3, root_price/2, root_units/3]).
 -export([stamp/4, forward_units/6, peer_base/1, peer_status/3, class_price/3, prices/1]).
 -export([token_root/3, with_roots/3, verdict/2]).
 -export([estimate_path/2]).
@@ -85,6 +89,19 @@
 -define(ORIGIN, <<"gas-origin">>).
 %% And the outbox key of the hop it answers in that slot (`stamp/4').
 -define(ORIGIN_KEY, <<"gas-origin-key">>).
+%% And what of the units that hop forwarded its chain did not draw, returned
+%% (`stamp/4', `refunded/7').
+-define(REFUND, <<"gas-refund">>).
+%% How long a peer that answered `awaiting-settlement' is shown as waiting
+%% for a settlement (`awaiting/2', `settlement/2').
+-define(AWAITING_MS, 600000).
+%% The `root' class (`root_price/2'): this node's own carrier fee at the
+%% AR/USD of `gas_root_usd_source', plus `gas_root_margin_bp'. Asked again
+%% every `?ROOT_ASK_MS'; an answer is used for `?ROOT_TTL_MS'.
+-define(ROOT_ASK_MS, 600000).
+-define(ROOT_TTL_MS, 6 * 3600000).
+-define(ROOT_USD_SOURCE, <<"https://api.coinbase.com/v2/prices/AR-USD/spot">>).
+-define(ROOT_MARGIN_BP, 2000).
 
 %% The membership rows: which chain a message, or a computed slot, is of; and
 %% which chain a hop that left for another node was of, for its answers.
@@ -94,6 +111,16 @@
 %% A hop that left, by its slot and outbox key, and the answer that claimed it.
 -define(SENT_HOP, <<"csenthop">>).
 -define(ANSWERED_HOP, <<"canswerhop">>).
+%% The refund an answer carried that this node credited, by the hop it
+%% answers: credited once (`refunded/7').
+-define(REFUNDED_HOP, <<"crefundhop">>).
+%% What a capped chain's answer returned, fixed when it is first signed
+%% (`refund/3'), by chain.
+-define(REFUND_FIXED, <<"crefund">>).
+%% A hop that left for another node, by its entry: it drew its units once,
+%% and its +1 is closed once, when its entry lands or ends
+%% (`entry_finished/5').
+-define(DEPARTED, <<"cdepart">>).
 
 %% @doc `gas_chain_mode': `off', `shadow' or `enforce'.
 mode(Opts) ->
@@ -159,6 +186,17 @@ sig_key(Msg, Opts) ->
     {sig, lists:sort([hb_util:human_id(ID) || {ID, C} <- maps:to_list(Comms), is_map(C),
         is_map_key(<<"committer">>, C)])}.
 
+%% @doc The ID the scheduler indexes an admitted outbox entry under besides
+%% its signatures, as `dev_scheduler_admission:ids/2' computes it from the
+%% entry's `from-process', `from-slot' and `from-outbox-key': the same entry
+%% signed again is the same message there (409). A device's module cannot be
+%% called from another device, so it is computed here the same way.
+admission_id(P, Slot, Key) ->
+    hb_util:human_id(
+        crypto:hash(sha256,
+            <<"admit\n", (hb_util:human_id(P))/binary, "\n",
+                (hb_util:bin(int(Slot)))/binary, "\n", (hb_util:bin(Key))/binary>>)).
+
 %% A name as a row key: its digest, a binary.
 akey(AKey) -> crypto:hash(sha256, term_to_binary(AKey, [deterministic])).
 
@@ -180,6 +218,7 @@ member(I, L, CId) ->
     #{ <<"chain">> => CId, <<"payer">> => maps:get(<<"payer">>, Info),
         <<"account">> => maps:get(<<"account">>, Info),
         <<"capped">> => maps:get(<<"capped">>, Info, false) == true,
+        <<"clearing">> => maps:get(<<"clearing">>, Info, false) == true,
         <<"origin">> => maps:get(<<"origin">>, Info, null),
         <<"origin-slot">> => maps:get(<<"origin-slot">>, Info, null),
         <<"origin-key">> => maps:get(<<"origin-key">>, Info, null),
@@ -207,12 +246,48 @@ of_member(_) -> not_found.
 %% `Target' on another node. Kept as long as a membership row is, so that the
 %% message `Target' sends back naming that hop (`answered/7') is this chain's.
 %% The row by slot is for an answer from a build that names no outbox key.
-sent(I, L, P, Slot, Key, Target, CId) ->
+%% The row by hop also keeps what the hop forwarded (`units'), to which node
+%% (`node') and under whose signature (`account', the clearing account its
+%% node debits): what an answer may return of it (`refunded/7').
+sent(I, L, P, Slot, Key, Target, CId, #{ units := Units, node := Node, account := Account }) ->
     Member = member(I, L, CId),
     lib_gas_ledger:put(I, {L, ?SENT, P, int(Slot), Target}, Member),
     is_binary(Key) andalso
-        lib_gas_ledger:put(I, {L, ?SENT_HOP, P, int(Slot), Key}, Member#{ <<"to">> => Target }),
+        lib_gas_ledger:put(I, {L, ?SENT_HOP, P, int(Slot), Key},
+            Member#{ <<"to">> => Target, <<"units">> => Units, <<"node">> => null_if(Node),
+                <<"signer">> => null_if(Account) }),
     ok.
+
+null_if(undefined) -> null;
+null_if(V) -> V.
+
+%% @doc An answer to hop `Key' of slot `Slot' of `P' returned `Asked' of what
+%% the hop forwarded: `{ok, Units, Account, Clearing}' the first time, with
+%% `Units' at most what the hop forwarded and `Account' and `Clearing' who
+%% paid the hop's chain (`give_back/6'), else `none' (no refund, a hop not
+%% held here, or one already credited). What is returned is credited once
+%% per hop, whatever number of times its answer is offered. It lowers what
+%% this node owes the hop's node (`refpeer', `settlement/2').
+refunded(_I, _L, _P, _Slot, undefined, _Asked, _Sender) -> none;
+refunded(_I, _L, _P, _Slot, _Key, Asked, _Sender) when not is_integer(Asked); Asked =< 0 -> none;
+refunded(I, L, P, Slot, Key, Asked, Sender) ->
+    case lib_gas_ledger:get(I, {L, ?SENT_HOP, P, Slot, Key}, undefined) of
+        #{ <<"to">> := Sender, <<"units">> := Forwarded, <<"chain">> := CId } = Sent
+                when is_integer(Forwarded), Forwarded > 0 ->
+            Units = min(Asked, Forwarded),
+            Row = #{ <<"chain">> => CId, <<"at">> => now_ms(), <<"units">> => Units },
+            case lib_gas_ledger:insert_new(I, {{L, ?REFUNDED_HOP, P, Slot, Key}, Row}) of
+                true ->
+                    Node = maps:get(<<"node">>, Sent, null),
+                    is_binary(Node) andalso
+                        lib_gas_ledger:add(I,
+                            {L, <<"refpeer">>, Node, maps:get(<<"signer">>, Sent, null)}, Units),
+                    {ok, Units, maps:get(<<"account">>, Sent, null),
+                        maps:get(<<"clearing">>, Sent, false) == true};
+                false -> none
+            end;
+        _ -> none
+    end.
 
 %% @doc The chain whose hop `Key' of slot `Slot' of `P' went to `Sender' on
 %% another node, as `slot_chain/4' gives it: what the answer from `Sender'
@@ -318,6 +393,203 @@ entry_done(ProcID, Slot, Opts) ->
         end
     end).
 
+%% @doc Entry `Key' of slot `Slot' of `ProcID' is finished: assigned
+%% (`Terminal' false) or ended for good. An entry that left for another node
+%% (`cdepart', `dev_gas_ledger') closes its +1 here, once, whatever number
+%% of times it was posted; one that ended for good there also gives back
+%% what it forwarded, to its chain's payer, and what this node owes the
+%% peer for it. Any other entry ended for good leaves its chain
+%% (`entry_done/3').
+entry_finished(ProcID, Slot, Key, Terminal, Opts) ->
+    safely(Opts, fun(I, L) ->
+        P = key(hb_util:human_id(ProcID)),
+        case lib_gas_ledger:take_row(I, {L, ?DEPARTED, P, int(Slot), hb_util:bin(Key)}) of
+            #{ <<"chain">> := CId } = Row when is_integer(CId), CId > 0 ->
+                Terminal andalso unforward(I, L, CId, Row),
+                fly(I, L, CId, -1);
+            _ when Terminal ->
+                case slot_chain(I, L, P, int(Slot)) of
+                    {ok, CId, _} ->
+                        fly(I, L, CId, -1),
+                        slot_entry(I, L, P, int(Slot));
+                    not_found -> ok
+                end;
+            _ -> ok
+        end
+    end).
+
+%% A hop that left and ended for good at its node was never received there:
+%% what it forwarded is owed nobody, and goes back to its chain's payer.
+unforward(I, L, CId, Row = #{ <<"units">> := Units }) when is_integer(Units), Units > 0 ->
+    case Row of
+        #{ <<"node">> := Node } when is_binary(Node) ->
+            lib_gas_ledger:sub(I, {L, <<"fwdpeer">>, Node}, Units),
+            lib_gas_ledger:sub(I, {L, <<"fwdsign">>, Node, maps:get(<<"signer">>, Row, null)},
+                Units),
+            lib_gas_ledger:bump(I, {L, <<"cfwd">>, CId, Node}, -Units);
+        _ -> ok
+    end,
+    give_back(I, L, CId, maps:get(<<"account">>, Row, null),
+        maps:get(<<"clearing">>, Row, false) == true, Units);
+unforward(_I, _L, _CId, _Row) -> ok.
+
+%% @doc Give `Units' chain `CId' drew back to whoever paid them. A chain a
+%% clearing account paid (`Clearing'): to its hold while it is held, so its
+%% answer can return them further (`refund/3'), else to the clearing
+%% account of `Account'. Any other: to its payer `Account', credited in the
+%% first token of the pay order, rounded down, and no longer counted as
+%% drawn by the chain. `Account' null (a free chain, or one with no payer):
+%% nothing.
+give_back(I, L, CId, Account, true, Units) when is_binary(Account), is_integer(Units), Units > 0 ->
+    case lib_gas_ledger:bump(I, {L, <<"cleft">>, CId}, Units) of
+        undefined -> lib_gas_ledger:sub(I, {L, <<"clrused">>, Account}, Units);
+        _ -> lib_gas_ledger:bump(I, {L, <<"cdrawn">>, CId}, -Units)
+    end,
+    Units;
+give_back(I, L, CId, Account, false, Units) -> credit_back(I, L, CId, Account, Units);
+give_back(_I, _L, _CId, _Account, _Clearing, _Units) -> 0.
+
+credit_back(I, L, CId, Account, Units) when is_binary(Account), is_integer(Units), Units > 0 ->
+    case prices(I) of
+        #{ order := [T | _], tokens := Tokens } ->
+            {Num, Den} =
+                case maps:get(T, Tokens, undefined) of
+                    #{ rate := Rate } -> Rate;
+                    _ -> {1, 1}
+                end,
+            Credit = Units * Num div Den,
+            Credit > 0 andalso lib_gas_ledger:add(I, {L, credit, Account, T}, Credit),
+            is_integer(CId) andalso lib_gas_ledger:bump(I, {L, <<"cdrawn">>, CId}, -Units),
+            metric(I, gas_chain_units_total, [credited_back], Units),
+            Units;
+        _ -> 0
+    end;
+credit_back(_I, _L, _CId, _Account, _Units) -> 0.
+
+%% @doc A peer node answered a hop `402 awaiting-settlement': what this node
+%% owes it is shown as waiting (`settlement/2'), so its settlement is sent
+%% now rather than at the next period.
+awaiting(Location, Opts) ->
+    safely(Opts, fun(I, _L) ->
+        case peer_base(Location) of
+            undefined -> ok;
+            Node -> lib_gas_ledger:cache_put(I, {awaiting, Node}, now_ms(), ?AWAITING_MS)
+        end
+    end).
+
+%% @doc What this node owes the nodes it forwarded units to, and what the
+%% nodes that forward units here have paid in, for `/settlement'. `owed':
+%% per peer node and the key whose signature it bills (`account', what a
+%% settlement names in `GasSettle'): units forwarded, returned by answers,
+%% and the difference, the cumulative a settlement carries (`Cumulative').
+%% `clearing': per sending key, what settlements credited (the desk's `c'),
+%% what the pushes it signed hold or held, what their answers returned, and
+%% the room left. Integers, in PUSD units.
+settlement(I, L) ->
+    Rows = fun(Kind) ->
+        lib_gas_ledger:select(I, [{{{L, Kind, '$1', '$2'}, '$3'}, [], [{{'$1', '$2', '$3'}}]}])
+    end,
+    Refunded = maps:from_list([{{N, A}, V} || {N, A, V} <- Rows(<<"refpeer">>)]),
+    Owed =
+        [
+            #{
+                <<"node">> => Node,
+                <<"account">> => Account,
+                <<"forwarded">> => Fwd,
+                <<"refunded">> => maps:get({Node, Account}, Refunded, 0),
+                <<"owed">> => Fwd - maps:get({Node, Account}, Refunded, 0),
+                <<"waiting">> => lib_gas_ledger:cache_get(I, {awaiting, Node}) =/= not_found
+            }
+        ||
+            {Node, Account, Fwd} <- lists:sort(Rows(<<"fwdsign">>))
+        ],
+    Single = fun(Kind) ->
+        maps:from_list(lib_gas_ledger:select(I,
+            [{{{L, Kind, '$1'}, '$2'}, [], [{{'$1', '$2'}}]}]))
+    end,
+    Used = Single(<<"clrused">>),
+    Returned = Single(<<"clrrefund">>),
+    Received = Single(<<"rcvpeer">>),
+    Accounts =
+        lists:usort(maps:keys(Used) ++ lib_gas_ledger:desk_get(I, clearing_accounts, [])),
+    Clearing =
+        [
+            #{
+                <<"account">> => Acc,
+                <<"credited">> => Credited,
+                <<"used">> => maps:get(Acc, Used, 0),
+                <<"refunded">> => maps:get(Acc, Returned, 0),
+                <<"received">> => maps:get(Acc, Received, 0),
+                <<"room">> => Credited - maps:get(Acc, Used, 0)
+            }
+        ||
+            Acc <- Accounts,
+            Credited <- [lib_gas_ledger:desk_get(I, {clr, Acc}, 0)]
+        ],
+    #{ <<"owed">> => Owed, <<"clearing">> => Clearing }.
+
+%%% The `root' class
+
+%% @doc The `root' class price, in PUSD units: what this node's own carrier
+%% costs on Arweave now, at AR/USD now, plus a margin (paralith-mono
+%% LEDGERS_V3.md section 14, decisions 7 and 8). Asked in the background
+%% every `?ROOT_ASK_MS' and used while it is at most `?ROOT_TTL_MS' old;
+%% without one, the desk's own `root' class; without that, `undefined'
+%% (the caller refuses rather than undercharge).
+root_price(I, Opts) ->
+    case lib_gas_ledger:cache_insert_new(I, {asking, root_price}, true, ?ROOT_ASK_MS) of
+        true ->
+            spawn(fun() ->
+                case catch live_root_price(Opts) of
+                    N when is_integer(N), N > 0 ->
+                        lib_gas_ledger:cache_put(I, root_price, N, ?ROOT_TTL_MS);
+                    Other -> ?event(gas_ledger, {root_price_unavailable, Other})
+                end
+            end);
+        false -> ok
+    end,
+    case lib_gas_ledger:cache_get(I, root_price) of
+        {ok, N} when is_integer(N), N > 0 -> N;
+        _ ->
+            case prices(I) of
+                #{ classes := #{ <<"root">> := N } } when is_integer(N), N > 0 -> N;
+                _ -> undefined
+            end
+    end.
+
+live_root_price(Opts) ->
+    {ok, Winston} =
+        hb_ao:resolve(#{ <<"device">> => <<"arweave@2.9">> },
+            #{ <<"path">> => <<"/price">>, <<"size">> => 0 }, Opts),
+    MicroUSD = ar_usd_micro(Opts),
+    Margin = nonneg_opt(gas_root_margin_bp, ?ROOT_MARGIN_BP, Opts),
+    root_units(int(Winston), MicroUSD, Margin).
+
+%% @doc `ceil(winston * AR_USD / 1e12 * 1e6 * (1 + margin))' PUSD units,
+%% with AR/USD in millionths of a dollar and the margin in basis points.
+root_units(Winston, MicroUSD, MarginBP) ->
+    Den = 1000000000000 * ?BP,
+    (Winston * MicroUSD * (?BP + MarginBP) + Den - 1) div Den.
+
+%% AR/USD in millionths of a dollar, from `gas_root_usd_source' (a Coinbase
+%% spot price by default: `{"data": {"amount": "6.12"}}').
+ar_usd_micro(Opts) ->
+    URL = hb_util:list(hb_opts:get(gas_root_usd_source, ?ROOT_USD_SOURCE, Opts)),
+    _ = application:ensure_all_started([inets, ssl]),
+    {ok, {{_, 200, _}, _, Body}} =
+        httpc:request(get, {URL, []}, [{timeout, 10000}], [{body_format, binary}]),
+    #{ <<"data">> := #{ <<"amount">> := Amount } } = hb_json:decode(Body),
+    decimal_micro(hb_util:bin(Amount)).
+
+%% A decimal string as an integer count of millionths, rounded down.
+decimal_micro(Bin) ->
+    case binary:split(string:trim(Bin), <<".">>) of
+        [Whole] -> binary_to_integer(Whole) * 1000000;
+        [Whole, Frac] ->
+            F = binary:part(<<Frac/binary, "000000">>, 0, 6),
+            binary_to_integer(Whole) * 1000000 + binary_to_integer(F)
+    end.
+
 %% Chains off, or no ledger: nothing. Never a crash on the computing or
 %% delivering path.
 safely(Opts, Fun) ->
@@ -414,7 +686,10 @@ sweep(I, Opts) ->
                 [visit(I, {member, T}, [{{{L, T, '_', '_'}, '_'}, [], ['$_']}], Stale)
                     || T <- ?MEMBERSHIP] ++
                 [visit(I, {member, T}, [{{{L, T, '_', '_', '_'}, '_'}, [], ['$_']}], Stale)
-                    || T <- [?SENT, ?ANSWERED, ?SENT_HOP, ?ANSWERED_HOP]],
+                    || T <- [?SENT, ?ANSWERED, ?SENT_HOP, ?ANSWERED_HOP, ?REFUNDED_HOP,
+                        ?DEPARTED]] ++
+                [visit(I, {member, ?REFUND_FIXED},
+                    [{{{L, ?REFUND_FIXED, '_'}, '_'}, [], ['$_']}], Stale)],
             More = lists:member(more, [Idle, Lost | Members]),
             lib_gas_ledger:cache_put(I, chain_sweep_more, More, ?SWEEP_CONT_MS),
             lib_gas_ledger:cache_insert_new(I, chain_prune, true, ?PRUNE_MS)
@@ -729,19 +1004,39 @@ recent(I, L) ->
 %% forwarded here never have to cover the way back. They were sized by what
 %% chains cost on this node, and a Debit-Notice to the sender's node cost 20
 %% writes against the few left (RNG node, 2026-12-09: Loan Wolf v4 payouts).
+%%
+%% An answer also returns what of the units forwarded its chain will not
+%% draw (`gas-refund', `refund/3'), so the user pays what was used
+%% (paralith-mono LEDGERS_V3.md, decision 5).
 stamp(Msg, Target, Location, Opts) when is_map(Msg) ->
     Clean =
         maps:filter(
             fun(K, _) -> not (is_binary(K) andalso
-                lists:member(norm(K), [<<"gasforward">>, <<"gasorigin">>, <<"gasoriginkey">>])) end,
+                lists:member(norm(K),
+                    [<<"gasforward">>, <<"gasorigin">>, <<"gasoriginkey">>, <<"gasrefund">>])) end,
             Msg),
     case Location == undefined orelse mode(Opts) == off orelse instance(Opts) of
         I when is_map(I) ->
-            case {prices(I), answer(I, ledger(Opts), Clean, Target)} of
+            L = ledger(Opts),
+            case {prices(I), answer(I, L, Clean, Target)} of
                 {undefined, _} -> Clean;
-                {_, {ok, Slot, null}} -> Clean#{ ?FORWARD => <<"0">>, ?ORIGIN => integer_to_binary(Slot) };
-                {_, {ok, Slot, Key}} ->
-                    Clean#{ ?FORWARD => <<"0">>, ?ORIGIN => integer_to_binary(Slot), ?ORIGIN_KEY => Key };
+                {_, {ok, Slot, Key, CId}} ->
+                    Origin =
+                        case Key of
+                            null -> #{};
+                            _ -> #{ ?ORIGIN_KEY => Key }
+                        end,
+                    % Written only where every node that verifies this one
+                    % reads it (`gas_chain_refund', docs/FORMAT_CHANGES.md):
+                    % an older follower compares it as part of the entry.
+                    Refund =
+                        case hb_opts:get(gas_chain_refund, false, Opts) == true
+                                andalso refund(I, L, CId) of
+                            R when is_integer(R), R > 0 -> #{ ?REFUND => integer_to_binary(R) };
+                            _ -> #{}
+                        end,
+                    maps:merge(Clean#{ ?FORWARD => <<"0">>, ?ORIGIN => integer_to_binary(Slot) },
+                        maps:merge(Origin, Refund));
                 {Prices, no} ->
                     Class =
                         case maps:get(<<"type">>, Clean, undefined) of
@@ -777,12 +1072,47 @@ answer(I, L, Msg, Target) ->
                     case key(Origin) == key(hb_util:bin(Target)) andalso
                             (lib_gas_ledger:insert_new(I, {Claim, Entry}) orelse
                                 lib_gas_ledger:get(I, Claim, undefined) == Entry) of
-                        true -> {ok, Slot, maps:get(<<"origin-key">>, Member, null)};
+                        true -> {ok, Slot, maps:get(<<"origin-key">>, Member, null), CId};
                         false -> no
                     end;
                 _ -> no
             end;
         _ -> no
+    end.
+
+%% What an answer of chain `CId' returns of the units forwarded to it: what
+%% is left of its hold when the answer is the only thing of the chain still
+%% in flight, else nothing (what is left at release then stays with this
+%% node's desk, as a quote paid in full). Fixed the first time the answer is
+%% signed, so it is the same however often it is signed again. Only a chain
+%% its sending node's clearing account paid returns anything: the units go
+%% back to that account here (`clrused') as the sending node credits them
+%% to the chain's payer there (`refunded/7').
+refund(I, L, CId) ->
+    Fixed = {L, ?REFUND_FIXED, CId},
+    case lib_gas_ledger:get(I, Fixed, undefined) of
+        #{ <<"units">> := Units } -> Units;
+        _ ->
+            Units =
+                case {lib_gas_ledger:get(I, {L, <<"chain">>, CId}, undefined),
+                        lib_gas_ledger:get(I, {L, <<"cfly">>, CId}, 0)} of
+                    {#{ <<"clearing">> := true, <<"account">> := Acc }, Fly}
+                            when is_binary(Acc), is_integer(Fly), Fly =< 1 ->
+                        Left = lib_gas_ledger:get(I, {L, <<"cleft">>, CId}, 0),
+                        case is_integer(Left) andalso Left > 0 andalso
+                                lib_gas_ledger:take(I, {L, <<"cleft">>, CId}, Left, 0) of
+                            true ->
+                                lib_gas_ledger:sub(I, {L, <<"clrused">>, Acc}, Left),
+                                lib_gas_ledger:add(I, {L, <<"clrrefund">>, Acc}, Left),
+                                metric(I, gas_chain_units_total, [refunded], Left),
+                                Left;
+                            false -> 0
+                        end;
+                    _ -> 0
+                end,
+            lib_gas_ledger:put(I, Fixed,
+                #{ <<"chain">> => CId, <<"units">> => Units, <<"at">> => now_ms() }),
+            Units
     end.
 
 %% @doc The units a hop to `Loc' takes with it: the peer's estimate for its

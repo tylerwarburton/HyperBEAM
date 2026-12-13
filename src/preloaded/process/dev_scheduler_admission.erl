@@ -22,9 +22,15 @@
 %%% names (its ID is the sender's, so its bytes vouch for themselves): a
 %%% scheduler speaks only for the processes it schedules.
 %%%
-%%% A message no signer of which has a policy is scheduled as sent, with no
-%%% admission: a contract reads a `from-process' only off `admit-*', so a
-%%% wallet's own stamps are inert and reach it unchanged.
+%%% A delivery (a message carrying the outbox-entry stamps `from-process',
+%%% `from-slot' and `from-outbox-key') no signer of which has a policy is
+%%% refused with 403 (default deny, paralith-mono LEDGERS_V3.md N2): a
+%%% scheduler this node neither holds, trusts nor verifies delivers nothing
+%%% here. A wallet's message with a stray `from-process' and no entry stamps
+%%% is no delivery: it is scheduled as sent, with no admission, and a
+%%% contract reads a `from-process' only off `admit-*'. As an input of
+%%% another node's schedule (`judge') nothing is refused, so the follower
+%%% does not stop on it.
 %%%
 %%% Every admitted message must be for the process it is scheduled on, and an
 %%% outbox entry (`from-process', `from-slot', `from-outbox-key') is assigned
@@ -39,7 +45,8 @@
 %%% refuses with 403, when a commitment does not verify or a verified entry
 %%% mismatches or forked, and 503, while a verified entry or a peer sender's
 %%% definition is not available yet, with the follower's `retry-after' when
-%%% it has one; a remote deliverer retries all three.
+%%% it has one. A deliverer retries the 503 and finishes the entry on a 400
+%%% or 403 (`lib_process_delivery:classify/3').
 -module(dev_scheduler_admission).
 -export([admit/3, check/3, ids/2, keys/2, peer/2, policy/2]).
 -include("include/hb.hrl").
@@ -93,7 +100,10 @@ check(ProcID, Req, Opts, Mode) ->
             need((catch hb_message:verify(Req, all, Opts)) =:= true, 403,
                 <<"a commitment does not verify">>),
             case [ {S, P} || S <- signers(Req, Opts), {P, _} <- [policy(S, Opts)], P =/= none ] of
-                [] -> none;
+                [] ->
+                    need(Mode =:= judge orelse not claims_entry(Req, Opts), 403,
+                        <<"no signer is a scheduler this node admits">>),
+                    none;
                 Candidates -> admit_from(ProcID, Req, Candidates, Opts, Mode)
             end
     end.
@@ -194,6 +204,12 @@ signers(Msg, Opts) ->
 has_stamp(Req, Opts) ->
     lists:any(fun(K) -> is_binary(K) andalso normal(K) =:= <<"fromprocess">> end,
         hb_maps:keys(Req, Opts)).
+
+%% Whether a message carries every stamp of an outbox entry: a delivery.
+claims_entry(Req, Opts) ->
+    Names = [ normal(K) || K <- hb_maps:keys(Req, Opts), is_binary(K) ],
+    lists:all(fun(N) -> lists:member(N, Names) end,
+        [<<"fromprocess">>, <<"fromslot">>, <<"fromoutboxkey">>]).
 
 %% The `from-*' stamps, as `admit-*' keys; a refusal when one is spelled
 %% twice or one the deliverer always writes is missing. Names are compared
@@ -420,14 +436,18 @@ unknown_sender_waits_test() ->
            <<"location">> => <<"http://127.0.0.1:1">> }] } },
     ?assertEqual(503, status(admit(Target, Msg, Located))).
 
-%% A signer with no policy admits nothing: the message is scheduled as sent,
-%% and its stamps name no process to the contract.
-no_policy_signer_passes_unadmitted_test() ->
+%% Default deny: a delivery no signer of which has a policy is refused, and
+%% so is one from a node this one lists as `none'. As an input of another
+%% node's schedule it admits nothing and is not refused.
+no_policy_delivery_refused_test() ->
     Stranger = ar_wallet:new(),
     Opts = test_opts(),
     Target = target(),
     Msg = push(Stranger, Target, #{}, Opts),
-    ?assert(unadmitted(Msg, admit(Target, Msg, Opts), Opts)).
+    ?assertEqual(403, status(admit(Target, Msg, Opts))),
+    Listed = with_peer(test_opts(), Stranger, <<"none">>),
+    ?assertEqual(403, status(admit(Target, push(Stranger, Target, #{}, Listed), Listed))),
+    ?assertEqual(none, check(Target, Msg, Opts)).
 
 %% A wallet's own unreadable stamp is its business (aos
 %% `aos_authority_not_trusted_test'): it reaches the process, unadmitted.
@@ -455,8 +475,7 @@ forged_scheduler_stamp_admits_nothing_test() ->
     Forged = push(ar_wallet:new(), Target,
         #{ <<"from-scheduler">> => addr(Peer), <<"from-process">> => sender(addr(Peer), Opts) },
         Opts),
-    {ok, Out} = admit(Target, Forged, Opts),
-    ?assertEqual(#{}, keys(Out, Opts)).
+    ?assertEqual(403, status(admit(Target, Forged, Opts))).
 
 %% A commitment that does not verify names nobody, whatever the node's
 %% `verify_assignments' option said before the door.
@@ -517,7 +536,12 @@ admission_id_is_the_entry_not_the_signature_test() ->
     % `admit-slot' "25" and 25 name the same entry (contracts narrow with int()).
     ?assertEqual(ids(A, Opts), ids(A#{ <<"admit-slot">> => <<"25">> }, Opts)),
     ?assertNotEqual(ids(A, Opts), ids(A#{ <<"admit-outbox-key">> => <<"2">> }, Opts)),
-    ?assertEqual([], ids(#{}, Opts)).
+    ?assertEqual([], ids(#{}, Opts)),
+    % The gas ledger's once check computes the same ID
+    % (`dev_gas_ledger:already_assigned_by_admission_id_test').
+    ?assertEqual([<<"4Z4WfN_7Dr9_FxwGeU5WK58YTkmybqgwDO1YqkAOpeg">>],
+        ids(#{ <<"admit-process">> => hb_util:human_id(<<0:256>>), <<"admit-slot">> => 7,
+            <<"admit-outbox-key">> => <<"2">> }, Opts)).
 
 %% A push from a process that node A schedules under its Ed25519 scheduling
 %% key (`scheduler-key-type': its `scheduler' identity, beside the node's own
@@ -564,15 +588,15 @@ ed25519_scheduler_push_admitted_test() ->
         hb_committer:uri(maps:get(<<"admit-scheduler">>, keys(Admitted, OptsB)))),
     NodeKeySigned = hb_message:commit(hb_message:uncommitted(Signed),
         #{ <<"priv-wallet">> => ar_wallet:new() }, <<"ans104@1.0">>),
-    ?assert(unadmitted(NodeKeySigned, admit(Target, NodeKeySigned, OptsB), OptsB)).
+    ?assertEqual(403, status(admit(Target, NodeKeySigned, OptsB))).
 
 %% @doc Fail closed: a node with no admission for the Ed25519 key, or one that
-%% trusts some other key, schedules the same push as sent, naming no process.
-ed25519_scheduler_not_in_admission_unadmitted_test() ->
+%% trusts some other key, refuses the same push.
+ed25519_scheduler_not_in_admission_refused_test() ->
     {_Sched, Sender, _SenderID, Target, Signed} = ed25519_cross_node_push(),
     Bare = test_opts(),
     {ok, _} = hb_cache:write(Sender, Bare),
-    ?assert(unadmitted(Signed, admit(Target, Signed, Bare), Bare)),
+    ?assertEqual(403, status(admit(Target, Signed, Bare))),
     Other = with_peer(test_opts(), ar_wallet:new(?EDDSA_KEY_TYPE), <<"trusted">>),
     {ok, _} = hb_cache:write(Sender, Other),
-    ?assert(unadmitted(Signed, admit(Target, Signed, Other), Other)).
+    ?assertEqual(403, status(admit(Target, Signed, Other))).

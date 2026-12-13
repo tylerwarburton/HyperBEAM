@@ -75,15 +75,20 @@
 -define(PREFIX, <<"~scheduler@1.0">>).
 -define(DEFAULT_POLL_MS, 5000).
 -define(DEFAULT_IDLE_POLL_MS, 300000).
--define(DEFAULT_ARCHIVE_POLL_MS, 60000).
+-define(DEFAULT_ARCHIVE_POLL_MS, 30000).
 -define(MIN_GATEWAY_BACKOFF, 30000).
 -define(MAX_GATEWAY_BACKOFF, 600000).
--define(DEFAULT_DEPTH, 3).
+%% Confirmations a window needs before its entries are admitted: one, the
+%% risk bounded by the channel's float (paralith-mono LEDGERS_V3.md,
+%% decision 2).
+-define(DEFAULT_DEPTH, 1).
 -define(DEFAULT_GATEWAY, <<"https://arweave.net">>).
 %% Slots judged, then computed by one call, per batch of the index.
 -define(INDEX_BATCH, 500).
 %% The deliverer's longest backoff (`lib_process_delivery').
 -define(MAX_RETRY_AFTER_MS, 600000).
+%% The least `retry-after' a waiting push is told (`retry_after/3').
+-define(MIN_RETRY_AFTER_MS, 15000).
 -define(PROGRESS, dev_scheduler_follower_progress).
 %% How far past its index a follower's replica verifies: well inside what the
 %% cold tier keeps of a process locally (`hot-slots-floor', 2,000 slots).
@@ -97,7 +102,7 @@
 -define(FULL_LISTING_EVERY, 10).
 %% The keys a deliverer sets on a push for the node it posts to, normalised
 %% (`computed/1').
--define(SENT_KEYS, [<<"gasforward">>, <<"gasorigin">>, <<"gasoriginkey">>]).
+-define(SENT_KEYS, [<<"gasforward">>, <<"gasorigin">>, <<"gasoriginkey">>, <<"gasrefund">>]).
 
 %%% The door ------------------------------------------------------------------
 
@@ -283,15 +288,22 @@ loop(F) ->
     end.
 
 %% Sleep until the next pass. A push refused for a slot not yet indexed
-%% brings it forward to `poll-ms' from now, if it was further off.
+%% brings it forward to `waiting_poll/1' from now, if it was further off.
 wait(F = #{ next_at := At }) ->
     receive
         {wanted, Slot} -> wait(wanted(F, Slot, now_ms()))
     after max(0, At - now_ms()) -> loop(F)
     end.
 
-wanted(F = #{ wanted := Wanted, next_at := At, poll := Poll }, Slot, Now) ->
-    F#{ wanted := max(Wanted, Slot), next_at := min(At, Now + Poll) }.
+wanted(F = #{ wanted := Wanted, next_at := At }, Slot, Now) ->
+    F#{ wanted := max(Wanted, Slot), next_at := min(At, Now + waiting_poll(F)) }.
+
+%% How often a follower passes while a push waits on it: `poll-ms', never
+%% slower than the archive is listed (`archive-poll-ms'), so a node that
+%% set a long `poll-ms' does not hold every waiting push that long
+%% (paralith-mono LEDGERS_V3.md 12.7: 600 s on Paralith).
+waiting_poll(#{ poll := Poll, archive_poll := Archive }) -> min(Poll, Archive);
+waiting_poll(#{ poll := Poll }) -> Poll.
 
 %% Fast while a push waits for a slot not yet indexed; slow otherwise.
 %% A replica still verifying below the index (catching up after a
@@ -299,8 +311,8 @@ wanted(F = #{ wanted := Wanted, next_at := At, poll := Poll }, Slot, Now) ->
 %% indexed, and waiting `poll-ms' between slices of it (ten minutes on
 %% Paralith) made a 188,000-slot catch-up take six hours.
 interval(#{ verified := Verified, indexed := Indexed }) when Verified < Indexed -> ?CATCHUP_MS;
-interval(#{ wanted := Wanted, indexed := Indexed, poll := Poll })
-        when Wanted > Indexed -> Poll;
+interval(F = #{ wanted := Wanted, indexed := Indexed })
+        when Wanted > Indexed -> waiting_poll(F);
 interval(#{ idle_poll := Idle }) -> Idle.
 
 %% Monotonic, and possibly negative: every deadline starts at `now_ms()', never 0.
@@ -310,18 +322,18 @@ now_ms() -> erlang:monotonic_time(millisecond).
 
 %% @doc When, in whole seconds, a push of slot `Slot' of P is worth posting
 %% again: the follower's estimate of when it indexes the slot, from its
-%% measured rate, between `poll-ms' and ten minutes (the deliverer's longest
-%% backoff). `undefined' when there is no estimate: the follower has indexed
-%% nothing since it started, or has already indexed the slot (the entry is
+%% measured rate, between 15 s and ten minutes (the deliverer's longest
+%% backoff), never the node's `poll-ms'. `undefined' when there is no
+%% estimate: the follower has indexed nothing since it started, or has
+%% already indexed the slot (the entry is
 %% not in its outbox, and waiting will not change that). A deliverer told
 %% nothing backs off from 1 s to 10 min, so a push whose slot was indexed
 %% just after its 10-minute backoff began waited 10 minutes for nothing.
-retry_after(P, Slot, Opts) ->
-    Poll = hb_util:int(hb_maps:get(<<"poll-ms">>,
-        hb_opts:get(<<"scheduler-admission">>, #{}, Opts), ?DEFAULT_POLL_MS, Opts)),
+retry_after(P, Slot, _Opts) ->
     case progress_of(hb_util:human_id(P)) of
         {Indexed, Rate} when Slot > Indexed, Rate > 0 ->
-            Ms = min(?MAX_RETRY_AFTER_MS, max(Poll, round((Slot - Indexed) * 1000 / Rate))),
+            Ms = min(?MAX_RETRY_AFTER_MS,
+                max(?MIN_RETRY_AFTER_MS, round((Slot - Indexed) * 1000 / Rate))),
             (Ms + 999) div 1000;
         _ -> undefined
     end.
@@ -1092,7 +1104,9 @@ catch_up_passes_at_once_test() ->
     ?assertEqual(?CATCHUP_MS, interval(F#{ verified => 5 })),
     ?assertEqual(900000, interval(F#{ verified => 10 })),
     ?assertEqual(600000, interval(F#{ verified => 10, wanted => 11 })),
-    ?assertEqual(900000, interval(F)).
+    ?assertEqual(900000, interval(F)),
+    % A waiting push is passed for at the archive's pace at the slowest.
+    ?assertEqual(30000, interval(F#{ verified => 10, wanted => 11, archive_poll => 30000 })).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
@@ -1469,10 +1483,14 @@ retry_after_follows_progress_test() ->
     F = progress(#{ p => P, indexed => 100, progress => {now_ms() - 10000, 0, undefined} }),
     {100, Rate} = progress_of(P),
     ?assert(Rate > 9 andalso Rate =< 10),
-    % 100 slots ahead at ~10 slots/s.
-    Ahead = retry_after(P, 200, #{}),
-    ?assert(Ahead >= 10 andalso Ahead =< 12),
-    ?assertEqual(5, retry_after(P, 101, #{})),
+    % 300 slots ahead at ~10 slots/s.
+    Ahead = retry_after(P, 400, #{}),
+    ?assert(Ahead >= 30 andalso Ahead =< 34),
+    % Never less than 15 s, and never the node's `poll-ms' (600 s on
+    % Paralith: paralith-mono LEDGERS_V3.md 12.7).
+    ?assertEqual(15, retry_after(P, 101, #{})),
+    ?assertEqual(15, retry_after(P, 101,
+        #{ <<"scheduler-admission">> => #{ <<"poll-ms">> => 600000 } })),
     ?assertEqual(600, retry_after(P, 1000000, #{})),
     ?assertEqual(undefined, retry_after(P, 100, #{})),
     ?assertEqual(undefined, retry_after(P, 3, #{})),

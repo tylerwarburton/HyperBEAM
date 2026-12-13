@@ -163,8 +163,11 @@
 
 %% Posts in flight to one target, at most.
 -define(TARGET_INFLIGHT, 8).
-%% Gateway lookups in flight from one deliverer, at most.
+%% Gateway lookups in flight from one deliverer, at most, for targets with
+%% any entry that is not a notice (`lookup/3').
 -define(LOOKUPS, 4).
+%% Notice-only lookups in flight when no host is paced (`notice_slots/1').
+-define(NOTICE_LOOKUPS_UNPACED, 16).
 %% How many more of a target's entries a step signs with the ones it posts.
 -define(SIGN_AHEAD, 16).
 %% How often a deliverer looks for waited-on slots left only with lookups.
@@ -565,8 +568,11 @@ start_state(ProcID, Opts) ->
 %%             | missing, while it is owed anything
 %%   hints     Target => {Codec, Location} it last asked to be signed with,
 %%             kept while the deliverer runs
-%%   helpers   Pid => {Monitor, {post, Slot, Key} | {lookup, Target}, StartedMs}
+%%   helpers   Pid => {Monitor, {post, Slot, Key} | {lookup, Target}
+%%             | {notice, Target}, StartedMs}
 %%   lookups   targets waiting for one of the `?LOOKUPS' lookup places
+%%   notices   notice-only targets waiting for a place in their own lane
+%%             (`free_notice' of `notice_slots/1')
 %%   timers    gb_set of {DueMs, Slot, Key}: entries backing off
 %%   touched   targets to move in the next step
 %%   signed    Slot => #{ Key => Signed }: signed this step, not in `q' yet
@@ -591,6 +597,8 @@ fresh(State = #{ opts := Opts }) ->
         helpers => #{},
         lookups => queue:new(),
         free_lookups => ?LOOKUPS,
+        notices => queue:new(),
+        free_notice => notice_slots(Opts),
         timers => gb_sets:empty(),
         touched => #{},
         signed => #{},
@@ -789,6 +797,9 @@ handle({looked_up, Pid, Result}, State = #{ helpers := Helpers }) ->
         {{Mon, {lookup, Target}, _}, Rest} ->
             erlang:demonitor(Mon, [flush]),
             looked_up(Target, Result, State#{ helpers := Rest });
+        {{Mon, {notice, Target}, _}, Rest} ->
+            erlang:demonitor(Mon, [flush]),
+            notice_looked_up(Target, Result, State#{ helpers := Rest });
         _ -> State
     end;
 handle({'DOWN', _Mon, process, Pid, Reason}, State = #{ helpers := Helpers, proc_id := ProcID }) ->
@@ -802,6 +813,8 @@ handle({'DOWN', _Mon, process, Pid, Reason}, State = #{ helpers := Helpers, proc
             backoff(Slot, Key, landed(Slot, Key, State#{ helpers := Rest }));
         {{_, {lookup, Target}, _}, Rest} ->
             looked_up(Target, {error, {lookup_crashed, Reason}}, State#{ helpers := Rest });
+        {{_, {notice, Target}, _}, Rest} ->
+            notice_looked_up(Target, {error, {lookup_crashed, Reason}}, State#{ helpers := Rest });
         _ -> State
     end;
 handle({lookup_retry, Target}, State = #{ targets := Targets }) ->
@@ -899,7 +912,8 @@ add_slot(Slot, Outbox, Signed, State = #{ slots := Slots, done := Done }) ->
                         end,
                     enqueue(Slot, Key,
                         Acc#{
-                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q } },
+                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q,
+                                notice => notice(maps:get(Key, Outbox)) } },
                             owed := Owed#{ Target => maps:get(Target, Owed, 0) + 1 }
                         })
             end
@@ -1098,12 +1112,10 @@ terminal_all(Target, Reason, State = #{ queues := Queues }) ->
 %% few targets that ever sent an entry back have.
 finish(Slot, Key, Receipt, State = #{ entries := Entries, owed := Owed }) ->
     {#{ target := Target }, Rest} = maps:take({Slot, Key}, Entries),
-    % An entry finished without an assignment leaves its gas chain.
-    case Receipt of
-        #{ <<"status">> := <<"terminal">> } ->
-            lib_gas_chain:entry_done(maps:get(proc_id, State), Slot, maps:get(opts, State));
-        _ -> ok
-    end,
+    % An entry that left for another node closes its gas chain's +1 once it
+    % lands or ends; one finished without an assignment leaves its chain.
+    lib_gas_chain:entry_finished(maps:get(proc_id, State), Slot, Key,
+        maps:get(<<"status">>, Receipt, undefined) == <<"terminal">>, maps:get(opts, State)),
     State2 =
         case maps:get(Target, Owed) of
             1 ->
@@ -1212,9 +1224,23 @@ target_process(Target, State = #{ targets := Targets, opts := Opts }) ->
 missing_ttl(Opts) ->
     hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts).
 
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
+%% A target whose queued entries are all notices (`Credit-Notice',
+%% `Debit-Notice', ...) is most often a wallet: a bulk payout or an airdrop
+%% notifies thousands, none of them a process anywhere, and each is looked up
+%% the same way any target is (`read_target/2', every source, a miss proven
+%% only twice). They have a lane of their own, so a message to a process never
+%% queues behind them (public, 2026-12-13: 25,000 YAP and WIN notices, four
+%% hours old), and as many places as the node's slowest paced host keeps busy
+%% without making anyone wait past `http-gate-max-wait-ms' (`notice_slots/1').
+lookup(Target, Delay, State) ->
+    case notice_only(Target, State) of
+        true -> lookup_notice(Target, Delay, State);
+        false -> lookup_one(Target, Delay, State)
+    end.
+
+lookup_one(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
     State#{ targets := Targets#{ Target => {looking, Delay} }, lookups := queue:in(Target, Waiting) };
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
+lookup_one(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
     ServerID = get(server_id),
     Self = self(),
     {Pid, Mon} =
@@ -1228,9 +1254,59 @@ lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpe
         helpers := Helpers#{ Pid => {Mon, {lookup, Target}, now_ms()} }
     }.
 
+lookup_notice(Target, Delay, State = #{ targets := Targets, free_notice := 0, notices := Waiting }) ->
+    State#{ targets := Targets#{ Target => {looking, Delay} }, notices := queue:in(Target, Waiting) };
+lookup_notice(Target, Delay, State = #{ targets := Targets, free_notice := Free, helpers := Helpers, opts := Opts }) ->
+    ServerID = get(server_id),
+    Self = self(),
+    {Pid, Mon} =
+        spawn_monitor(fun() ->
+            put(server_id, ServerID),
+            Self ! {looked_up, self(), read_target(Target, Opts)}
+        end),
+    State#{
+        targets := Targets#{ Target => {looking, Delay} },
+        free_notice := Free - 1,
+        helpers := Helpers#{ Pid => {Mon, {notice, Target}, now_ms()} }
+    }.
+
+%% Whether every queued entry of `Target' is a notice.
+notice_only(Target, #{ queues := Queues, entries := Entries }) ->
+    Queued = queue:to_list(maps:get(Target, Queues, queue:new())),
+    Queued =/= [] andalso
+        lists:all(fun(E) -> maps:get(notice, maps:get(E, Entries, #{}), false) end, Queued).
+
+%% Whether an outbox entry is a notice: an action ending in `-Notice'.
+notice(Msg) when is_map(Msg) ->
+    case hb_maps:get(<<"action">>, Msg, undefined, #{}) of
+        A when is_binary(A), byte_size(A) > 7 ->
+            string:lowercase(binary:part(A, byte_size(A) - 7, 7)) == <<"-notice">>;
+        _ -> false
+    end;
+notice(_) -> false.
+
+%% The notice lane's places: what the slowest host in `http-gate-rates'
+%% serves in half of `http-gate-max-wait-ms', so a lookup's turn at the gate
+%% never waits long enough to be refused there, and a lookup in the other
+%% lane waits at most that half behind them. Never fewer than `?LOOKUPS'.
+notice_slots(Opts) ->
+    Rates = [R || R <- maps:values(hb_opts:get(http_gate_rates, #{}, Opts)),
+        is_number(R), R > 0],
+    MaxWaitMs = hb_util:int(hb_opts:get(http_gate_max_wait_ms, 5000, Opts)),
+    case Rates of
+        [] -> ?NOTICE_LOOKUPS_UNPACED;
+        _ -> max(?LOOKUPS, trunc(lists:min(Rates) * MaxWaitMs / 2000))
+    end.
+
 %% A lookup answered: its place goes to the next target waiting for one.
-looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_lookups := Free }) ->
-    State2 =
+looked_up(Target, Result, State = #{ free_lookups := Free }) ->
+    next_lookup((resolve(Target, Result, State))#{ free_lookups := Free + 1 }).
+
+notice_looked_up(Target, Result, State = #{ free_notice := Free }) ->
+    next_notice((resolve(Target, Result, State))#{ free_notice := Free + 1 }).
+
+%% What a lookup found for a target it was looking for.
+resolve(Target, Result, State = #{ targets := Targets, opts := Opts }) ->
         case Targets of
             #{ Target := {looking, Delay} } ->
                 case Result of
@@ -1258,8 +1334,7 @@ looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_look
                         State#{ targets := Targets#{ Target := {waiting, Next} } }
                 end;
             _ -> State
-        end,
-    next_lookup(State2#{ free_lookups := Free + 1 }).
+        end.
 
 next_lookup(State = #{ lookups := Waiting, targets := Targets }) ->
     case queue:out(Waiting) of
@@ -1267,8 +1342,19 @@ next_lookup(State = #{ lookups := Waiting, targets := Targets }) ->
         {{value, Target}, Rest} ->
             case Targets of
                 #{ Target := {looking, Delay} } ->
-                    lookup(Target, Delay, State#{ lookups := Rest });
+                    lookup_one(Target, Delay, State#{ lookups := Rest });
                 _ -> next_lookup(State#{ lookups := Rest })
+            end
+    end.
+
+next_notice(State = #{ notices := Waiting, targets := Targets }) ->
+    case queue:out(Waiting) of
+        {empty, _} -> State;
+        {{value, Target}, Rest} ->
+            case Targets of
+                #{ Target := {looking, Delay} } ->
+                    lookup_notice(Target, Delay, State#{ notices := Rest });
+                _ -> next_notice(State#{ notices := Rest })
             end
     end.
 
@@ -1546,11 +1632,15 @@ remote_path(Target, _Type, RedirectPath)
     <<"/", ProcID/binary, "/schedule">>;
 remote_path(_Target, _Type, RedirectPath) -> RedirectPath.
 
-%% @doc What a scheduler's answer to a POST means for the entry. Only an
-%% answer that proves the message was assigned (with its integer slot), or
-%% that this node's own scheduler (`local') refuses these exact bytes for
-%% good, finishes it. A 307 or 422 asks for it to be signed again. Anything
-%% else is retried.
+%% @doc What a scheduler's answer to a POST means for the entry
+%% (paralith-mono LEDGERS_V3.md 12.8 a3). Done: a 200 or 409 carrying the
+%% integer slot it was assigned. Signed again: a 307 or 422. Retried: 503
+%% and 429 (after their `retry-after'), 408, 425, 502, 504, a transport
+%% error, and a 402 that is not the end of the entry's gas chain; a 402
+%% `awaiting-settlement' is retried once the sending node settles
+%% (`awaiting'). Terminal, its gas chain's +1 closed: every other status.
+%% This node's own scheduler (`local') is the exception for 404, which it
+%% answers while a message it is to schedule is still loading.
 classify({ok, Res}, Where, Opts) when is_map(Res) ->
     by_status(status(Res, 200, Opts), Where, Res, Opts);
 classify({error, Res}, Where, Opts) when is_map(Res) ->
@@ -1570,26 +1660,35 @@ by_status(422, _Where, _Res, _Opts) -> downgrade;
 by_status(402, _Where, Res, Opts) ->
     case hb_ao:get(<<"gas">>, Res, undefined, Opts) of
         G when G == <<"exhausted">>; G == <<"unpayable">> -> {terminal, 402};
+        <<"awaiting-settlement">> ->
+            case told(Res, Opts) of
+                {retry, Ms} -> {awaiting, Ms};
+                retry -> {awaiting, undefined}
+            end;
         _ -> retry
     end;
-by_status(S, local, _Res, _Opts) when S == 400; S == 413 -> {terminal, S};
-% A target its node retired (`process-compute-deny'): it is assigned nothing,
-% ever. Retried, every entry to it stayed in flight, and so did the chain
-% that sent it: ~400k parked chains a day on each Paralith game shard, whose
-% Market.Cancel went to the dead companion market (2026-12-10).
-by_status(410, _Where, Res, Opts) ->
-    case hb_ao:get(<<"body">>, Res, undefined, Opts) of
-        <<"retired">> -> {terminal, 410};
-        _ -> retry
-    end;
-by_status(503, _Where, Res, Opts) ->
+by_status(S, _Where, Res, Opts) when S == 503; S == 429 ->
     % A verifying door names when the entry is worth posting again
     % (`dev_scheduler_follower:retry_after/3').
+    told(Res, Opts);
+by_status(S, _Where, _Res, _Opts) when S == 408; S == 425; S == 502; S == 504 -> retry;
+by_status(404, local, _Res, _Opts) -> retry;
+% A target its node retired (`process-compute-deny', 410), a sender no
+% policy admits (403), a message the node cannot read or will not take:
+% assigned nothing, ever. Retried, every entry to it stayed in flight, and
+% so did the chain that sent it: ~400k parked chains a day on each Paralith
+% game shard, whose Market.Cancel went to the dead companion market
+% (2026-12-10).
+by_status(S, _Where, _Res, _Opts) when is_integer(S), S >= 400, S =< 599 -> {terminal, S};
+by_status(_, _Where, _Res, _Opts) -> retry.
+
+%% A retry after the `retry-after' the answer names, in seconds; an
+%% ordinary retry without a readable one.
+told(Res, Opts) ->
     case hb_util:safe_int(hb_ao:get(<<"retry-after">>, Res, undefined, Opts)) of
         {ok, Secs} when Secs > 0 -> {retry, Secs * 1000};
         _ -> retry
-    end;
-by_status(_, _Where, _Res, _Opts) -> retry.
+    end.
 
 %% A receipt carries the slot the target gave, as an integer, or there is no
 %% receipt yet: the repost is answered 409 with it.
@@ -1637,6 +1736,14 @@ outcome(Slot, Key, ID, {Codec, Location}, Outcome, State = #{ proc_id := ProcID,
             resign(Slot, Key, Signing, State#{ hints := Hints#{ Target => Signing } });
         {retry, AfterMs} ->
             backoff(Slot, Key, AfterMs, State);
+        {awaiting, AfterMs} ->
+            % The target's node holds this hop until this node settles what
+            % it owes it: say so, so the settlement goes now.
+            lib_gas_chain:awaiting(Location, maps:get(opts, State)),
+            case AfterMs of
+                undefined -> backoff(Slot, Key, State);
+                _ -> backoff(Slot, Key, AfterMs, State)
+            end;
         _ ->
             backoff(Slot, Key, State)
     end.
@@ -1654,6 +1761,7 @@ trace(Slot, Key, ID, Outcome, Posted, State = #{ proc_id := ProcID }) ->
             {K, S} when K == assigned; K == already; K == terminal; K == redirect -> {K, S};
             K when is_atom(K) -> {K, null};
             {retry, _} -> {retry, null};
+            {awaiting, _} -> {retry, null};
             _ -> {other, null}
         end,
     hb_msg_trace:delivered(ProcID, Slot, target_of(Slot, Key, State), Kind,
@@ -1665,7 +1773,8 @@ outcome_counter({terminal, _}) -> delivery_terminal;
 outcome_counter({redirect, _}) -> delivery_resign;
 outcome_counter(downgrade) -> delivery_resign;
 outcome_counter(retry) -> delivery_retry;
-outcome_counter({retry, _}) -> delivery_retry.
+outcome_counter({retry, _}) -> delivery_retry;
+outcome_counter({awaiting, _}) -> delivery_retry.
 
 wake(ProcID, Slot, Receipts) ->
     ensure_table(?WAITERS, ordered_set),
@@ -2214,7 +2323,11 @@ calculate_base_id(GivenProcess, Opts) ->
     BaseProcess =
         hb_ao:set(
             Process,
-            #{ <<"authority">> => unset, <<"scheduler">> => unset },
+            #{
+                <<"authority">> => unset,
+                <<"scheduler">> => unset,
+                <<"scheduler-location">> => unset
+            },
             Opts#{ <<"hashpath">> => ignore }
         ),
     {ok, BaseID} =
@@ -2376,14 +2489,20 @@ classify_test() ->
         L({ok, #{ <<"status">> => 307, <<"location">> => <<"http://x/y">> }})),
     ?assertEqual(retry, L({ok, #{ <<"status">> => 307 }})),
     ?assertEqual(downgrade, Rm({error, #{ <<"status">> => 422 }})),
-    % Only this node's own scheduler can refuse bytes for good.
-    [ ?assertEqual({terminal, S}, L({error, #{ <<"status">> => S }})) || S <- [400, 413] ],
-    [ ?assertEqual(retry, Rm({error, #{ <<"status">> => S }})) || S <- [400, 401, 403, 413] ],
-    % Nothing that might yet be assigned is ever finished.
-    [ ?assertEqual(retry, L({error, #{ <<"status">> => S }}))
-    || S <- [401, 402, 403, 404, 405, 408, 410, 425, 429, 500, 502, 503, 504] ],
+    % Every +1 has one closing event (paralith-mono LEDGERS_V3.md 12.8 a3):
+    % a status that cannot change by waiting finishes the entry, here or on
+    % another node, and closes its gas chain's +1.
+    [ ?assertEqual({terminal, S}, Where({error, #{ <<"status">> => S }}))
+    || S <- [400, 401, 403, 405, 410, 413, 500, 501], Where <- [L, Rm] ],
+    ?assertEqual({terminal, 404}, Rm({error, #{ <<"status">> => 404 }})),
+    % Waiting can change these: retried.
+    [ ?assertEqual(retry, Where({error, #{ <<"status">> => S }}))
+    || S <- [402, 408, 425, 429, 502, 503, 504], Where <- [L, Rm] ],
+    % This node's own scheduler answers 404 while it loads what it schedules.
     ?assertEqual(retry, L({error, #{ <<"status">> => 404,
         <<"body">> => <<"Cannot fully load message to schedule.">> }})),
+    % A 429 names when to post again, as a 503 does.
+    ?assertEqual({retry, 5000}, Rm({error, #{ <<"status">> => 429, <<"retry-after">> => <<"5">> }})),
     % A retired target is assigned nothing, here or on any node.
     ?assertEqual({terminal, 410}, L({error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }})),
     ?assertEqual({terminal, 410}, Rm({error, #{ <<"status">> => 410, <<"body">> => <<"retired">> }})),
@@ -2631,6 +2750,113 @@ soft_miss_then_found_test() ->
     ?assertEqual({error, not_found}, read_target(Wallet, Opts)),
     ?assert(missing(Wallet, 3600, Opts)).
 
+%% @doc Notice-only targets have their own lane, sized by the paced hosts; a
+%% target with any other entry never waits behind them (public, 2026-12-13:
+%% 25,000 YAP and WIN notices to wallets held the node's lookups for hours).
+notice_lane_test() ->
+    ?assert(notice(#{ <<"action">> => <<"Credit-Notice">> })),
+    ?assert(notice(#{ <<"action">> => <<"debit-notice">> })),
+    ?assertNot(notice(#{ <<"action">> => <<"Hello">> })),
+    ?assertNot(notice(#{ <<"action">> => <<"Notice">> })),
+    ?assertNot(notice(#{})),
+    ?assertEqual(20, notice_slots(#{ <<"http-gate-rates">> => #{ <<"arweave.net">> => 8, <<"b.test">> => 50 } })),
+    ?assertEqual(?LOOKUPS, notice_slots(#{ <<"http-gate-rates">> => #{ <<"slow.test">> => 1 } })),
+    ?assertEqual(?NOTICE_LOOKUPS_UNPACED, notice_slots(#{ <<"http-gate-rates">> => #{} })),
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"store">> => [Store] },
+    ok = hb_store:start([Store], #{}, Opts),
+    Id = fun() -> hb_util:human_id(crypto:strong_rand_bytes(32)) end,
+    Wallets = [Id() || _ <- lists:seq(1, 5)],
+    P = Id(),
+    Entry = fun(N, T, Notice) -> {{N, <<"1">>}, #{ target => T, q => new, notice => Notice }} end,
+    Es = [Entry(N, W, true) || {N, W} <- lists:zip(lists:seq(1, 5), Wallets)] ++ [Entry(6, P, false)],
+    St0 = #{ targets => #{}, helpers => #{}, opts => Opts,
+        queues => maps:from_list([{T, queue:from_list([K])} || {K, #{ target := T }} <- Es]),
+        entries => maps:from_list(Es),
+        lookups => queue:new(), free_lookups => ?LOOKUPS, notices => queue:new(), free_notice => 2 },
+    ?assert(notice_only(hd(Wallets), St0)),
+    ?assertNot(notice_only(P, St0)),
+    St1 = lists:foldl(fun(W, S) -> lookup(W, undefined, S) end, St0, Wallets),
+    ?assertMatch(#{ free_notice := 0, free_lookups := ?LOOKUPS }, St1),
+    ?assertEqual(3, queue:len(maps:get(notices, St1))),
+    % The process target is looked up at once, whatever the notices queue.
+    St2 = lookup(P, undefined, St1),
+    ?assertEqual(?LOOKUPS - 1, maps:get(free_lookups, St2)),
+    ?assertMatch(#{ P := {looking, undefined} }, maps:get(targets, St2)),
+    % A notice lookup answered frees its place for the next waiting notice.
+    St3 = notice_looked_up(hd(Wallets), {error, {soft_miss, 60000}}, St2),
+    ?assertEqual(0, maps:get(free_notice, St3)),
+    ?assertEqual(2, queue:len(maps:get(notices, St3))),
+    timer:sleep(200),
+    flush_looked_up().
+
+flush_looked_up() ->
+    receive {looked_up, _, _} -> flush_looked_up() after 0 -> ok end.
+
+%% @doc The drain of `HB_NOTICE_DRAIN' wallets (e.g. 3247) through a real
+%% gateway, as a node's stores reach it: the old single lane (four places)
+%% against the notice lane (`notice_slots/1' places), both passes of each
+%% (the first, and the confirming one; the window between them is the same
+%% for both). Run only when asked, once.
+notice_drain_measure_test_() ->
+    case os:getenv("HB_NOTICE_DRAIN") =/= false andalso ets:whereis(notice_drain_measured) == undefined of
+        false -> [];
+        true ->
+            ets:new(notice_drain_measured, [named_table, public]),
+            {timeout, 14400, fun() -> notice_drain(list_to_integer(os:getenv("HB_NOTICE_DRAIN"))) end}
+    end.
+notice_drain(N) ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Gw = #{ <<"store-module">> => hb_store_gateway, <<"local-store">> => [Store] },
+    Opts = #{ <<"store">> => [Store,
+            #{ <<"store-module">> => hb_store_remote_node, <<"node">> => <<"https://arweave.net">>,
+                <<"local-store">> => [Store] },
+            Gw#{ <<"subindex">> => [#{ <<"name">> => <<"Data-Protocol">>, <<"value">> => <<"ao">> }] }, Gw],
+        <<"http-gate-rates">> => #{ <<"arweave.net">> => 8, <<"turbo-gateway.com">> => 8,
+            <<"ar-io.dev">> => 8, <<"ardrive.net">> => 8 },
+        <<"push-missing-confirm-ms">> => 1, <<"priv-wallet">> => ar_wallet:new() },
+    ok = hb_store:start([Store], #{}, Opts),
+    Ids = fun(K) -> [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, K)] end,
+    Say = fun(F, A) -> io:format(user, "~nnotice drain: " ++ F ++ "~n", A) end,
+    Pass = fun(Ts, Places) ->
+        {Us, Rs} = timer:tc(fun() -> drain_map(fun(T) -> read_target(T, Opts) end, Ts, Places) end),
+        {Us / 1.0e6, length([x || {error, not_found} <- Rs]), length([x || {error, {soft_miss, _}} <- Rs]),
+            length(Rs) - length([x || {error, not_found} <- Rs]) - length([x || {error, {soft_miss, _}} <- Rs])}
+    end,
+    Sample = min(N, 40),
+    Old = Ids(Sample),
+    {O1, _, _, OE1} = Pass(Old, ?LOOKUPS),
+    timer:sleep(5),
+    {O2, OP, _, OE2} = Pass(Old, ?LOOKUPS),
+    Say("old lane, ~p places: ~p wallets ~.1f s + ~.1f s (~p proven, ~p errors): ~.1f min for ~p",
+        [?LOOKUPS, Sample, O1, O2, OP, OE1 + OE2, (O1 + O2) / Sample * N / 60, N]),
+    Places = notice_slots(Opts),
+    New = Ids(N),
+    {N1, _, S1, E1} = Pass(New, Places),
+    Say("notice lane, ~p places: first pass ~.1f s (~p soft, ~p errors)", [Places, N1, S1, E1]),
+    timer:sleep(5),
+    {N2, P2, _, E2} = Pass(New, Places),
+    Say("notice lane, ~p places: confirming pass ~.1f s (~p proven, ~p errors); total ~.1f min for ~p",
+        [Places, N2, P2, E2, (N1 + N2) / 60, N]).
+
+%% `F' over `Xs', at most `N' at a time, results in order.
+drain_map(F, Xs, N) ->
+    Self = self(),
+    {Running, Rest} = lists:split(min(N, length(Xs)), lists:zip(lists:seq(1, length(Xs)), Xs)),
+    [spawn_link(fun() -> Self ! {drain, I, F(X)} end) || {I, X} <- Running],
+    drain_collect(F, Rest, length(Running), #{}).
+drain_collect(_F, [], 0, Acc) -> [V || {_, V} <- lists:sort(maps:to_list(Acc))];
+drain_collect(F, Rest, Live, Acc) ->
+    receive {drain, I, V} ->
+        Self = self(),
+        case Rest of
+            [{J, X} | More] ->
+                spawn_link(fun() -> Self ! {drain, J, F(X)} end),
+                drain_collect(F, More, Live, Acc#{ I => V });
+            [] -> drain_collect(F, [], Live - 1, Acc#{ I => V })
+        end
+    end.
+
 %% @doc A proven miss outlives the in-memory table (a restart): read back from
 %% the delivery store, aged as written; a stale one is not a miss.
 durable_missing_target_test() ->
@@ -2762,6 +2988,58 @@ missing_target_memory_test() ->
     forget_missing(ID),
     ?assertNot(recently_missing(ID, 600)).
 
+%% @doc Every delivery carries its sender's `from-base' (paralith-mono
+%% LEDGERS_V3.md N1, hyper-token's `from-base'): the ID of the sender's
+%% definition with `scheduler', `scheduler-location' and `authority'
+%% removed, unsigned. The node sets it under the delivery's signature; one
+%% the process wrote is replaced.
+from_base_is_the_nodes_test() ->
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(),
+        <<"store">> => [hb_test_utils:test_store()] },
+    A = ledger_definition(hb_util:human_id(crypto:strong_rand_bytes(32))),
+    Base = calculate_base_id(A, Opts),
+    {ok, Expected} = hb_ao:resolve(
+        maps:without([<<"scheduler">>, <<"scheduler-location">>, <<"authority">>],
+            hb_message:uncommitted(A)),
+        #{ <<"path">> => <<"id">>, <<"committers">> => <<"none">> }, Opts),
+    ?assertEqual(Expected, Base),
+    ProcID = hb_util:human_id(hb_message:id(A, all, Opts)),
+    Origin = (origin(ProcID, A, Opts))#{ <<"from-slot">> => 3, <<"from-outbox-key">> => <<"1">>,
+        <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+    Out = augment_message(Origin,
+        #{ <<"target">> => <<"t">>, <<"from-base">> => <<"forged">> }, Opts),
+    ?assertEqual(Base, maps:get(<<"from-base">>, Out)).
+
+%% @doc Two ledgers of the same code spawned on two nodes, each defined with
+%% its own node as `scheduler', `scheduler-location' and `authority', share
+%% one base: each node stamps the same `from-base' on its ledger's pushes,
+%% so the two can open a channel (LEDGERS_V3.md 21.1).
+from_base_is_shared_across_nodes_test() ->
+    [NodeA, NodeB] = [ #{ <<"priv-wallet">> => ar_wallet:new(),
+        <<"store">> => [hb_test_utils:test_store()] } || _ <- [1, 2] ],
+    [LedgerA, LedgerB] =
+        [ ledger_definition(hb_util:human_id(ar_wallet:to_address(
+            hb_opts:get(priv_wallet, undefined, N)))) || N <- [NodeA, NodeB] ],
+    ?assertNotEqual(hb_message:id(LedgerA, all, NodeA), hb_message:id(LedgerB, all, NodeB)),
+    Stamp = fun(Ledger, Node) ->
+        ProcID = hb_util:human_id(hb_message:id(Ledger, all, Node)),
+        Origin = (origin(ProcID, Ledger, Node))#{ <<"from-slot">> => 1,
+            <<"from-outbox-key">> => <<"1">>,
+            <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+        maps:get(<<"from-base">>,
+            augment_message(Origin, #{ <<"target">> => <<"t">> }, Node))
+    end,
+    ?assertEqual(Stamp(LedgerA, NodeA), Stamp(LedgerB, NodeB)),
+    % A ledger of other code does not share it.
+    Other = (hb_message:uncommitted(ledger_definition(<<"x">>)))#{ <<"module">> => <<"other">> },
+    ?assertNotEqual(Stamp(LedgerA, NodeA), calculate_base_id(Other, NodeA)).
+
+ledger_definition(Node) ->
+    hb_message:commit(#{ <<"type">> => <<"Process">>, <<"device">> => <<"process@1.0">>,
+        <<"scheduler">> => Node, <<"scheduler-location">> => Node, <<"authority">> => Node,
+        <<"module">> => <<"ledger-module">>, <<"token">> => <<"PUSD">> },
+        #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>).
+
 %% @doc The node's gas hook ending an entry's chain (`gas' `exhausted' or
 %% `unpayable') is terminal wherever the entry was going; any other 402 is
 %% retried.
@@ -2775,4 +3053,12 @@ gas_refusal_is_terminal_test() ->
     ],
     ?assertEqual(retry, classify({error, #{ <<"status">> => 402 }}, local, O)),
     ?assertEqual(retry,
-        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"other">> }}, remote, O)).
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"other">> }}, remote, O)),
+    % The target's node holds the hop until this node settles: retried,
+    % never terminal, and said so (`lib_gas_chain:awaiting/2').
+    ?assertEqual({awaiting, 15000},
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"awaiting-settlement">>,
+            <<"retry-after">> => <<"15">> }}, remote, O)),
+    ?assertEqual({awaiting, undefined},
+        classify({error, #{ <<"status">> => 402, <<"gas">> => <<"awaiting-settlement">> }}, remote, O)),
+    ?assertEqual(delivery_retry, outcome_counter({awaiting, 15000})).

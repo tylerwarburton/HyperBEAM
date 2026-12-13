@@ -16,9 +16,15 @@
 %%% `POST /~location@1.0/known':    Cache a location record for a foreign peer
 %%%                                 if the record is valid and newer than the
 %%%                                 known nonce for the signer.
+%%% `GET /~location@1.0/notify':    How the last notification of each of this
+%%%                                 node's records reached each peer in
+%%%                                 `location_notify', and how many did not
+%%%                                 (`failed'). A peer that refuses one (a 402
+%%%                                 when the signing key has no gas there) is
+%%%                                 also a `warning' event.
 -module(dev_location).
 -device_libraries([lib_meta, lib_process]).
--export([device_info/0, read/2, node/3, known/3, all/3]).
+-export([device_info/0, read/2, node/3, known/3, all/3, notify/3]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -406,7 +412,8 @@ publish_location(Record, Codec, Opts) ->
                     ),
                 ?event(scheduler_location,
                     {outbound_request, {res, PostRes}}
-                )
+                ),
+                record_notify(Signed, Node, PostRes, Opts)
             end,
             hb_opts:get(location_notify, [], Opts)
         ),
@@ -417,6 +424,53 @@ publish_location(Record, Codec, Opts) ->
         }
     ),
     Signed.
+
+%% @doc The last notification of each of this node's location records to
+%% each peer: `{"failed": N, "records": {Signer: {Peer: Row}}}', a row being
+%% `{"ok": true, "at": Ms}' or `{"ok": false, "at": Ms, "status": S,
+%% "error": Text}'. A notification a peer refused is kept until one succeeds,
+%% so the release gate can check that none is failing.
+notify(_Base, _Req, _Opts) ->
+    Records = persistent_term:get({?MODULE, notify}, #{}),
+    Failed = length([R || Peers <- maps:values(Records), R = #{ <<"ok">> := false } <- maps:values(Peers)]),
+    {ok, #{
+        <<"content-type">> => <<"application/json">>,
+        <<"body">> => hb_json:encode(#{ <<"failed">> => Failed, <<"records">> => Records })
+    }}.
+
+%% Keep how one notification went, and say so when a peer refused it: under
+%% enforced gas a scheduling key with no gas on the peer's desk is refused
+%% (402), and its record never reaches that peer.
+record_notify(Signed, Node, Res, Opts) ->
+    Signer =
+        case hb_message:signers(Signed, Opts) of
+            [S | _] -> hb_util:committer_address(S);
+            [] -> <<"unsigned">>
+        end,
+    Row =
+        case Res of
+            {ok, _} -> #{ <<"ok">> => true };
+            _ ->
+                {Status, Text} = notify_error(Res, Opts),
+                ?event(warning,
+                    {location_notify_failed, {peer, Node}, {signer, Signer},
+                        {status, Status}, {error, Text}}),
+                #{ <<"ok">> => false, <<"status">> => Status, <<"error">> => Text }
+        end,
+    Records = persistent_term:get({?MODULE, notify}, #{}),
+    persistent_term:put({?MODULE, notify},
+        Records#{ Signer => (maps:get(Signer, Records, #{}))#{
+            hb_util:bin(Node) => Row#{ <<"at">> => erlang:system_time(millisecond) } } }),
+    Res.
+
+notify_error({_, Msg}, Opts) when is_map(Msg) ->
+    Status = hb_maps:get(<<"status">>, Msg, 0, Opts),
+    Body = hb_maps:get(<<"body">>, Msg, <<>>, Opts),
+    {if is_integer(Status) -> Status; true -> 0 end,
+        if is_binary(Body) -> binary:part(Body, 0, min(byte_size(Body), 200)); true -> <<>> end};
+notify_error(Other, _Opts) ->
+    Text = iolist_to_binary(io_lib:format("~0p", [Other])),
+    {0, binary:part(Text, 0, min(byte_size(Text), 200))}.
 
 %% @doc Verify and write a location record for a foreign peer to the cache.
 write_foreign(Base, RawReq, Opts) ->
@@ -755,6 +809,32 @@ scheduler_key_location_test() ->
     PeerAddr = hb_util:human_id(ar_wallet:to_address(PeerWallet)),
     ?assertMatch({ok, PeerAddr},
         hb_http:get(Peer, <<"/~meta@1.0/info/scheduler-address">>, #{})).
+
+%% @doc A peer that refuses a notification is a warning and a `failed' row in
+%% `/~location@1.0/notify' (bench, 2026-12-13: under enforced gas a scheduling
+%% key with no gas on a peer desk was refused at boot, and nothing said so).
+%% A peer that took it is `ok'.
+notify_failure_is_reported_test() ->
+    SchedWallet = ar_wallet:new(?EDDSA_KEY_TYPE),
+    SchedAddr = hb_util:human_id(ar_wallet:to_address(SchedWallet)),
+    Good = hb_http_server:start_node(#{ <<"priv-wallet">> => ar_wallet:new(),
+        <<"store">> => [hb_test_utils:test_store()] }),
+    Bad = <<"http://127.0.0.1:1">>,
+    Node = hb_http_server:start_node(#{
+        <<"store">> => [hb_test_utils:test_store()],
+        <<"priv-wallet">> => ar_wallet:new(),
+        <<"identities">> => #{ <<"scheduler">> => #{ <<"priv-wallet">> => SchedWallet } },
+        <<"location-notify">> => [Good, Bad]
+    }),
+    {ok, _} = hb_http:get(Node, <<"/~location@1.0/node">>, #{}),
+    {ok, Res} = hb_http:get(Node, <<"/~location@1.0/notify">>, #{}),
+    #{ <<"failed">> := Failed, <<"records">> := Records } =
+        hb_json:decode(hb_ao:get(<<"body">>, Res, Res, #{})),
+    #{ SchedAddr := Peers } = Records,
+    ?assertMatch(#{ <<"ok">> := true }, maps:get(hb_util:bin(Good), Peers)),
+    ?assertMatch(#{ <<"ok">> := false }, maps:get(Bad, Peers)),
+    % The node's own record and its scheduling key's each failed at `Bad'.
+    ?assert(Failed >= 2).
 
 %% @doc Test that a scheduler location is registered on boot.
 register_location_on_boot_test() ->
