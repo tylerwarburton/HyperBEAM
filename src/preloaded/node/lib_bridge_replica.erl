@@ -918,21 +918,73 @@ forward(R) ->
 %% Public's scheduler assigned thousands of slots of YAP and WIN unsigned
 %% (2026-11-29), each chained into a signed one after it. Held slots are
 %% memory only: a call that ends with some starts from the cursor again.
-advance(R, 0) -> {R, 0};
-advance(R = #{ slot := Slot }, Left) ->
+advance(R, Left) ->
+    {R1, Rest} = advance_pages(R, Left),
+    {cancel_prefetch(R1), Rest}.
+
+advance_pages(R, 0) -> {R, 0};
+advance_pages(R = #{ slot := Slot }, Left) ->
     Pos = Slot + length(held(R)),
-    case fetch(R, Pos + 1, min(Left, ?PAGE_SLOTS)) of
-        {error, Why} -> {R#{ stopped := Why }, Left};
+    Max = min(Left, ?PAGE_SLOTS),
+    {Page, R0} = page(R, Pos + 1, Max),
+    case Page of
+        {error, Why} -> {R0#{ stopped := Why }, Left};
         {Head, []} when Pos >= Head ->
-            {R#{ head := Head, stopped := waiting_on_signature(R) }, Left};
+            {R0#{ head := Head, stopped := waiting_on_signature(R0) }, Left};
         {Head, []} ->
             % The source holds slots it did not hand over: behind, not done.
-            R1 = R#{ head := Head },
+            R1 = R0#{ head := Head },
             {R1#{ stopped := catching_up(R1#{ computed := Slot }) }, Left};
-        {Head, As} -> advance_each(As, R#{ head := Head }, Left)
+        {Head, As} ->
+            % The next page is on its way while this one is verified: the
+            % fetch, not the verify, was 70% of a catch-up (VBK2x, 3,000
+            % slots: 136 s of 198 waiting on the scheduler).
+            Next = Pos + 1 + length(As),
+            R1 = case Next =< Head of
+                true -> prefetch(R0#{ head := Head }, Next, ?PAGE_SLOTS);
+                false -> R0#{ head := Head }
+            end,
+            advance_each(As, R1, Left)
     end.
 
-advance_each([], R, Left) -> advance(R, Left);
+%% The page from `From', at most `Max' slots: the prefetched one when it
+%% starts there, else fetched now. `{Page, R}', with no fetch in flight.
+page(R, From, Max) ->
+    case maps:get(prefetch, R, none) of
+        {From, Pid, Ref} ->
+            Page =
+                receive
+                    {Ref, Fetched} -> erlang:demonitor(Ref, [flush]), Fetched;
+                    {'DOWN', Ref, process, Pid, Why} -> unavailable(maps:get(pusd, R), From, Max, Why)
+                end,
+            {first(Page, Max), maps:remove(prefetch, R)};
+        _ ->
+            R1 = cancel_prefetch(R),
+            {fetch(R1, From, Max), R1}
+    end.
+
+first({Head, As}, Max) when is_list(As), length(As) > Max -> {Head, lists:sublist(As, Max)};
+first(Page, _Max) -> Page.
+
+prefetch(R, From, Max) ->
+    Owner = self(),
+    Fetch = maps:without([prefetch], R),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Page = fetch(Fetch, From, Max),
+        receive {go, Ref} -> Owner ! {Ref, Page} end
+    end),
+    Pid ! {go, Ref},
+    R#{ prefetch => {From, Pid, Ref} }.
+
+%% A fetch no page will use: stopped, and nothing of it left in the mailbox.
+cancel_prefetch(R = #{ prefetch := {_, Pid, Ref} }) ->
+    erlang:demonitor(Ref, [flush]),
+    exit(Pid, kill),
+    receive {Ref, _} -> ok after 0 -> ok end,
+    maps:remove(prefetch, R);
+cancel_prefetch(R) -> R.
+
+advance_each([], R, Left) -> advance_pages(R, Left);
 advance_each(_, R, 0) -> {R, 0};
 advance_each([A | Rest], R = #{ slot := Slot, chain := Chain }, Left) ->
     Held = held(R),
