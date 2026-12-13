@@ -165,6 +165,10 @@
 -define(TARGET_INFLIGHT, 8).
 %% Gateway lookups in flight from one deliverer, at most.
 -define(LOOKUPS, 4).
+%% Targets a notice-only probe asks the gateway about in one query
+%% (`probe_targets/2'), and how many of their peer reads run at once.
+-define(PROBE_BATCH, 100).
+-define(PEER_READS, 16).
 %% How many more of a target's entries a step signs with the ones it posts.
 -define(SIGN_AHEAD, 16).
 %% How often a deliverer looks for waited-on slots left only with lookups.
@@ -565,8 +569,11 @@ start_state(ProcID, Opts) ->
 %%             | missing, while it is owed anything
 %%   hints     Target => {Codec, Location} it last asked to be signed with,
 %%             kept while the deliverer runs
-%%   helpers   Pid => {Monitor, {post, Slot, Key} | {lookup, Target}, StartedMs}
+%%   helpers   Pid => {Monitor, {post, Slot, Key} | {lookup, Target}
+%%             | {probe, [Target]}, StartedMs}
 %%   lookups   targets waiting for one of the `?LOOKUPS' lookup places
+%%   probes    notice-only targets waiting for the next batched probe
+%%   probing   whether a probe is in flight (at most one)
 %%   timers    gb_set of {DueMs, Slot, Key}: entries backing off
 %%   touched   targets to move in the next step
 %%   signed    Slot => #{ Key => Signed }: signed this step, not in `q' yet
@@ -591,6 +598,8 @@ fresh(State = #{ opts := Opts }) ->
         helpers => #{},
         lookups => queue:new(),
         free_lookups => ?LOOKUPS,
+        probes => queue:new(),
+        probing => false,
         timers => gb_sets:empty(),
         touched => #{},
         signed => #{},
@@ -784,6 +793,13 @@ handle({posted, Pid, ID, Signing, Outcome}, State = #{ helpers := Helpers }) ->
             outcome(Slot, Key, ID, Signing, Outcome, landed(Slot, Key, State#{ helpers := Rest }));
         _ -> State
     end;
+handle({probed, Pid, Results}, State = #{ helpers := Helpers }) ->
+    case maps:take(Pid, Helpers) of
+        {{Mon, {probe, _}, _}, Rest} ->
+            erlang:demonitor(Mon, [flush]),
+            probed(Results, State#{ helpers := Rest });
+        _ -> State
+    end;
 handle({looked_up, Pid, Result}, State = #{ helpers := Helpers }) ->
     case maps:take(Pid, Helpers) of
         {{Mon, {lookup, Target}, _}, Rest} ->
@@ -802,6 +818,8 @@ handle({'DOWN', _Mon, process, Pid, Reason}, State = #{ helpers := Helpers, proc
             backoff(Slot, Key, landed(Slot, Key, State#{ helpers := Rest }));
         {{_, {lookup, Target}, _}, Rest} ->
             looked_up(Target, {error, {lookup_crashed, Reason}}, State#{ helpers := Rest });
+        {{_, {probe, Probed}, _}, Rest} ->
+            probed([{T, {error, {lookup_crashed, Reason}}} || T <- Probed], State#{ helpers := Rest });
         _ -> State
     end;
 handle({lookup_retry, Target}, State = #{ targets := Targets }) ->
@@ -899,7 +917,8 @@ add_slot(Slot, Outbox, Signed, State = #{ slots := Slots, done := Done }) ->
                         end,
                     enqueue(Slot, Key,
                         Acc#{
-                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q } },
+                            entries := Entries#{ {Slot, Key} => #{ target => Target, q => Q,
+                                notice => notice(maps:get(Key, Outbox)) } },
                             owed := Owed#{ Target => maps:get(Target, Owed, 0) + 1 }
                         })
             end
@@ -1210,9 +1229,75 @@ target_process(Target, State = #{ targets := Targets, opts := Opts }) ->
 missing_ttl(Opts) ->
     hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts).
 
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
+%% A target whose entries are all notices (`Credit-Notice', `Debit-Notice',
+%% ...) is most often a wallet: a bulk payout or an airdrop sends thousands,
+%% and none of them is a process anywhere. They are looked up together, in
+%% batched probes (`probe_targets/2'), so they cost a gateway query per
+%% hundred, not a lookup each; any other target has its own lane
+%% (`?LOOKUPS' places), so a message to a process never waits behind them.
+lookup(Target, Delay, State) ->
+    case notice_only(Target, State) of
+        true -> probe(Target, Delay, State);
+        false -> lookup_one(Target, Delay, State)
+    end.
+
+notice_only(Target, #{ queues := Queues, entries := Entries }) ->
+    Queued = queue:to_list(maps:get(Target, Queues, queue:new())),
+    Queued =/= [] andalso
+        lists:all(fun(E) -> maps:get(notice, maps:get(E, Entries, #{}), false) end, Queued).
+
+%% Whether an outbox entry is a notice: an action ending in `-Notice'.
+notice(Msg) when is_map(Msg) ->
+    case hb_maps:get(<<"action">>, Msg, undefined, #{}) of
+        A when is_binary(A), byte_size(A) > 7 ->
+            string:lowercase(binary:part(A, byte_size(A) - 7, 7)) == <<"-notice">>;
+        _ -> false
+    end;
+notice(_) -> false.
+
+probe(Target, Delay, State = #{ targets := Targets, probes := Waiting }) ->
+    next_probe(State#{ targets := Targets#{ Target => {looking, Delay} },
+        probes := queue:in(Target, Waiting) }).
+
+next_probe(State = #{ probing := true }) -> State;
+next_probe(State = #{ probes := Waiting, targets := Targets, helpers := Helpers, opts := Opts }) ->
+    {Batch, Rest} = probe_batch(Waiting, Targets, []),
+    case Batch of
+        [] -> State#{ probes := Rest };
+        _ ->
+            ServerID = get(server_id),
+            Self = self(),
+            {Pid, Mon} =
+                spawn_monitor(fun() ->
+                    put(server_id, ServerID),
+                    Self ! {probed, self(), probe_targets(Batch, Opts)}
+                end),
+            State#{ probes := Rest, probing := true,
+                helpers := Helpers#{ Pid => {Mon, {probe, Batch}, now_ms()} } }
+    end.
+
+probe_batch(Waiting, _Targets, Acc) when length(Acc) >= ?PROBE_BATCH -> {lists:reverse(Acc), Waiting};
+probe_batch(Waiting, Targets, Acc) ->
+    case queue:out(Waiting) of
+        {empty, _} -> {lists:reverse(Acc), Waiting};
+        {{value, T}, Rest} ->
+            case Targets of
+                #{ T := {looking, _} } ->
+                    case lists:member(T, Acc) of
+                        true -> probe_batch(Rest, Targets, Acc);
+                        false -> probe_batch(Rest, Targets, [T | Acc])
+                    end;
+                _ -> probe_batch(Rest, Targets, Acc)
+            end
+    end.
+
+probed(Results, State) ->
+    next_probe(lists:foldl(fun({T, R}, Acc) -> resolve(T, R, Acc) end,
+        State#{ probing := false }, Results)).
+
+lookup_one(Target, Delay, State = #{ targets := Targets, free_lookups := 0, lookups := Waiting }) ->
     State#{ targets := Targets#{ Target => {looking, Delay} }, lookups := queue:in(Target, Waiting) };
-lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
+lookup_one(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpers := Helpers, opts := Opts }) ->
     ServerID = get(server_id),
     Self = self(),
     {Pid, Mon} =
@@ -1227,8 +1312,11 @@ lookup(Target, Delay, State = #{ targets := Targets, free_lookups := Free, helpe
     }.
 
 %% A lookup answered: its place goes to the next target waiting for one.
-looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_lookups := Free }) ->
-    State2 =
+looked_up(Target, Result, State = #{ free_lookups := Free }) ->
+    next_lookup((resolve(Target, Result, State))#{ free_lookups := Free + 1 }).
+
+%% What a lookup or a probe found for a target it was looking for.
+resolve(Target, Result, State = #{ targets := Targets, opts := Opts }) ->
         case Targets of
             #{ Target := {looking, Delay} } ->
                 case Result of
@@ -1256,8 +1344,7 @@ looked_up(Target, Result, State = #{ targets := Targets, opts := Opts, free_look
                         State#{ targets := Targets#{ Target := {waiting, Next} } }
                 end;
             _ -> State
-        end,
-    next_lookup(State2#{ free_lookups := Free + 1 }).
+        end.
 
 next_lookup(State = #{ lookups := Waiting, targets := Targets }) ->
     case queue:out(Waiting) of
@@ -1265,7 +1352,7 @@ next_lookup(State = #{ lookups := Waiting, targets := Targets }) ->
         {{value, Target}, Rest} ->
             case Targets of
                 #{ Target := {looking, Delay} } ->
-                    lookup(Target, Delay, State#{ lookups := Rest });
+                    lookup_one(Target, Delay, State#{ lookups := Rest });
                 _ -> next_lookup(State#{ lookups := Rest })
             end
     end.
@@ -1999,6 +2086,132 @@ read_chain(Target, TTL, Opts) ->
         Other -> Other
     end.
 
+%% @doc Look up many targets at once, as `read_target/2' looks up one, for
+%% the targets whose entries are all notices. What can be answered without
+%% the network is (a signer, a remembered miss, the local store); the rest is
+%% asked of the gateway in one GraphQL query: the IDs it has are read as
+%% `read_target/2' reads them, and of those it has not, a trusted peer's
+%% proven miss is a miss, a peer that holds one is a hit, and any other is a
+%% miss to confirm (`confirm_miss/3'): a soft miss first, proven by a second
+%% probe `push-missing-confirm-ms' later, exactly as a single lookup is. A
+%% query that fails answers `gateway_unavailable' for every one, to retry.
+probe_targets(Targets, Opts) ->
+    TTL = hb_opts:get(<<"push-missing-target-ttl">>, ?DEFAULT_MISSING_TARGET_TTL, Opts),
+    {Known, Unknown} =
+        lists:foldl(
+            fun(T, {K, U}) ->
+                case probe_local(T, TTL, Opts) of
+                    unknown -> {K, [T | U]};
+                    R -> {[{T, R} | K], U}
+                end
+            end, {[], []}, Targets),
+    record(delivery_probe),
+    lists:reverse(Known) ++ probe_remote(lists:reverse(Unknown), TTL, Opts).
+
+probe_local(Target, TTL, Opts) ->
+    Local = fun() -> hb_cache:read(Target, hb_store:scope(Opts, local)) end,
+    case hb_signers:known(Target, Opts) of
+        true ->
+            forget_soft_miss(Target),
+            {error, not_found};
+        false ->
+            case missing(Target, TTL, Opts) of
+                true ->
+                    case Local() of
+                        {ok, _} = Found -> forget_missing(Target), Found;
+                        _ -> {error, recently_not_found}
+                    end;
+                false ->
+                    case Local() of
+                        {ok, _} = Found -> forget_soft_miss(Target), Found;
+                        _ -> unknown
+                    end
+            end
+    end.
+
+probe_remote([], _TTL, _Opts) -> [];
+probe_remote(Targets, TTL, Opts) ->
+    case indexed(Targets, Opts) of
+        {ok, Indexed} ->
+            record(delivery_probe_query),
+            bounded_map(
+                fun(T) ->
+                    case sets:is_element(T, Indexed) of
+                        true -> {T, read_target(T, Opts)};
+                        false -> {T, probe_unindexed(T, TTL, Opts)}
+                    end
+                end, Targets, ?PEER_READS);
+        {error, Reason} ->
+            ?event(delivery, {probe_query_failed, {targets, length(Targets)}, {reason, Reason}}),
+            record(delivery_probe_query_failed),
+            [{T, {error, gateway_unavailable}} || T <- Targets]
+    end.
+
+probe_unindexed(Target, TTL, Opts) ->
+    case peer_proven_missing(Target, Opts) of
+        true ->
+            forget_soft_miss(Target),
+            remember_missing(Target, TTL, Opts),
+            {error, not_found};
+        false ->
+            case peer_held(Target, Opts) of
+                {ok, _} = Found -> forget_soft_miss(Target), Found;
+                _ -> confirm_miss(Target, TTL, Opts)
+            end
+    end.
+
+%% A target a trusted peer holds (the node's `hb_store_remote_node' stores
+%% that read a peer's own store, `local-only'): a process spawned there and
+%% published nowhere else.
+peer_held(Target, Opts) ->
+    Stores = [S || S = #{ <<"store-module">> := Mod } <- as_store_list(hb_opts:get(store, [], Opts)),
+        hb_util:atom(Mod) == hb_store_remote_node,
+        hb_util:atom(maps:get(<<"local-only">>, S, false)) == true],
+    case Stores of
+        [] -> {error, not_found};
+        _ -> try hb_cache:read(Target, Opts#{ store => Stores }) catch _:_ -> {error, not_found} end
+    end.
+
+as_store_list(L) when is_list(L) -> [S || S <- L, is_map(S)];
+as_store_list(S) when is_map(S) -> [S];
+as_store_list(_) -> [].
+
+%% The IDs of `Targets' the gateway's GraphQL index has: one query, any
+%% route that answers 200.
+indexed(Targets, Opts) ->
+    Query = <<"query($ids: [ID!]!) { transactions(ids: $ids, first: 100) { edges { node { id } } } }">>,
+    try hb_http:request(
+            #{
+                <<"multirequest-responses">> => 1,
+                <<"multirequest-admissible-status">> => 200,
+                <<"method">> => <<"POST">>,
+                <<"path">> => <<"/graphql">>,
+                <<"content-type">> => <<"application/json">>,
+                <<"body">> => hb_json:encode(#{ <<"query">> => Query,
+                    <<"variables">> => #{ <<"ids">> => Targets } })
+            },
+            Opts) of
+        {ok, Res} ->
+            #{ <<"data">> := #{ <<"transactions">> := #{ <<"edges">> := Edges } } } =
+                hb_json:decode(hb_ao:get(<<"body">>, Res, <<>>, Opts)),
+            {ok, sets:from_list([Id || #{ <<"node">> := #{ <<"id">> := Id } } <- Edges])};
+        Other -> {error, Other}
+    catch Class:Reason -> {error, {Class, Reason}}
+    end.
+
+%% `F' over `Xs', at most `N' at a time, in order.
+bounded_map(F, Xs, N) when length(Xs) =< N ->
+    Self = self(),
+    Refs = [ begin
+                 Ref = make_ref(),
+                 spawn_link(fun() -> Self ! {Ref, F(X)} end),
+                 Ref
+             end || X <- Xs ],
+    [ receive {Ref, R} -> R end || Ref <- Refs ];
+bounded_map(F, Xs, N) ->
+    {Now, Later} = lists:split(N, Xs),
+    bounded_map(F, Now, N) ++ bounded_map(F, Later, N).
+
 %% @doc Whether `Target' is proven not a process: a key that signed here
 %% (`hb_signers'), or a proven miss (`missing/3'). What `push@1.0/missing'
 %% answers a peer.
@@ -2661,6 +2874,136 @@ soft_miss_then_found_test() ->
     timer:sleep(250),
     ?assertEqual({error, not_found}, read_target(Wallet, Opts)),
     ?assert(missing(Wallet, 3600, Opts)).
+
+%% @doc Notice-only targets are probed together (bench, 2026-12-13: 3,247
+%% wallets sent Credit- and Debit-Notices, each looked up alone through the
+%% gateway, four at a time, twice ten minutes apart: about four hours, and a
+%% hello to a process queued behind them). One GraphQL query a probe: a signer
+%% and a local process are answered without it; an ID the index lacks is a
+%% soft miss, proven by the next probe after `push-missing-confirm-ms'; a
+%% failed query leaves every one to retry, nothing proven.
+probe_targets_batch_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    {Gateway, Asked} = probe_stub(),
+    Base = #{ <<"store">> => [Store], <<"priv-wallet">> => ar_wallet:new(),
+        <<"push-missing-confirm-ms">> => 200,
+        <<"routes">> => [#{ <<"template">> => <<"/graphql">>,
+            <<"nodes">> => [#{ <<"prefix">> => Gateway, <<"opts">> => #{ <<"http-client">> => httpc } }] }] },
+    ok = hb_store:start([Store], #{}, Base),
+    Proc = hb_message:commit(#{ <<"type">> => <<"Process">>,
+        <<"nonce">> => hb_util:human_id(crypto:strong_rand_bytes(32)) }, Base, <<"httpsig@1.0">>),
+    P = hb_util:human_id(hb_message:id(Proc, all, Base)),
+    {ok, _} = hb_cache:write(Proc, Base),
+    SignerKey = ar_wallet:new(),
+    Signer = hb_util:human_id(ar_wallet:to_address(SignerKey)),
+    hb_signers:note(hb_message:commit(#{ <<"n">> => 1 }, Base#{ <<"priv-wallet">> => SignerKey },
+        <<"ans104@1.0">>), Base),
+    Wallets = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 150)],
+    Probe = fun(Ts) -> maps:from_list(probe_targets(Ts, Base)) end,
+    First = Probe([P, Signer | Wallets]),
+    ?assertMatch({ok, _}, maps:get(P, First)),
+    ?assertEqual({error, not_found}, maps:get(Signer, First)),
+    [?assertMatch({error, {soft_miss, _}}, maps:get(W, First)) || W <- Wallets],
+    % One query for all 150 unknown (a deliverer sends at most 100 at once).
+    ?assertEqual(1, Asked(post)),
+    timer:sleep(250),
+    Second = Probe(Wallets),
+    [?assertEqual({error, not_found}, maps:get(W, Second)) || W <- Wallets],
+    ?assertEqual(2, Asked(post)),
+    [?assert(missing(W, 3600, Base)) || W <- Wallets],
+    % A remembered miss is answered without the gateway.
+    ?assertEqual(#{ hd(Wallets) => {error, recently_not_found} }, Probe([hd(Wallets)])),
+    ?assertEqual(2, Asked(post)),
+    % The index unreachable: nothing proven, all retried.
+    Fresh = [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, 3)],
+    Down = Base#{ <<"routes">> => [#{ <<"template">> => <<"/graphql">>,
+        <<"nodes">> => [#{ <<"prefix">> => <<"http://127.0.0.1:1">> }] }] },
+    ?assertEqual([{T, {error, gateway_unavailable}} || T <- Fresh], probe_targets(Fresh, Down)),
+    [?assertNot(missing(T, 3600, Base)) || T <- Fresh].
+
+%% Entries all notices are probed; a target with any other entry has its own
+%% lane.
+notice_lane_test() ->
+    ?assert(notice(#{ <<"action">> => <<"Credit-Notice">> })),
+    ?assert(notice(#{ <<"action">> => <<"debit-notice">> })),
+    ?assertNot(notice(#{ <<"action">> => <<"Hello">> })),
+    ?assertNot(notice(#{ <<"action">> => <<"Notice">> })),
+    ?assertNot(notice(#{})),
+    T = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    E = fun(N) -> #{ target => T, q => new, notice => N } end,
+    St = fun(Es) -> #{ queues => #{ T => queue:from_list([K || {K, _} <- Es]) },
+        entries => maps:from_list(Es) } end,
+    ?assert(notice_only(T, St([{{1, <<"1">>}, E(true)}, {{2, <<"1">>}, E(true)}]))),
+    ?assertNot(notice_only(T, St([{{1, <<"1">>}, E(true)}, {{2, <<"1">>}, E(false)}]))),
+    ?assertNot(notice_only(T, St([]))).
+
+%% A gateway whose GraphQL index holds nothing, counting what it is asked.
+probe_stub() ->
+    Count = ets:new(probe_stub, [public, set]),
+    ets:insert(Count, {post, 0}),
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}, {packet, http_bin}]),
+    {ok, Port} = inet:port(Listen),
+    Body = hb_json:encode(#{ <<"data">> => #{ <<"transactions">> => #{ <<"edges">> => [] } } }),
+    Serve =
+        fun Loop() ->
+            case gen_tcp:accept(Listen) of
+                {ok, Socket} ->
+                    {ok, {http_request, _, _, _}} = gen_tcp:recv(Socket, 0, 5000),
+                    Len = probe_stub_headers(Socket, 0),
+                    ok = inet:setopts(Socket, [{packet, raw}]),
+                    _ = case Len of 0 -> ok; _ -> gen_tcp:recv(Socket, Len, 5000) end,
+                    ets:update_counter(Count, post, 1),
+                    gen_tcp:send(Socket, [<<"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n">>,
+                        <<"content-length: ">>, integer_to_binary(byte_size(Body)),
+                        <<"\r\nconnection: close\r\n\r\n">>, Body]),
+                    gen_tcp:close(Socket),
+                    Loop();
+                {error, _} -> ok
+            end
+        end,
+    Owner = spawn(fun() -> Serve() end),
+    ok = gen_tcp:controlling_process(Listen, Owner),
+    {<<"http://localhost:", (integer_to_binary(Port))/binary>>,
+        fun(K) -> ets:lookup_element(Count, K, 2) end}.
+
+probe_stub_headers(Socket, Len) ->
+    case gen_tcp:recv(Socket, 0, 5000) of
+        {ok, {http_header, _, 'Content-Length', _, V}} -> probe_stub_headers(Socket, binary_to_integer(V));
+        {ok, http_eoh} -> Len;
+        {ok, _} -> probe_stub_headers(Socket, Len)
+    end.
+
+%% @doc The drain of `HB_PROBE_DRAIN' wallets (e.g. 3247) through a real
+%% gateway, as a bench node's stores reach it: one at a time, four in flight
+%% (the per-target lane), against batched probes. Run only when asked; it
+%% prints both first passes. Skipped otherwise.
+probe_drain_measure_test_() ->
+    case os:getenv("HB_PROBE_DRAIN") of
+        false -> [];
+        N -> {timeout, 7200, fun() -> probe_drain(list_to_integer(N)) end}
+    end.
+probe_drain(N) ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Gw = #{ <<"store-module">> => hb_store_gateway, <<"local-store">> => [Store] },
+    Opts = #{ <<"store">> => [Store,
+            #{ <<"store-module">> => hb_store_remote_node, <<"node">> => <<"https://arweave.net">>,
+                <<"local-store">> => [Store] },
+            Gw#{ <<"subindex">> => [#{ <<"name">> => <<"Data-Protocol">>, <<"value">> => <<"ao">> }] }, Gw],
+        <<"http-gate-rates">> => #{ <<"arweave.net">> => 8 },
+        <<"priv-wallet">> => ar_wallet:new() },
+    ok = hb_store:start([Store], #{}, Opts),
+    Ids = fun(K) -> [hb_util:human_id(crypto:strong_rand_bytes(32)) || _ <- lists:seq(1, K)] end,
+    Sample = min(N, 40),
+    {OneUs, _} = timer:tc(fun() -> bounded_map(fun(T) -> read_target(T, Opts) end, Ids(Sample), ?LOOKUPS) end),
+    {ProbeUs, _} = timer:tc(fun() ->
+        [probe_targets(B, Opts) || B <- chunks(Ids(N), ?PROBE_BATCH)] end),
+    io:format(user, "~nprobe drain, ~p wallets: one by one ~.1f s for ~p (so ~.1f min a pass); "
+        "batched ~.1f s a pass~n",
+        [N, OneUs / 1.0e6, Sample, OneUs / 1.0e6 / Sample * N / 60, ProbeUs / 1.0e6]).
+
+chunks([], _) -> [];
+chunks(L, N) when length(L) =< N -> [L];
+chunks(L, N) -> {A, B} = lists:split(N, L), [A | chunks(B, N)].
 
 %% @doc A proven miss outlives the in-memory table (a restart): read back from
 %% the delivery store, aged as written; a stale one is not a miss.
