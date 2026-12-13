@@ -1122,13 +1122,15 @@ clearing_reserve(C = #{ i := I, l := L, req := Req, mode := Mode, price := Price
 %% accepts, `X-Gas-Settle' naming that key, and `X-Gas-Cumulative' less the
 %% quantity equal to what was settled for it in that token so far. Any other
 %% notice is given back, so it carries nothing here.
-settlement_carried(#{ i := I, msg := Msg, opts := Opts, proc := ProcID }, Display, Account) ->
+settlement_carried(#{ i := I, msg := Msg, opts := Opts, proc := ProcID }, _Display, Account) ->
     Desk = desk_id(Opts),
     Token = hb_maps:get(<<"from-process">>, Msg, undefined, Opts),
     Prices = prices_of(I),
+    % Compared as keys: a signer's display form may be its committer URI (an
+    % Ed25519 scheduling key's is), and `X-Gas-Settle' names the address.
     case is_binary(Desk) andalso ProcID == Desk andalso is_binary(Token) andalso is_map(Prices)
             andalso action_of(Msg, Opts) == <<"Credit-Notice">>
-            andalso tag(<<"x-gas-settle">>, Msg, Opts) == Display of
+            andalso key(tag(<<"x-gas-settle">>, Msg, Opts)) == Account of
         false -> 0;
         true ->
             Quantity = positive(tag(<<"quantity">>, Msg, Opts)),
@@ -6525,7 +6527,18 @@ settlement_pays_its_own_hop_test() ->
     Waits(Settle(Desk, Token, #{ <<"x-gas-cumulative">> => <<"1000">>, <<"gas-forward">> => <<"5000">> })),
     {{ok, _}, _} = Settle(Desk, Token, #{ <<"x-gas-cumulative">> => <<"2000">>, <<"gas-forward">> => <<"1500">>,
         <<"reference">> => <<"t2">> }),
-    ?assertEqual(1620, clr_used(Opts, Peer)).
+    ?assertEqual(1620, clr_used(Opts, Peer)),
+    % A node that signs its pushes with an Ed25519 scheduling key (its display
+    % form a committer URI) settles the same way (bench, 2026-12-13: every
+    % rng settlement to paralith waited on room it was itself to fill).
+    Ed = ar_wallet:new(?EDDSA_KEY_TYPE),
+    EdAddr = hb_util:human_id(ar_wallet:to_address(Ed)),
+    {{ok, _}, _} = c_root(Opts, Ed, Desk, #{ <<"from-process">> => Token, <<"from-slot">> => <<"1">>,
+        <<"from-outbox-key">> => <<"1">>, <<"action">> => <<"Credit-Notice">>,
+        <<"gas-forward">> => <<"120">>, <<"x-gas-settle">> => EdAddr,
+        <<"quantity">> => <<"1000">>, <<"x-gas-cumulative">> => <<"1000">>,
+        <<"sender">> => new_id(), <<"reference">> => <<"t1">> }),
+    ?assertEqual(120, lib_gas_ledger:get(instance(Opts), {real, <<"clrused">>, key(EdAddr)}, 0)).
 
 %% @doc An answer owed by a funded chain is never lost to the cap on what was
 %% forwarded (RNG node, 2026-12-09 19:40: Loan Wolf v4's collateral payout to
