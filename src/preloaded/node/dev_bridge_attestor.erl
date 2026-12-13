@@ -276,25 +276,30 @@ genesis_read(Message, Opts) ->
         <<"Genesis-Seal">> = root_field(<<"action">>, Payload),
         {_, Cfg} = root_config(maps:get(<<"target">>, Message, undefined), Opts),
         Plan = #{} = maps:get(<<"genesis">>, Cfg),
-        genesis_of(Plan, fun(#{ <<"pid">> := Pid, <<"slot">> := Slot }) ->
-            #{ pid => Pid, state => frozen_state(Pid, hb_util:int(Slot), Opts) }
-        end)
+        maps:get(root, genesis_of(Plan, fun(E) -> frozen(E, Opts) end))
     catch _:_ -> none
     end.
 
-%% The genesis a plan names, read through `Frozen'.
+frozen(#{ <<"pid">> := Pid, <<"slot">> := Slot }, Opts) ->
+    #{ pid => Pid, state => frozen_state(Pid, hb_util:int(Slot), Opts) }.
+
+%% The genesis a plan names, read through `Frozen': the new root's, and each
+%% successor ledger's by its ID.
 genesis_of(Plan, Frozen) ->
     Root = Frozen(maps:get(<<"root">>, Plan)),
     Lanes = [ (Frozen(L))#{ successor => maps:get(<<"successor">>, L) }
         || L <- maps:get(<<"lanes">>, Plan) ],
-    genesis_digest(genesis_rows(Root, Lanes, maps:get(<<"funder">>, Plan))).
+    {RootRows, Ledgers} = genesis_rows(Root, Lanes, maps:get(<<"funder">>, Plan)),
+    #{ root => genesis_digest(RootRows),
+        ledgers => maps:map(fun(_, Rows) -> genesis_digest(Rows) end, Ledgers) }.
 
-%% @doc The new root's genesis rows, as `ledgers-v3-migrate.mjs' buildPlan
-%% makes them: every old root balance but the old lanes' escrow; for each old
-%% lane, its holders' total to its successor, its balances held by other old
-%% lanes (old floats) to the funder, and what it published no balance for
-%% (the in-flight pool) to the old root's treasury. Every equation it checks
-%% must hold, or there is no genesis.
+%% @doc The genesis rows, as `ledgers-v3-migrate.mjs' buildPlan makes them.
+%% The new root's: every old root balance but the old lanes' escrow; for each
+%% old lane, its holders' total to its successor, its balances held by other
+%% old lanes (old floats) to the funder, and what it published no balance
+%% for (the in-flight pool) to the old root's treasury. Each successor
+%% ledger's: the old lane's holders, each keeping its balance. Every equation
+%% it checks must hold, or there is no genesis.
 genesis_rows(#{ pid := RootPid, state := RootState }, Lanes, Funder) ->
     true = valid_root_address(Funder),
     Info = genesis_json(maps:get(<<"bridgeinfo">>, RootState, <<"{}">>)),
@@ -306,8 +311,8 @@ genesis_rows(#{ pid := RootPid, state := RootState }, Lanes, Funder) ->
     Supply = lists:sum(maps:values(RootBalances)),
     Rows0 = maps:filter(fun(Who, Q) -> Q > 0 andalso not lists:member(Who, Old) end,
         RootBalances),
-    Rows = lists:foldl(
-        fun(#{ pid := Lane, state := State, successor := New }, Acc) ->
+    {Rows, Ledgers} = lists:foldl(
+        fun(#{ pid := Lane, state := State, successor := New }, {Acc, LAcc}) ->
             true = valid_root_address(New),
             RootPid = maps:get(<<"root">>, genesis_json(maps:get(<<"laneinfo">>, State))),
             Balances = genesis_balances(State),
@@ -325,14 +330,18 @@ genesis_rows(#{ pid := RootPid, state := RootState }, Lanes, Funder) ->
                 end, {0, 0}, Balances),
             Pool = LaneSupply - lists:sum(maps:values(Balances)),
             true = Pool >= 0,
-            genesis_add(New, Holders, genesis_add(Treasury, Pool, genesis_add(Funder, Peers, Acc)))
-        end, Rows0, Lanes),
+            Kept = lists:sort([ {Who, Q} || {Who, Q} <- maps:to_list(Balances), Q > 0,
+                not lists:member(Who, Old) ]),
+            false = maps:is_key(New, LAcc),
+            {genesis_add(New, Holders, genesis_add(Treasury, Pool, genesis_add(Funder, Peers, Acc))),
+                LAcc#{ New => Kept }}
+        end, {Rows0, #{}}, Lanes),
     Supply = lists:sum(maps:values(Rows)),
     Reserves = [ genesis_int(maps:get(<<"reserve">>, T, <<"0">>))
         || C <- maps:values(maps:get(<<"chains">>, Info, #{})), is_map(C),
            T <- maps:values(maps:get(<<"tokens">>, C, #{})), is_map(T) ],
     Supply = lists:sum(Reserves),
-    lists:sort([ {Who, Q} || {Who, Q} <- maps:to_list(Rows), Q > 0 ]).
+    {lists:sort([ {Who, Q} || {Who, Q} <- maps:to_list(Rows), Q > 0 ]), Ledgers}.
 
 genesis_add(_Who, 0, Rows) -> Rows;
 genesis_add(Who, Q, Rows) when Q > 0 -> maps:update_with(Who, fun(V) -> V + Q end, Q, Rows).
@@ -395,6 +404,80 @@ genesis_width(Buckets) ->
             (genesis_int(N0) bsl genesis_int(L)) + genesis_int(S);
         _ -> 256
     end.
+
+%% @doc Vote to seal each successor ledger's staged genesis (pusd_v3.lua
+%% `Genesis-Seal' on a ledger: a majority of its attestors) once what it
+%% staged is exactly the genesis this node computes for it from the frozen
+%% old root and lanes, by the same rule as the root's seal. The frozen
+%% computation is kept: it can no longer change. A ledger's node is the
+%% plan's `node' for its lane, else `scheduler-url'. Each vote is sent once.
+seal_ledger_geneses(St = #{ cfg := Cfg }) ->
+    case maps:get(<<"genesis">>, Cfg, undefined) of
+        Plan = #{} ->
+            {Ledgers, St1} = ledger_geneses(Plan, St),
+            lists:foldl(
+                fun(Lane, Acc) -> seal_ledger_genesis(Lane, Ledgers, Acc) end,
+                St1, as_list(maps:get(<<"lanes">>, Plan, [])));
+        _ -> St
+    end.
+
+ledger_geneses(Plan, St = #{ opts := Opts }) ->
+    case maps:get(genesis_plan, St, undefined) of
+        {Plan, Ledgers} -> {Ledgers, St};
+        _ ->
+            try maps:get(ledgers, genesis_of(Plan, fun(E) -> frozen(E, Opts) end)) of
+                Ledgers -> {Ledgers, St#{ genesis_plan => {Plan, Ledgers} }}
+            catch _:_ -> {#{}, St}
+            end
+    end.
+
+seal_ledger_genesis(Lane = #{ <<"successor">> := Ledger }, Ledgers, St = #{ cfg := Cfg, opts := Opts }) ->
+    Node = maps:get(<<"node">>, Lane, maps:get(<<"scheduler-url">>, Cfg, undefined)),
+    case maps:find(Ledger, Ledgers) of
+        {ok, Mine} ->
+            case ledger_seal(staged_genesis(Node, Ledger, Opts), Mine) of
+                {ok, Tags} ->
+                    Key = <<"genesis-seal:", Ledger/binary, ":", (maps:get(digest, Mine))/binary>>,
+                    guard(Key, St, fun() ->
+                        once(Key, St, fun() -> send_lane(Ledger, Node, Tags, St) end)
+                    end);
+                none -> St
+            end;
+        error -> St
+    end;
+seal_ledger_genesis(_Lane, _Ledgers, St) -> St.
+
+%% @doc The vote that seals a ledger's staged genesis, only when what it
+%% staged is exactly `Mine'.
+ledger_seal(#{ <<"status">> := <<"staging">> } = Staged, Mine = #{ digest := Digest }) ->
+    Tags = #{ <<"action">> => <<"Genesis-Seal">>,
+        <<"genesisdigest">> => maps:get(<<"digest">>, Staged, null),
+        <<"rows">> => hb_util:bin(maps:get(<<"rows">>, Staged, null)),
+        <<"supply">> => hb_util:bin(maps:get(<<"supply">>, Staged, null)) },
+    case genesis_evidence(Tags, Mine) of
+        true -> {ok, Tags#{ <<"genesisdigest">> => Digest }};
+        false -> none
+    end;
+ledger_seal(_Staged, _Mine) -> none.
+
+%% A ledger's published `genesis', as its node serves it; `none' when it
+%% cannot be read.
+staged_genesis(Node, Ledger, Opts) ->
+    try
+        {ok, Res} = hb_http:get(Node, #{
+            <<"path">> => <<"/", Ledger/binary, "~process@1.0/now/genesis">>,
+            <<"accept">> => <<"application/json">> }, Opts),
+        Body = case Res of
+            #{ <<"body">> := B } -> B;
+            B when is_binary(B) -> B
+        end,
+        genesis_json(unwrap_json(hb_json:decode(Body)))
+    catch _:_ -> none
+    end.
+
+%% A published key is JSON text, which a node may serve as a JSON string.
+unwrap_json(B) when is_binary(B) -> hb_json:decode(B);
+unwrap_json(V) -> V.
 
 %% @doc A seal matches this node's own genesis exactly: digest, rows and
 %% supply.
@@ -851,7 +934,22 @@ genesis_matches_the_migration_plan_test() ->
         genesis_of(Plan, fun(#{ <<"pid">> := P }) -> #{ pid => P, state => maps:get(P, States) } end)
     end,
     States = #{ R => Root, L1 => Lane1, L2 => Lane2 },
-    Genesis = Of(States),
+    #{ root := Genesis, ledgers := Ledgers } = Of(States),
+    % Each successor ledger's genesis: the old lane's holders.
+    ?assertEqual(#{
+        N1 => #{ digest => <<"55ee59d6ca26daccde00f52bce731463c2e4495b5751a37738adb3f619e45f1a">>,
+            rows => 2, supply => 420 },
+        N2 => #{ digest => <<"5108c00685525595d4cc4d4feaa56a11980246d86b1eeb45bbb7a41ceafac747">>,
+            rows => 1, supply => 350 } }, Ledgers),
+    % A ledger is voted sealed only once it staged exactly that.
+    Staged = fun(Status, Rows) -> #{ <<"status">> => Status, <<"rows">> => Rows,
+        <<"supply">> => <<"420">>, <<"digest">> => maps:get(digest, maps:get(N1, Ledgers)) } end,
+    ?assertMatch({ok, #{ <<"action">> := <<"Genesis-Seal">>, <<"rows">> := <<"2">>,
+        <<"supply">> := <<"420">> }}, ledger_seal(Staged(<<"staging">>, 2), maps:get(N1, Ledgers))),
+    ?assertEqual(none, ledger_seal(Staged(<<"staging">>, 1), maps:get(N1, Ledgers))),
+    ?assertEqual(none, ledger_seal(Staged(<<"sealed">>, 2), maps:get(N1, Ledgers))),
+    ?assertEqual(none, ledger_seal(Staged(<<"staging">>, 2), maps:get(N2, Ledgers))),
+    ?assertEqual(none, ledger_seal(none, maps:get(N1, Ledgers))),
     ?assertEqual(#{ digest => <<"3381b3f4f3bfc32d72df4dbbf2b8f38e8d58888e42a7029e716e0a23c016ce2e">>,
         rows => 6, supply => 1000 }, Genesis),
     Seal = fun(Dg, Rows, Supply) -> #{ <<"action">> => <<"Genesis-Seal">>,
@@ -1977,7 +2075,7 @@ attest(Info, View, St = #{ cfg := Cfg, me := Me }) ->
             St5 = relay_fast_ledgers(Info, LedgerDeposits, LedgerReceipts,
                 MoveReceipts, Epoch, replica_budget(St4#{root_intents => root_intents(View),
                     root_certificate_info => Info})),
-            St6 = committee_certificate(Epoch, St5),
+            St6 = seal_ledger_geneses(committee_certificate(Epoch, St5)),
             save_state(Cfg, St6),
             St7 = sweep_root_journals(found_work(Found, St, St6)),
             St7#{ last_pass => os:system_time(millisecond), last_error => null }
