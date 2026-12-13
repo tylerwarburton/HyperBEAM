@@ -289,18 +289,25 @@ gateways(Opts) ->
     [ #{ url => URL, not_before => now_ms(), backoff => 0 } || URL <- URLs ].
 
 loop(F) ->
-    F2 =
-        try pass(F)
-        catch Class:Reason:Stack ->
-            ?event(warning, {foreign_follower_pass_failed,
-                {p, maps:get(p, F)}, {class, Class}, {reason, Reason}, {trace, Stack}}),
-            F
-        end,
+    F2 = attempt(F),
     publish_status(F2),
     case maps:get(stopped, F2, false) of
         true -> stopped(F2);
         false -> wait(F2#{ next_at => now_ms() + interval(F2) })
     end.
+
+%% One pass, or the follower as it was with the pass's error and since when.
+attempt(F) ->
+        try maps:without([last_error, failing_since], pass(F))
+        catch Class:Reason:Stack ->
+            ?event(warning, {foreign_follower_pass_failed,
+                {p, maps:get(p, F)}, {class, Class}, {reason, Reason}, {trace, Stack}}),
+            % A pass that fails every time neither stops nor waits: say so,
+            % with when it started failing (Paralith, 2026-12-13: 99 failed
+            % passes no operator could see).
+            F#{ last_error => pass_error(Class, Reason, Stack),
+                failing_since => maps:get(failing_since, F, erlang:system_time(millisecond)) }
+        end.
 
 %% A follower stopped on a refusal of its own keeps its name and its reason:
 %% the refusal is deterministic, so following again from the same index only
@@ -359,10 +366,27 @@ publish_status(F = #{ p := P }) ->
         <<"state">> => case maps:get(stopped, F, false) of true -> <<"stopped">>; false -> <<"running">> end,
         <<"waiting">> => case maps:get(waiting, F, none) of none -> null; W -> W end,
         <<"stopped">> => maps:get(stop, F, null),
+        <<"last-error">> => maps:get(last_error, F, null),
+        <<"failing-since">> => maps:get(failing_since, F, null),
         <<"updated">> => erlang:system_time(millisecond)
     },
     ets:insert(?STATUS, {P, Row}),
     ok.
+
+%% A failed pass as operators read it: class, reason and the top frame.
+pass_error(Class, Reason, Stack) ->
+    Frame =
+        case Stack of
+            [{M, Fn, A, Loc} | _] ->
+                iolist_to_binary(io_lib:format("~p:~p/~p ~s:~p", [M, Fn,
+                    case A of N when is_integer(N) -> N; L when is_list(L) -> length(L) end,
+                    proplists:get_value(file, Loc, "?"), proplists:get_value(line, Loc, 0)]));
+            _ -> null
+        end,
+    Text = iolist_to_binary(io_lib:format("~0p", [Reason])),
+    #{ <<"class">> => hb_util:bin(Class),
+       <<"reason">> => binary:part(Text, 0, min(byte_size(Text), 300)),
+       <<"at">> => Frame }.
 
 %% Why the follower of `P' stopped, or `undefined' while it runs.
 stopped_reason(P) ->
@@ -1121,6 +1145,23 @@ stopped_follower_is_reported_test() ->
     ?assert(is_process_alive(Pid)),
     exit(Pid, kill),
     ets:delete(?STATUS, SenderID).
+
+%% @doc A pass that fails every time is shown with its error and since when,
+%% not only logged: a follower neither stopped nor waiting is otherwise
+%% invisible. A pass that succeeds clears it.
+failing_pass_is_reported_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    % No replica directory: every pass crashes.
+    Broken = #{ p => P, s => <<"S">>, indexed => -1, wanted => -1 },
+    F1 = attempt(Broken),
+    ok = publish_status(F1),
+    [Row] = [R || R = #{ <<"process">> := X } <- status(#{}), X == P],
+    ?assertMatch(#{ <<"state">> := <<"running">>,
+        <<"last-error">> := #{ <<"class">> := <<"error">>, <<"reason">> := _ },
+        <<"failing-since">> := Since } when is_integer(Since), Row),
+    % The first failure is kept as `failing-since' across later failures.
+    ?assertEqual(maps:get(failing_since, F1), maps:get(failing_since, attempt(F1))),
+    ets:delete(?STATUS, P).
 
 %% A push naming an entry of a slot the sender's follower has already
 %% verified and indexed, whose outbox holds no such entry, is refused for good
