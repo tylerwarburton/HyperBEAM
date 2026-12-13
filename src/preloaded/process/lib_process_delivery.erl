@@ -122,6 +122,7 @@
 -export([augment_message/3, apply_security/4, normalize_message/2, origin/3]).
 -export([remote_schedule_result/3, find_type/2, parse_redirect/2]).
 -export([classify/3, is_scheduler/2, sign_opts/2]).
+-export([quarantined/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -1115,7 +1116,8 @@ finish(Slot, Key, Receipt, State = #{ entries := Entries, owed := Owed }) ->
     % An entry finished without an assignment leaves its gas chain.
     case Receipt of
         #{ <<"status">> := <<"terminal">> } ->
-            lib_gas_chain:entry_done(maps:get(proc_id, State), Slot, maps:get(opts, State));
+            lib_gas_chain:entry_done(maps:get(proc_id, State), Slot, maps:get(opts, State)),
+            quarantine(Slot, Key, Receipt, State);
         _ -> ok
     end,
     State2 =
@@ -1142,6 +1144,66 @@ receipt(Slot, Key, Receipt, State = #{ slots := Slots, done := Done }) ->
         0 -> State2#{ done := [Slot | Done] };
         _ -> State2
     end.
+
+%% An entry finished without being assigned anywhere is never dropped
+%% silently: unless its target is proven not to be a process at all (a
+%% wallet's notice, `no_process'), it is kept where an operator reads it
+%% (`quarantined/1', `/~scheduler@1.0/quarantine'): the process, slot and key,
+%% its target, and why it ended. Written once, in the scheduler's store,
+%% beside the records of slots lost on every tier (`hb_archive').
+quarantine(Slot, Key, Receipt = #{ <<"target">> := Target }, #{ proc_id := ProcID, opts := Opts }) ->
+    case maps:get(<<"reason">>, Receipt, undefined) of
+        <<"no_process">> -> ok;
+        _ ->
+            Row = hb_json:encode(#{ <<"process">> => hb_util:human_id(ProcID), <<"slot">> => Slot,
+                <<"key">> => hb_util:bin(Key), <<"target">> => Target,
+                <<"code">> => maps:get(<<"code">>, Receipt, null),
+                <<"reason">> => maps:get(<<"reason">>, Receipt, null),
+                <<"at">> => erlang:system_time(millisecond) }),
+            record(delivery_quarantined),
+            try hb_store:write(hb_archive:store(Opts),
+                    #{ quarantine_path(ProcID, Slot, Key) => Row }, Opts)
+            catch Class:Reason ->
+                ?event(warning, {delivery_quarantine_write_failed, {process, ProcID},
+                    {slot, Slot}, {key, Key}, {class, Class}, {reason, Reason}})
+            end,
+            ok
+    end;
+quarantine(_Slot, _Key, _Receipt, _State) -> ok.
+
+quarantine_path(ProcID, Slot, Key) ->
+    hb_path:to_binary([<<"~scheduler@1.0">>, <<"quarantine">>, hb_util:human_id(ProcID),
+        hb_util:bin(Slot), hb_util:bin(Key)]).
+
+%% @doc What this node finished without delivering (`quarantine/4'), and the
+%% slots an operator recorded lost on every tier (`hb_archive:record_lost/4'):
+%% `#{undelivered => [Row], lost => [#{process, slot, evidence}]}'.
+quarantined(Opts) ->
+    Store = hb_archive:store(Opts),
+    Names = fun(Path) ->
+        case catch hb_store:list(Store, Path, Opts) of
+            {ok, L} when is_list(L) -> lists:sort(L);
+            _ -> []
+        end
+    end,
+    Read = fun(Path) ->
+        case catch hb_store:read(Store, #{ <<"read">> => Path, <<"exact">> => true }, Opts) of
+            {ok, V} when is_binary(V) -> V;
+            _ -> null
+        end
+    end,
+    Q = <<"~scheduler@1.0/quarantine">>,
+    L = <<"~scheduler@1.0/lost">>,
+    Undelivered =
+        [ hb_json:decode(V)
+        || P <- Names(Q), S <- Names(<<Q/binary, "/", P/binary>>),
+           K <- Names(<<Q/binary, "/", P/binary, "/", S/binary>>),
+           V <- [Read(<<Q/binary, "/", P/binary, "/", S/binary, "/", K/binary>>)], is_binary(V) ],
+    Lost =
+        [ #{ <<"process">> => P, <<"slot">> => hb_util:int(S), <<"evidence">> => E }
+        || P <- Names(L), S <- Names(<<L/binary, "/", P/binary>>),
+           E <- [Read(<<L/binary, "/", P/binary, "/", S/binary>>)] ],
+    #{ <<"undelivered">> => Undelivered, <<"lost">> => Lost }.
 
 %% Write the step's rows: `q' for each slot signed into, `x' for each slot
 %% finished. Only a `q' has to be durable before anything else happens --
@@ -2825,6 +2887,25 @@ drain_collect(F, Rest, Live, Acc) ->
             [] -> drain_collect(F, [], Live - 1, Acc#{ I => V })
         end
     end.
+
+%% @doc No drop is silent: an entry a process target refused for good is
+%% listed with why, a wallet's notice is not (there is nobody to deliver it
+%% to), and a slot recorded lost on every tier is listed beside them.
+quarantine_lists_what_was_not_delivered_test() ->
+    Store = hb_test_utils:test_store(hb_store_lmdb),
+    Opts = #{ <<"store">> => [Store] },
+    ok = hb_store:start([Store], #{}, Opts),
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Target = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    St = #{ proc_id => P, opts => Opts },
+    quarantine(7, <<"pay-c3">>, #{ <<"target">> => Target, <<"status">> => <<"terminal">>,
+        <<"code">> => 402 }, St),
+    quarantine(8, <<"credit-notice">>, terminal_receipt(Target, no_process), St),
+    ok = hb_archive:record_lost(P, 9, <<"gone from node, share, peers and journal">>, Opts),
+    #{ <<"undelivered">> := Undelivered, <<"lost">> := Lost } = quarantined(Opts),
+    ?assertMatch([#{ <<"process">> := P, <<"slot">> := 7, <<"key">> := <<"pay-c3">>,
+        <<"target">> := Target, <<"code">> := 402 }], Undelivered),
+    ?assertMatch([#{ <<"process">> := P, <<"slot">> := 9 }], Lost).
 
 %% @doc A proven miss outlives the in-memory table (a restart): read back from
 %% the delivery store, aged as written; a stale one is not a miss.
