@@ -222,7 +222,9 @@ root_endorse(_Base, Req, Opts) ->
     case Signed of
         {ok, Committed} ->
             Slot = root_slot(maps:get(<<"target">>, Committed, undefined), Opts),
-            case endorse_from(Slot, Committed, ledger_spawns(Committed, Opts)) of
+            Reads = #{ ledger_spawns => ledger_spawns(Committed, Opts),
+                genesis => genesis_read(Committed, Opts) },
+            case endorse_from(Slot, Committed, Reads) of
                 {ok, Endorsement} -> {ok, json(Endorsement)};
                 Error -> Error
             end;
@@ -254,6 +256,153 @@ ledger_spawns(Message, Opts) ->
             authority => hb_ao:get(<<"ledger-authority">>, Proc, none, Opts)}}
     catch _:_ -> #{}
     end.
+
+%%% Genesis -------------------------------------------------------------------
+
+%% @doc A `Genesis-Seal' is endorsed only when this node's own read of the
+%% frozen predecessor reproduces it (paralith-mono LEDGERS_V3.md 16 step 6,
+%% 21.3): the genesis `bridge.genesis' plans, built from the old root and
+%% lanes as this node computes them, at the final slot each was frozen at.
+%% `#{digest, rows, supply}', or `none' for anything else or any read that
+%% fails: a seal is then refused.
+%%
+%% `bridge.genesis' (the operator's own, never the request's):
+%% `{"root": {"pid", "slot"}, "lanes": [{"pid", "slot", "successor"}],
+%% "funder"}'. Lists, not maps keyed by process ID: config keys arrive
+%% lowercased.
+genesis_read(Message, Opts) ->
+    try
+        Payload = hb_private:reset(hb_message:uncommitted(Message)),
+        <<"Genesis-Seal">> = root_field(<<"action">>, Payload),
+        {_, Cfg} = root_config(maps:get(<<"target">>, Message, undefined), Opts),
+        Plan = #{} = maps:get(<<"genesis">>, Cfg),
+        genesis_of(Plan, fun(#{ <<"pid">> := Pid, <<"slot">> := Slot }) ->
+            #{ pid => Pid, state => frozen_state(Pid, hb_util:int(Slot), Opts) }
+        end)
+    catch _:_ -> none
+    end.
+
+%% The genesis a plan names, read through `Frozen'.
+genesis_of(Plan, Frozen) ->
+    Root = Frozen(maps:get(<<"root">>, Plan)),
+    Lanes = [ (Frozen(L))#{ successor => maps:get(<<"successor">>, L) }
+        || L <- maps:get(<<"lanes">>, Plan) ],
+    genesis_digest(genesis_rows(Root, Lanes, maps:get(<<"funder">>, Plan))).
+
+%% @doc The new root's genesis rows, as `ledgers-v3-migrate.mjs' buildPlan
+%% makes them: every old root balance but the old lanes' escrow; for each old
+%% lane, its holders' total to its successor, its balances held by other old
+%% lanes (old floats) to the funder, and what it published no balance for
+%% (the in-flight pool) to the old root's treasury. Every equation it checks
+%% must hold, or there is no genesis.
+genesis_rows(#{ pid := RootPid, state := RootState }, Lanes, Funder) ->
+    true = valid_root_address(Funder),
+    Info = genesis_json(maps:get(<<"bridgeinfo">>, RootState, <<"{}">>)),
+    Treasury = maps:get(<<"treasury">>, Info),
+    true = valid_root_address(Treasury),
+    Old = [ P || #{ pid := P } <- Lanes ],
+    RootBalances = genesis_balances(RootState),
+    Supply = genesis_int(maps:get(<<"totalsupply">>, RootState)),
+    Supply = lists:sum(maps:values(RootBalances)),
+    Rows0 = maps:filter(fun(Who, Q) -> Q > 0 andalso not lists:member(Who, Old) end,
+        RootBalances),
+    Rows = lists:foldl(
+        fun(#{ pid := Lane, state := State, successor := New }, Acc) ->
+            true = valid_root_address(New),
+            RootPid = maps:get(<<"root">>, genesis_json(maps:get(<<"laneinfo">>, State))),
+            Balances = genesis_balances(State),
+            LaneSupply = genesis_int(maps:get(<<"totalsupply">>, State)),
+            Escrow = maps:get(Lane, RootBalances, 0),
+            LaneSupply = Escrow,
+            {Holders, Peers} = maps:fold(
+                fun(_, 0, HP) -> HP;
+                   (Who, Q, {H, P}) ->
+                        false = lists:member(Who, [Lane, RootPid]),
+                        case lists:member(Who, Old) of
+                            true -> {H, P + Q};
+                            false -> true = valid_root_address(Who), {H + Q, P}
+                        end
+                end, {0, 0}, Balances),
+            Pool = LaneSupply - lists:sum(maps:values(Balances)),
+            true = Pool >= 0,
+            genesis_add(New, Holders, genesis_add(Treasury, Pool, genesis_add(Funder, Peers, Acc)))
+        end, Rows0, Lanes),
+    Supply = lists:sum(maps:values(Rows)),
+    Reserves = [ genesis_int(maps:get(<<"reserve">>, T, <<"0">>))
+        || C <- maps:values(maps:get(<<"chains">>, Info, #{})), is_map(C),
+           T <- maps:values(maps:get(<<"tokens">>, C, #{})), is_map(T) ],
+    Supply = lists:sum(Reserves),
+    lists:sort([ {Who, Q} || {Who, Q} <- maps:to_list(Rows), Q > 0 ]).
+
+genesis_add(_Who, 0, Rows) -> Rows;
+genesis_add(Who, Q, Rows) when Q > 0 -> maps:update_with(Who, fun(V) -> V + Q end, Q, Rows).
+
+%% @doc pusd_v3.lua's genesis digest: sha256, lowercase hex, of every
+%% `<account>:<quantity>\n' in ascending order, whatever the paging; with
+%% the row count and supply the seal names beside it.
+genesis_digest(Rows) ->
+    Lines = [ <<Who/binary, ":", (integer_to_binary(Q))/binary, "\n">> || {Who, Q} <- Rows ],
+    #{ digest => hb_util:to_lower(binary:encode_hex(crypto:hash(sha256, Lines))),
+        rows => length(Rows), supply => lists:sum([ Q || {_, Q} <- Rows ]) }.
+
+%% Every published balance of a frozen state, address -> atoms: the
+%% `balances-<n>' buckets its fold geometry names (256 without one).
+genesis_balances(State) ->
+    lists:foldl(
+        fun(N, Acc) ->
+            Bucket = genesis_json(maps:get(<<"balances-", (integer_to_binary(N))/binary>>, State, <<"{}">>)),
+            maps:fold(fun(Who, V, A) ->
+                    Q = genesis_int(V),
+                    maps:update_with(Who, fun(X) -> X + Q end, Q, A)
+                end, Acc, Bucket)
+        end, #{}, lists:seq(0, genesis_width(maps:get(<<"buckets">>, State, absent)) - 1)).
+
+genesis_json(V) when is_map(V) -> V;
+genesis_json(V) when is_binary(V) -> #{} = hb_json:decode(V).
+
+%% A quantity as published: an integer, or its digits, possibly JSON-quoted.
+genesis_int(V) when is_integer(V), V >= 0 -> V;
+genesis_int(V) when is_binary(V) ->
+    N = binary_to_integer(binary:replace(V, <<"\"">>, <<>>, [global])),
+    true = N >= 0,
+    N.
+
+%% @doc The keys a genesis reads of `Pid', computed by this node, at exactly
+%% `Slot': its state must be at that slot before and after the read, or the
+%% process is not frozen there and nothing is read.
+frozen_state(Pid, Slot, Opts) ->
+    {ok, Proc} = hb_cache:read(Pid, Opts),
+    Read = fun(K) ->
+        case hb_ao:resolve(Proc, <<"now/", K/binary>>, Opts) of
+            {ok, V} when is_binary(V); is_integer(V); is_map(V) -> {K, V};
+            _ -> {K, absent}
+        end
+    end,
+    {_, AtSlot} = Read(<<"at-slot">>),
+    Slot = hb_util:int(AtSlot),
+    Head = maps:from_list([ Read(K) || K <- [<<"totalsupply">>, <<"bridgeinfo">>,
+        <<"laneinfo">>, <<"buckets">>] ]),
+    Buckets = maps:from_list([ Read(<<"balances-", (integer_to_binary(N))/binary>>)
+        || N <- lists:seq(0, genesis_width(maps:get(<<"buckets">>, Head)) - 1) ]),
+    {_, After} = Read(<<"at-slot">>),
+    Slot = hb_util:int(After),
+    maps:filter(fun(_, V) -> V =/= absent end, maps:merge(Head, Buckets)).
+
+genesis_width(absent) -> 256;
+genesis_width(Buckets) ->
+    case genesis_json(Buckets) of
+        #{ <<"balances-">> := #{ <<"n0">> := N0, <<"level">> := L, <<"split">> := S } } ->
+            (genesis_int(N0) bsl genesis_int(L)) + genesis_int(S);
+        _ -> 256
+    end.
+
+%% @doc A seal matches this node's own genesis exactly: digest, rows and
+%% supply.
+genesis_evidence(_P, none) -> false;
+genesis_evidence(P, #{ digest := Digest, rows := Rows, supply := Supply }) ->
+    hb_util:to_lower(root_field(<<"genesisdigest">>, P)) =:= Digest andalso
+        root_field(<<"rows">>, P) =:= integer_to_binary(Rows) andalso
+        root_field(<<"supply">>, P) =:= integer_to_binary(Supply).
 
 %% @doc What may queue on the loop at all: a request no larger than a real
 %% intent can be, carrying an RSA-PSS signature (the only kind an author's
@@ -293,12 +442,12 @@ chain_sig(_Base, Req, Opts) ->
 %% @doc Endorse `Message' from the snapshot root `Slot''s loop last
 %% published (`snapshot/1'), in the caller's process: a request never queues
 %% behind a pass, so a long pass or a replay cannot time it out.
-endorse_from(Slot, Message, Spawns) ->
+endorse_from(Slot, Message, Reads) ->
     case is_pid(hb_name:lookup(loop_name(Slot))) of
         false -> {error, <<"The bridge loop is not running on this node">>};
         true ->
             case catch ets:lookup(served_table(Slot), endorse) of
-                [{endorse, Snapshot}] -> endorse(Message, Snapshot#{ ledger_spawns => Spawns });
+                [{endorse, Snapshot}] -> endorse(Message, maps:merge(Snapshot, Reads));
                 _ -> {error, <<"Verified root state is not available">>}
             end
     end.
@@ -675,6 +824,57 @@ linear_bucket(Account, N0, Level, Split) ->
 fold_bucket(<<A, B, C, D, _/binary>>, N) -> (A + B + C + D) rem N;
 fold_bucket(Address, N) -> lists:sum(binary_to_list(Address)) rem N.
 
+%% @doc The genesis this node reproduces is `ledgers-v3-migrate.mjs''s for the
+%% same frozen root and lanes: the digest below is that script's buildPlan and
+%% genesisPages on this fixture. A seal is endorsed only on an exact match,
+%% and an equation that does not hold leaves no genesis.
+genesis_matches_the_migration_plan_test() ->
+    Id = fun(C) -> binary:copy(<<C>>, 43) end,
+    [R, L1, L2, N1, N2, T, F, A, B, D] = [Id(C) || C <- "RLMnoTFabD"],
+    C = <<(binary:copy(<<"c">>, 42))/binary, "_">>,
+    J = fun hb_json:encode/1,
+    Geo = J(#{ <<"hash">> => <<"p31">>,
+        <<"balances-">> => #{ <<"n0">> => 1, <<"level">> => 1, <<"split">> => 0 } }),
+    Root = #{ <<"totalsupply">> => <<"1000">>, <<"buckets">> => Geo,
+        <<"bridgeinfo">> => J(#{ <<"treasury">> => T, <<"chains">> => #{ <<"base">> =>
+            #{ <<"tokens">> => #{ <<"usdc">> => #{ <<"reserve">> => <<"1000">> } } } } }),
+        <<"balances-0">> => J(#{ A => <<"100">>, L1 => <<"500">> }),
+        <<"balances-1">> => J(#{ D => <<"50">>, L2 => <<"\"350\"">> }) },
+    Lane1 = #{ <<"totalsupply">> => <<"500">>, <<"laneinfo">> => J(#{ <<"root">> => R }),
+        <<"balances-7">> => J(#{ B => <<"300">>, C => <<"120">>, L2 => <<"30">>, D => <<"0">> }) },
+    Lane2 = #{ <<"totalsupply">> => <<"350">>, <<"laneinfo">> => J(#{ <<"root">> => R }),
+        <<"balances-3">> => J(#{ A => <<"350">> }) },
+    Plan = #{ <<"root">> => #{ <<"pid">> => R, <<"slot">> => 9 }, <<"funder">> => F,
+        <<"lanes">> => [#{ <<"pid">> => L1, <<"slot">> => 4, <<"successor">> => N1 },
+            #{ <<"pid">> => L2, <<"slot">> => 5, <<"successor">> => N2 }] },
+    Of = fun(States) ->
+        genesis_of(Plan, fun(#{ <<"pid">> := P }) -> #{ pid => P, state => maps:get(P, States) } end)
+    end,
+    States = #{ R => Root, L1 => Lane1, L2 => Lane2 },
+    Genesis = Of(States),
+    ?assertEqual(#{ digest => <<"3381b3f4f3bfc32d72df4dbbf2b8f38e8d58888e42a7029e716e0a23c016ce2e">>,
+        rows => 6, supply => 1000 }, Genesis),
+    Seal = fun(Dg, Rows, Supply) -> #{ <<"action">> => <<"Genesis-Seal">>,
+        <<"genesis-digest">> => Dg, <<"rows">> => Rows, <<"supply">> => Supply } end,
+    Digest = maps:get(digest, Genesis),
+    ?assert(genesis_evidence(Seal(string:uppercase(Digest), <<"6">>, <<"1000">>), Genesis)),
+    ?assertNot(genesis_evidence(Seal(Digest, <<"5">>, <<"1000">>), Genesis)),
+    ?assertNot(genesis_evidence(Seal(Digest, <<"6">>, <<"999">>), Genesis)),
+    ?assertNot(genesis_evidence(Seal(binary:copy(<<"0">>, 64), <<"6">>, <<"1000">>), Genesis)),
+    ?assertNot(genesis_evidence(Seal(Digest, <<"6">>, <<"1000">>), none)),
+    ?assertEqual(member, root_action_author(<<"Genesis-Seal">>)),
+    ?assertEqual(holder, root_action_author(<<"Float-Seed">>)),
+    % A lane whose supply is not its escrow, a balance more than the lane's
+    % supply, and a lane of another root: no genesis.
+    [?assertError(_, Of(States#{ L2 => Lane2#{ <<"totalsupply">> => <<"351">> } })),
+     ?assertError(_, Of(States#{ L1 => Lane1#{ <<"balances-7">> => J(#{ B => <<"501">> }) } })),
+     ?assertError(_, Of(States#{ L2 => Lane2#{ <<"laneinfo">> => J(#{ <<"root">> => T }) } }))],
+    % Without the operator's plan, or a process it cannot read, nothing.
+    Msg = #{ <<"action">> => <<"Genesis-Seal">>, <<"target">> => R },
+    ?assertEqual(none, genesis_read(Msg, #{})),
+    ?assertEqual(none, genesis_read(Msg, #{ <<"bridge">> => #{ <<"pusd">> => R,
+        <<"genesis">> => Plan }, <<"store">> => [hb_test_utils:test_store()] })).
+
 %% The values are packages/sdk folded-keys.mjs `foldedBucket' for the same
 %% addresses and geometries (2026-11-25: the wasm-fast root keeps DA9q's
 %% 500,000 PUSD in `balances-0' and every Ledger-Enter read it as 0).
@@ -762,6 +962,8 @@ valid_root_address(_) -> false.
 %% or a committee member. Anything else has no certificate path and is never
 %% endorsed.
 root_action_author(<<"Transfer">>) -> holder;
+root_action_author(<<"Float-Seed">>) -> holder;
+root_action_author(<<"Genesis-Seal">>) -> member;
 root_action_author(<<"Ledger-Enter">>) -> holder;
 root_action_author(<<"Bridge-Redeem">>) -> holder;
 root_action_author(<<"Ledger-Release">>) -> lane;
@@ -851,6 +1053,8 @@ committee_evidence(<<"Ledger-Move-Root">>, P, Info, _View, _St) ->
     lane_move_evidence(P, Info);
 committee_evidence(<<"Ledger-Peer-Settle">>, P, Info, _View, St) ->
     peer_settle_evidence(P, Info, maps:get(lane_peers, St, #{}));
+committee_evidence(<<"Genesis-Seal">>, P, _Info, _View, St) ->
+    genesis_evidence(P, maps:get(genesis, St, none));
 committee_evidence(_Action, P, _Info, _View, St) ->
     Want = committee_fields(P),
     lists:any(fun({_, Tags}) -> committee_fields(Tags) =:= Want end, maps:get(committee, St, [])).

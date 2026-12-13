@@ -1879,7 +1879,17 @@ chains(_Base, Req, Opts) ->
 %% naming the peer's account (`GasSettle') and `owed' (`Cumulative'); at
 %% once for a peer that is `waiting', else on its period.
 settlement(_Base, _Req, Opts) ->
-    json(lib_gas_chain:settlement(instance(Opts), chain_ledger(Opts))).
+    I = instance(Opts),
+    View = #{ <<"owed">> := Owed } = lib_gas_chain:settlement(I, chain_ledger(Opts)),
+    json(View#{ <<"owed">> => [ Row#{ <<"cumulative">> => cumulative(prices_of(I), N) }
+        || Row = #{ <<"owed">> := N } <- Owed ] }).
+
+%% What `Owed' PUSD units are in each token this node's desk takes, rounded
+%% up: the `X-Gas-Cumulative' a settlement in that token names (gas-desk.lua
+%% `Gas.Settle', paralith-mono LEDGERS_V3.md 22.4).
+cumulative(Prices, Owed) ->
+    maps:from_list([ {token_name(Prices, T), ceil_div(max(Owed, 0) * Num, Den)}
+        || T <- tokens(Prices), {Num, Den} <- [rate(Prices, T)] ]).
 
 %% Most chains first.
 -define(INFLIGHT_CACHE_MS, 300000).
@@ -3225,16 +3235,17 @@ index_desk(I, Desk, Slot, State, Opts) ->
             {Grantee, Gs} <- maps:to_list(Grants)
         ],
     PoolEntries = [{{pooldep, key(T)}, nonneg(N)} || {T, N} <- maps:to_list(Pool)],
-    % What settlements credited each sending key's clearing account (`c',
-    % per token, cumulative), in PUSD units (`clearing_reserve/5').
+    % What settlements credited each sending key's clearing account, in PUSD
+    % units (`clearing_reserve/5'): gas-desk.lua publishes `clearing' as
+    % `{"in": {<key>: {<token>: <cumulative>}}, "out": ...}'.
+    Inbound = as_map(field(<<"in">>, as_map(published(<<"clearing">>, State, Opts)), #{})),
     Clearing =
         [
-            {Acc, lists:sum([nonneg(N) * Den div Num
+            {key(AccRaw), lists:sum([nonneg(N) * Den div Num
                 || {T, N} <- maps:to_list(C), {Num, Den} <- [rate_of(Prices, key(T))]])}
         ||
-            {AccRaw, Rec} <- maps:to_list(Accounts),
-            Acc <- [key(AccRaw)],
-            C <- [as_map(field(<<"c">>, as_map(Rec), #{}))],
+            {AccRaw, Row} <- maps:to_list(Inbound),
+            C <- [as_map(Row)],
             map_size(C) > 0
         ],
     ClearingEntries =
@@ -3732,10 +3743,17 @@ set_desk(Opts, Accounts, Pool) -> set_desk(Opts, Accounts, Pool, #{}).
 set_desk(Opts, Accounts, Pool, PriceOverrides) ->
     Desk = desk_id(Opts),
     Slot = erlang:unique_integer([positive, monotonic]),
+    % An account's `c' (`clearing/3') is published as gas-desk.lua does: under
+    % `clearing.in', by the key it was settled for.
+    Inbound = maps:fold(fun(A, Row, Acc) ->
+            case maps:find(<<"c">>, Row) of {ok, C} -> Acc#{ A => C }; error -> Acc end
+        end, #{}, Accounts),
     State = #{
         <<"prices">> => hb_json:encode(test_prices(token(Opts), Desk, PriceOverrides)),
-        <<"accounts">> => hb_json:encode(Accounts),
-        <<"pool">> => hb_json:encode(Pool)
+        <<"accounts">> => hb_json:encode(maps:map(fun(_, Row) -> maps:remove(<<"c">>, Row) end,
+            Accounts)),
+        <<"pool">> => hb_json:encode(Pool),
+        <<"clearing">> => hb_json:encode(#{ <<"in">> => Inbound, <<"out">> => #{} })
     },
     {ok, _} = lib_process_cache:write(Desk, Slot, State, Opts),
     ok = lib_gas_ledger:tick(instance(Opts)),
@@ -6650,6 +6668,9 @@ ledgers_v3_worked_example() ->
     % Who keeps what: P 250 - 150 owed; R 150 - 100 owed; U 100.
     RSigner = address(RKey),
     ?assertMatch(#{ <<"owed">> := [#{ <<"owed">> := 150 }] }, settlement_json(P)),
+    % What P's desk sends R's as `X-Gas-Cumulative', in each token it takes.
+    #{ <<"owed">> := [#{ <<"cumulative">> := CumP }] } = settlement_json(P),
+    ?assertEqual([150], maps:values(CumP)),
     ?assertMatch(#{ <<"owed">> := [#{ <<"node">> := LocU, <<"account">> := RSigner, <<"owed">> := 100 }],
         <<"clearing">> := [#{ <<"credited">> := 150, <<"used">> := 150, <<"room">> := 0 }] },
         settlement_json(R)),
