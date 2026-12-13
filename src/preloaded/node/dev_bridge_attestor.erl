@@ -421,14 +421,42 @@ seal_ledger_geneses(St = #{ cfg := Cfg }) ->
         _ -> St
     end.
 
-ledger_geneses(Plan, St = #{ opts := Opts }) ->
+ledger_geneses(Plan, St) ->
+    {Geneses, St1} = plan_geneses(Plan, St),
+    {maps:get(ledgers, Geneses, #{}), St1}.
+
+%% The geneses `bridge.genesis' gives, computed once from the frozen old root
+%% and lanes (`genesis_of/2'); none while they cannot be read.
+plan_geneses(Plan, St = #{ opts := Opts }) ->
     case maps:get(genesis_plan, St, undefined) of
-        {Plan, Ledgers} -> {Ledgers, St};
+        {Plan, Geneses} -> {Geneses, St};
         _ ->
-            try maps:get(ledgers, genesis_of(Plan, fun(E) -> frozen(E, Opts) end)) of
-                Ledgers -> {Ledgers, St#{ genesis_plan => {Plan, Ledgers} }}
+            try genesis_of(Plan, fun(E) -> frozen(E, Opts) end) of
+                Geneses -> {Geneses, St#{ genesis_plan => {Plan, Geneses} }}
             catch _:_ -> {#{}, St}
             end
+    end.
+
+%% @doc Author the root's `Genesis-Seal' (a committee certificate), as the
+%% ledgers' seals are voted: once the root this node follows publishes a
+%% `staging' genesis (`Staged', from the verified replica) that is exactly the
+%% one `bridge.genesis' computes here, digest, rows and supply. Planned under
+%% `root-genesis-seal:<digest>', so a digest is certified once; the other
+%% members endorse it only on their own computation (`genesis_read/2').
+%% Anything else, or no plan, plans nothing.
+seal_root_genesis(Staged, St = #{ cfg := Cfg }) ->
+    case maps:get(<<"genesis">>, Cfg, undefined) of
+        Plan = #{} ->
+            {Geneses, St1} = plan_geneses(Plan, St),
+            case maps:find(root, Geneses) of
+                {ok, Mine = #{ digest := Digest }} ->
+                    case ledger_seal(Staged, Mine) of
+                        {ok, Tags} -> committee_plan(<<"root-genesis-seal:", Digest/binary>>, Tags, St1);
+                        none -> St1
+                    end;
+                error -> St1
+            end;
+        _ -> St
     end.
 
 seal_ledger_genesis(Lane = #{ <<"successor">> := Ledger }, Ledgers, St = #{ cfg := Cfg, opts := Opts }) ->
@@ -447,8 +475,8 @@ seal_ledger_genesis(Lane = #{ <<"successor">> := Ledger }, Ledgers, St = #{ cfg 
     end;
 seal_ledger_genesis(_Lane, _Ledgers, St) -> St.
 
-%% @doc The vote that seals a ledger's staged genesis, only when what it
-%% staged is exactly `Mine'.
+%% @doc The `Genesis-Seal' tags for a staged genesis (a ledger's vote, or the
+%% root's certificate), only when what it staged is exactly `Mine'.
 ledger_seal(#{ <<"status">> := <<"staging">> } = Staged, Mine = #{ digest := Digest }) ->
     Tags = #{ <<"action">> => <<"Genesis-Seal">>,
         <<"genesisdigest">> => maps:get(<<"digest">>, Staged, null),
@@ -911,6 +939,34 @@ fold_bucket(Address, N) -> lists:sum(binary_to_list(Address)) rem N.
 %% same frozen root and lanes: the digest below is that script's buildPlan and
 %% genesisPages on this fixture. A seal is endorsed only on an exact match,
 %% and an equation that does not hold leaves no genesis.
+%% @doc The loop authors the root's `Genesis-Seal' itself: a committee plan
+%% keyed by the digest, only while the root it follows stages exactly the
+%% genesis its own `bridge.genesis' computes. A wrong digest, rows or supply,
+%% a sealed or absent genesis, or no plan configured: nothing.
+root_genesis_seal_is_authored_on_a_match_test() ->
+    Plan = #{ <<"root">> => #{ <<"pid">> => binary:copy(<<"R">>, 43), <<"slot">> => 9 } },
+    D = <<"3381b3f4f3bfc32d72df4dbbf2b8f38e8d58888e42a7029e716e0a23c016ce2e">>,
+    Mine = #{ digest => D, rows => 6, supply => 1000 },
+    St = #{ cfg => #{ <<"genesis">> => Plan }, opts => #{},
+        genesis_plan => {Plan, #{ root => Mine, ledgers => #{} }} },
+    Staged = fun(Status, Digest, Rows, Supply) -> #{ <<"status">> => Status, <<"digest">> => Digest,
+        <<"rows">> => Rows, <<"supply">> => Supply, <<"pages">> => 1 } end,
+    Planned = fun(S) -> maps:get(committee, seal_root_genesis(S, St), []) end,
+    Key = <<"root-genesis-seal:", D/binary>>,
+    ?assertMatch([{Key, #{ <<"action">> := <<"Genesis-Seal">>, <<"genesisdigest">> := D,
+        <<"rows">> := <<"6">>, <<"supply">> := <<"1000">> }}],
+        Planned(Staged(<<"staging">>, string:uppercase(D), 6, 1000))),
+    ?assertEqual([], Planned(Staged(<<"staging">>, binary:copy(<<"0">>, 64), 6, 1000))),
+    ?assertEqual([], Planned(Staged(<<"staging">>, D, 5, 1000))),
+    ?assertEqual([], Planned(Staged(<<"staging">>, D, 6, 999))),
+    ?assertEqual([], Planned(Staged(<<"sealed">>, D, 6, 1000))),
+    ?assertEqual([], Planned(not_found)),
+    ?assertEqual([], maps:get(committee, seal_root_genesis(Staged(<<"staging">>, D, 6, 1000),
+        St#{ cfg => #{} }), [])),
+    % A plan it cannot compute (the frozen root unreadable): nothing.
+    ?assertEqual([], maps:get(committee, seal_root_genesis(Staged(<<"staging">>, D, 6, 1000),
+        maps:remove(genesis_plan, St)), [])).
+
 genesis_matches_the_migration_plan_test() ->
     Id = fun(C) -> binary:copy(<<C>>, 43) end,
     [R, L1, L2, N1, N2, T, F, A, B, D] = [Id(C) || C <- "RLMnoTFabD"],
@@ -2075,7 +2131,8 @@ attest(Info, View, St = #{ cfg := Cfg, me := Me }) ->
             St5 = relay_fast_ledgers(Info, LedgerDeposits, LedgerReceipts,
                 MoveReceipts, Epoch, replica_budget(St4#{root_intents => root_intents(View),
                     root_certificate_info => Info})),
-            St6 = seal_ledger_geneses(committee_certificate(Epoch, St5)),
+            St6 = seal_ledger_geneses(committee_certificate(Epoch,
+                seal_root_genesis(key(<<"genesis">>, View), St5))),
             save_state(Cfg, St6),
             St7 = sweep_root_journals(found_work(Found, St, St6)),
             St7#{ last_pass => os:system_time(millisecond), last_error => null }
