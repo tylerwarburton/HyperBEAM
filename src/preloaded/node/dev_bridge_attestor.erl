@@ -261,12 +261,12 @@ ledger_spawns(Message, Opts) ->
 
 %% @doc A `Genesis-Seal' is endorsed only when this node's own read of the
 %% frozen predecessor reproduces it (paralith-mono LEDGERS_V3.md 16 step 6,
-%% 21.3): the genesis `bridge.genesis' plans, built from the old root and
+%% 21.3): the genesis `bridge.genesis-plan' plans, built from the old root and
 %% lanes as this node computes them, at the final slot each was frozen at.
 %% `#{digest, rows, supply}', or `none' for anything else or any read that
 %% fails: a seal is then refused.
 %%
-%% `bridge.genesis' (the operator's own, never the request's):
+%% `bridge.genesis-plan' (the operator's own, never the request's):
 %% `{"root": {"pid", "slot"}, "lanes": [{"pid", "slot", "successor"}],
 %% "funder"}'. Lists, not maps keyed by process ID: config keys arrive
 %% lowercased.
@@ -275,7 +275,7 @@ genesis_read(Message, Opts) ->
         Payload = hb_private:reset(hb_message:uncommitted(Message)),
         <<"Genesis-Seal">> = root_field(<<"action">>, Payload),
         {_, Cfg} = root_config(maps:get(<<"target">>, Message, undefined), Opts),
-        Plan = #{} = maps:get(<<"genesis">>, Cfg),
+        Plan = #{} = maps:get(<<"genesis-plan">>, Cfg),
         maps:get(root, genesis_of(Plan, fun(E) -> frozen(E, Opts) end))
     catch _:_ -> none
     end.
@@ -412,40 +412,45 @@ genesis_width(Buckets) ->
 %% computation is kept: it can no longer change. A ledger's node is the
 %% plan's `node' for its lane, else `scheduler-url'. Each vote is sent once.
 seal_ledger_geneses(St = #{ cfg := Cfg }) ->
-    case maps:get(<<"genesis">>, Cfg, undefined) of
+    case maps:get(<<"genesis-plan">>, Cfg, undefined) of
         Plan = #{} ->
             {Ledgers, St1} = ledger_geneses(Plan, St),
             lists:foldl(
                 fun(Lane, Acc) -> seal_ledger_genesis(Lane, Ledgers, Acc) end,
                 St1, as_list(maps:get(<<"lanes">>, Plan, [])));
-        _ -> St
+        undefined -> St;
+        _ -> St#{ genesis_error => <<"bridge.genesis-plan is not a map">> }
     end.
 
 ledger_geneses(Plan, St) ->
     {Geneses, St1} = plan_geneses(Plan, St),
     {maps:get(ledgers, Geneses, #{}), St1}.
 
-%% The geneses `bridge.genesis' gives, computed once from the frozen old root
-%% and lanes (`genesis_of/2'); none while they cannot be read.
+%% The geneses `bridge.genesis-plan' gives, computed once from the frozen old
+%% root and lanes (`genesis_of/2'). While they cannot be read, none, and why
+%% is the pass's `last-error' (`genesis_error').
 plan_geneses(Plan, St = #{ opts := Opts }) ->
     case maps:get(genesis_plan, St, undefined) of
-        {Plan, Geneses} -> {Geneses, St};
+        {Plan, Geneses} -> {Geneses, maps:remove(genesis_error, St)};
         _ ->
             try genesis_of(Plan, fun(E) -> frozen(E, Opts) end) of
-                Geneses -> {Geneses, St#{ genesis_plan => {Plan, Geneses} }}
-            catch _:_ -> {#{}, St}
+                Geneses -> {Geneses, maps:remove(genesis_error,
+                    St#{ genesis_plan => {Plan, Geneses} })}
+            catch Class:Reason ->
+                {#{}, St#{ genesis_error => iolist_to_binary(io_lib:format(
+                    "bridge.genesis-plan cannot be computed: ~0p", [{Class, Reason}])) }}
             end
     end.
 
 %% @doc Author the root's `Genesis-Seal' (a committee certificate), as the
 %% ledgers' seals are voted: once the root this node follows publishes a
 %% `staging' genesis (`Staged', from the verified replica) that is exactly the
-%% one `bridge.genesis' computes here, digest, rows and supply. Planned under
+%% one `bridge.genesis-plan' computes here, digest, rows and supply. Planned under
 %% `root-genesis-seal:<digest>', so a digest is certified once; the other
 %% members endorse it only on their own computation (`genesis_read/2').
 %% Anything else, or no plan, plans nothing.
 seal_root_genesis(Staged, St = #{ cfg := Cfg }) ->
-    case maps:get(<<"genesis">>, Cfg, undefined) of
+    case maps:get(<<"genesis-plan">>, Cfg, undefined) of
         Plan = #{} ->
             {Geneses, St1} = plan_geneses(Plan, St),
             case maps:find(root, Geneses) of
@@ -456,7 +461,8 @@ seal_root_genesis(Staged, St = #{ cfg := Cfg }) ->
                     end;
                 error -> St1
             end;
-        _ -> St
+        undefined -> St;
+        _ -> St#{ genesis_error => <<"bridge.genesis-plan is not a map">> }
     end.
 
 seal_ledger_genesis(Lane = #{ <<"successor">> := Ledger }, Ledgers, St = #{ cfg := Cfg, opts := Opts }) ->
@@ -941,13 +947,13 @@ fold_bucket(Address, N) -> lists:sum(binary_to_list(Address)) rem N.
 %% and an equation that does not hold leaves no genesis.
 %% @doc The loop authors the root's `Genesis-Seal' itself: a committee plan
 %% keyed by the digest, only while the root it follows stages exactly the
-%% genesis its own `bridge.genesis' computes. A wrong digest, rows or supply,
+%% genesis its own `bridge.genesis-plan' computes. A wrong digest, rows or supply,
 %% a sealed or absent genesis, or no plan configured: nothing.
 root_genesis_seal_is_authored_on_a_match_test() ->
     Plan = #{ <<"root">> => #{ <<"pid">> => binary:copy(<<"R">>, 43), <<"slot">> => 9 } },
     D = <<"3381b3f4f3bfc32d72df4dbbf2b8f38e8d58888e42a7029e716e0a23c016ce2e">>,
     Mine = #{ digest => D, rows => 6, supply => 1000 },
-    St = #{ cfg => #{ <<"genesis">> => Plan }, opts => #{},
+    St = #{ cfg => #{ <<"genesis-plan">> => Plan }, opts => #{},
         genesis_plan => {Plan, #{ root => Mine, ledgers => #{} }} },
     Staged = fun(Status, Digest, Rows, Supply) -> #{ <<"status">> => Status, <<"digest">> => Digest,
         <<"rows">> => Rows, <<"supply">> => Supply, <<"pages">> => 1 } end,
@@ -966,6 +972,31 @@ root_genesis_seal_is_authored_on_a_match_test() ->
     % A plan it cannot compute (the frozen root unreadable): nothing.
     ?assertEqual([], maps:get(committee, seal_root_genesis(Staged(<<"staging">>, D, 6, 1000),
         maps:remove(genesis_plan, St)), [])).
+
+%% @doc The plan and the follow walk are two keys (bench, 2026-12-13: the walk
+%% wrote its start pid over `genesis', the plan's old name, on every load, so
+%% no seal ever matched and nothing said why). A follow file and a plan load
+%% together, each intact; a plan that is not a map, or that cannot be
+%% computed, is the pass's error.
+genesis_plan_survives_the_follow_file_test() ->
+    Dir = <<"cache-TEST/genesis-plan-follow">>,
+    ok = filelib:ensure_dir(<<Dir/binary, "/x">>),
+    Follow = <<Dir/binary, "/bridge-follow.json">>,
+    [Old, New] = [binary:copy(<<"O">>, 43), binary:copy(<<"N">>, 43)],
+    ok = file:write_file(Follow, hb_json:encode(#{ <<"genesis">> => Old, <<"pusd">> => New })),
+    Plan = #{ <<"root">> => #{ <<"pid">> => binary:copy(<<"R">>, 43), <<"slot">> => 9 } },
+    Cfg = load_follow(#{ <<"pusd">> => Old, <<"follow-file">> => Follow, <<"genesis-plan">> => Plan }),
+    ?assertMatch(#{ <<"pusd">> := New, <<"genesis">> := Old, <<"genesis-plan">> := Plan }, Cfg),
+    D = <<"3381b3f4f3bfc32d72df4dbbf2b8f38e8d58888e42a7029e716e0a23c016ce2e">>,
+    St = #{ cfg => Cfg, opts => #{},
+        genesis_plan => {Plan, #{ root => #{ digest => D, rows => 6, supply => 1000 }, ledgers => #{} }} },
+    Staged = #{ <<"status">> => <<"staging">>, <<"digest">> => D, <<"rows">> => 6, <<"supply">> => 1000 },
+    ?assertMatch(#{ committee := [{_, #{ <<"action">> := <<"Genesis-Seal">> }}] },
+        seal_root_genesis(Staged, St)),
+    ?assertEqual(<<"bridge.genesis-plan is not a map">>,
+        maps:get(genesis_error, seal_root_genesis(Staged, St#{ cfg => Cfg#{ <<"genesis-plan">> => Old } }))),
+    Unreadable = seal_ledger_geneses(maps:remove(genesis_plan, St#{ opts => #{ <<"store">> => [] } })),
+    ?assertMatch(<<"bridge.genesis-plan cannot be computed", _/binary>>, maps:get(genesis_error, Unreadable)).
 
 genesis_matches_the_migration_plan_test() ->
     Id = fun(C) -> binary:copy(<<C>>, 43) end,
@@ -1027,7 +1058,8 @@ genesis_matches_the_migration_plan_test() ->
     Msg = #{ <<"action">> => <<"Genesis-Seal">>, <<"target">> => R },
     ?assertEqual(none, genesis_read(Msg, #{})),
     ?assertEqual(none, genesis_read(Msg, #{ <<"bridge">> => #{ <<"pusd">> => R,
-        <<"genesis">> => Plan }, <<"store">> => [hb_test_utils:test_store()] })).
+        <<"genesis-plan">> => Plan }, <<"store">> => [hb_test_utils:test_store()] })).
+
 
 %% The values are packages/sdk folded-keys.mjs `foldedBucket' for the same
 %% addresses and geometries (2026-11-25: the wasm-fast root keeps DA9q's
@@ -2135,7 +2167,8 @@ attest(Info, View, St = #{ cfg := Cfg, me := Me }) ->
                 seal_root_genesis(key(<<"genesis">>, View), St5))),
             save_state(Cfg, St6),
             St7 = sweep_root_journals(found_work(Found, St, St6)),
-            St7#{ last_pass => os:system_time(millisecond), last_error => null }
+            St7#{ last_pass => os:system_time(millisecond),
+                last_error => maps:get(genesis_error, St7, null) }
     end.
 
 %% @doc New work: a chain event, or something to sign or send (a chain
