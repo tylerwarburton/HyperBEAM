@@ -1494,6 +1494,7 @@ hop_allowed(C = #{ i := I, l := L, remote := true, location := Loc }, CId, Units
     Forwarded = is_binary(Loc) andalso Units > 0,
     Forwarded andalso lib_gas_ledger:add(I, {L, <<"fwdpeer">>, Loc}, Units),
     Forwarded andalso lib_gas_ledger:add(I, {L, <<"fwdsign">>, Loc, Signer}, Units),
+    Forwarded andalso settled_out(C, Loc, Signer, Units),
     metric(I, inc, gas_chain_units_total, [forwarded], Units),
     % It stays in flight until it lands there or ends for good: the chain
     % parks, never releases, while the node it went to makes it wait
@@ -1923,16 +1924,56 @@ chains(_Base, Req, Opts) ->
 %% once for a peer that is `waiting', else on its period.
 settlement(_Base, _Req, Opts) ->
     I = instance(Opts),
-    View = #{ <<"owed">> := Owed } = lib_gas_chain:settlement(I, chain_ledger(Opts)),
-    json(View#{ <<"owed">> => [ Row#{ <<"cumulative">> => cumulative(prices_of(I), N) }
-        || Row = #{ <<"owed">> := N } <- Owed ] }).
+    L = chain_ledger(Opts),
+    View = #{ <<"owed">> := Owed } = lib_gas_chain:settlement(I, L),
+    json(View#{ <<"owed">> => [ Row#{ <<"cumulative">> => cumulative(I, L, prices_of(I), Row) }
+        || Row <- Owed ] }).
 
-%% What `Owed' PUSD units are in each token this node's desk takes, rounded
-%% up: the `X-Gas-Cumulative' a settlement in that token names (gas-desk.lua
-%% `Gas.Settle', paralith-mono LEDGERS_V3.md 22.4).
-cumulative(Prices, Owed) ->
-    maps:from_list([ {token_name(Prices, T), ceil_div(max(Owed, 0) * Num, Den)}
+%% The `X-Gas-Cumulative' a settlement to a peer names, in each token this
+%% node's desk takes (gas-desk.lua `Gas.Settle', paralith-mono LEDGERS_V3.md
+%% 22.4). A settlement is itself a hop to that peer, paid from the clearing
+%% room it fills (`clearing_reserve/5'), so it is owed like any other: to
+%% leave no tail, it prepays itself. While what is owed is no more than what
+%% was already settled out in a token, the cumulative is that settled total
+%% (nothing new is due); past it, what is owed plus one settlement hop: twice
+%% the write price, or the most a settlement hop to that peer has forwarded,
+%% whichever is more. The hop then lands within what it prepaid, and a hop
+%% larger than any before is caught up by the next round, after which the
+%% allowance covers it.
+cumulative(I, L, Prices, #{ <<"node">> := Node, <<"account">> := Account, <<"owed">> := Owed }) ->
+    Allowance = max(2 * write_price(Prices), lib_gas_ledger:get(I, {L, <<"sethop">>, Node}, 0)),
+    maps:from_list([ {token_name(Prices, T), due(I, L, Node, Account, T, Num, Den, max(Owed, 0), Allowance)}
         || T <- tokens(Prices), {Num, Den} <- [rate(Prices, T)] ]).
+
+due(I, L, Node, Account, T, Num, Den, Owed, Allowance) ->
+    Settled = lib_gas_ledger:get(I, {L, <<"setout">>, Node, Account, T}, 0),
+    case ceil_div(Owed * Num, Den) =< Settled of
+        true -> Settled;
+        false -> ceil_div((Owed + Allowance) * Num, Den)
+    end.
+
+write_price(undefined) -> 0;
+write_price(Prices) -> class_price(Prices, <<"write">>, undefined).
+
+%% A hop to `Loc' that is this node's desk settling with that peer's (the
+%% token's Credit-Notice of a `Gas.Settle' transfer: `Sender' this node's
+%% desk, `X-Gas-Settle' the key that signs it): what it settled through, per
+%% peer, key and token, and the most such a hop forwarded, per peer.
+settled_out(#{ i := I, l := L, msg := Msg, opts := Opts }, Loc, Signer, Units) ->
+    Desk = desk_id(Opts),
+    Token = hb_maps:get(<<"from-process">>, Msg, undefined, Opts),
+    Settles = is_binary(Desk) andalso is_binary(Signer) andalso is_binary(Token)
+        andalso action_of(Msg, Opts) == <<"Credit-Notice">>
+        andalso tag(<<"sender">>, Msg, Opts) == Desk
+        andalso key(tag(<<"x-gas-settle">>, Msg, Opts)) == key(Signer),
+    case Settles andalso positive(tag(<<"x-gas-cumulative">>, Msg, Opts)) of
+        Cumulative when is_integer(Cumulative), Cumulative > 0 ->
+            Out = {L, <<"setout">>, Loc, Signer, key(Token)},
+            lib_gas_ledger:put(I, Out, max(Cumulative, lib_gas_ledger:get(I, Out, 0))),
+            Hop = {L, <<"sethop">>, Loc},
+            lib_gas_ledger:put(I, Hop, max(Units, lib_gas_ledger:get(I, Hop, 0)));
+        _ -> ok
+    end.
 
 %% Most chains first.
 -define(INFLIGHT_CACHE_MS, 300000).
@@ -6770,9 +6811,10 @@ ledgers_v3_worked_example() ->
     % Who keeps what: P 250 - 150 owed; R 150 - 100 owed; U 100.
     RSigner = address(RKey),
     ?assertMatch(#{ <<"owed">> := [#{ <<"owed">> := 150 }] }, settlement_json(P)),
-    % What P's desk sends R's as `X-Gas-Cumulative', in each token it takes.
+    % What P's desk sends R's as `X-Gas-Cumulative', in each token it takes:
+    % the 150 owed, and one settlement hop prepaid (twice the write price).
     #{ <<"owed">> := [#{ <<"cumulative">> := CumP }] } = settlement_json(P),
-    ?assertEqual([150], maps:values(CumP)),
+    ?assertEqual([250], maps:values(CumP)),
     ?assertMatch(#{ <<"owed">> := [#{ <<"node">> := LocU, <<"account">> := RSigner, <<"owed">> := 100 }],
         <<"clearing">> := [#{ <<"credited">> := 150, <<"used">> := 150, <<"room">> := 0 }] },
         settlement_json(R)),
@@ -6780,6 +6822,66 @@ ledgers_v3_worked_example() ->
         settlement_json(U)),
     % No node's own balance paid: no key of P, R or U spent anything.
     [?assertEqual(0, spent(O, K)) || O <- [P, R, U], K <- [PKey, RKey]].
+
+%% @doc A settlement prepays its own hop, so nothing is left to chase (bench,
+%% 2026-12-13: each settlement hop left a ~50 tail owed, settled by another
+%% hop, forever). Owed 150 to R: the cumulative due is 150 plus one hop (twice
+%% the write price, 100). The settlement hop forwards 60 and lands within it:
+%% owed 210, and the cumulative due stays the 250 settled, so no further send.
+%% A larger hop (120, past the 100 allowance) is caught up by one more round,
+%% whose allowance is that hop: then nothing is due either.
+settlement_prepays_its_own_hop_test_() ->
+    {timeout, 60, fun() -> settlement_prepays(60, [250]), settlement_prepays(120, [250, 390]) end}.
+settlement_prepays(Hop, Rounds) ->
+    P = chain_opts(#{ <<"gas-chain-default-writes">> => 20 }),
+    PI = instance(P),
+    PSigner = address(maps:get(<<"priv-wallet">>, P)),
+    Owner = ar_wallet:new(),
+    [L1, L2, FarDesk] = [new_id(), new_id(), new_id()],
+    % The desk's own token: what its `Gas.Settle' transfers.
+    Token = token(P),
+    LocR = <<"https://r.test:8443">>,
+    At = fun(Proc) -> <<LocR/binary, "/", Proc/binary, "~process@1.0/schedule">> end,
+    Leave = fun(Proc) -> #{ <<"remote">> => true, <<"location">> => At(Proc) } end,
+    lib_gas_ledger:cache_put(PI, {peer, LocR}, payable, ?PEER_MS),
+    lib_gas_ledger:cache_put(PI, {peer_est, LocR, key(L2), <<"Transfer">>}, 150, ?PEER_MS),
+    lib_gas_ledger:cache_put(PI, {peer_est, LocR, key(FarDesk), <<"Credit-Notice">>}, Hop, ?PEER_MS),
+    [lib_gas_chain:update_estimate(PI, real, key(Proc), <<"Transfer">>, new_id(), 500, [])
+        || Proc <- [L1, Token]],
+    set_desk(P, deposit(P, address(Owner), 100000), #{}),
+    Owed = fun() -> [Row] = maps:get(<<"owed">>, settlement_json(P)), Row end,
+    Due = fun() -> [C] = maps:values(maps:get(<<"cumulative">>, Owed())), C end,
+    % 150 forwarded to R.
+    {{ok, _}, H0} = c_root(P, Owner, L1, #{ <<"action">> => <<"Transfer">> }),
+    c_compute(P, L1, 1, H0, 1),
+    H1 = lib_gas_chain:stamp(#{ <<"action">> => <<"Transfer">>, <<"from-process">> => L1,
+        <<"from-slot">> => 1, <<"from-outbox-key">> => <<"1">> }, L2, At(L2), P),
+    {{ok, _}, _} = c_hop(P, L1, 1, <<"1">>, L2, H1, Leave(L2)),
+    ?assertMatch(#{ <<"node">> := LocR, <<"account">> := PSigner, <<"owed">> := 150 }, Owed()),
+    % Each round: the keeper settles what is due; the desk's transfer
+    % pushes its Credit-Notice to R's desk, a hop of `Hop'.
+    Settle =
+        fun(Cumulative, Slot) ->
+            {{ok, _}, R0} = c_root(P, Owner, Token, #{ <<"action">> => <<"Transfer">> }),
+            c_compute(P, Token, Slot, R0, 1),
+            Notice = lib_gas_chain:stamp(#{ <<"action">> => <<"Credit-Notice">>,
+                <<"from-process">> => Token, <<"from-slot">> => Slot, <<"from-outbox-key">> => <<"1">>,
+                <<"sender">> => desk_id(P), <<"x-gas-settle">> => PSigner,
+                <<"x-gas-cumulative">> => integer_to_binary(Cumulative),
+                <<"quantity">> => integer_to_binary(Cumulative) }, FarDesk, At(FarDesk), P),
+            {{ok, _}, _} = c_hop(P, Token, Slot, <<"1">>, FarDesk, Notice, Leave(FarDesk))
+        end,
+    lists:foldl(
+        fun(Expected, Slot) ->
+            ?assertEqual(Expected, Due()),
+            Settle(Expected, Slot),
+            Slot + 1
+        end, 1, Rounds),
+    % Settled through the last round, and nothing more is due: the keeper sends nothing.
+    Last = lists:last(Rounds),
+    ?assertEqual(150 + Hop * length(Rounds), maps:get(<<"owed">>, Owed())),
+    ?assert(maps:get(<<"owed">>, Owed()) =< Last),
+    ?assertEqual(Last, Due()).
 
 settlement_json(Opts) ->
     {ok, #{ <<"body">> := Body }} = settlement(#{}, #{}, Opts),
