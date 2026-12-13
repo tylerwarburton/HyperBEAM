@@ -41,7 +41,7 @@
 %%% definition is not available yet, with the follower's `retry-after' when
 %%% it has one; a remote deliverer retries all three.
 -module(dev_scheduler_admission).
--export([admit/3, check/3, ids/2, keys/2, peer/2, policy/2]).
+-export([admit/3, check/3, ids/2, keys/2, peer/2, policy/2, location/2]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -93,6 +93,18 @@ check(ProcID, Req, Opts, Mode) ->
             need((catch hb_message:verify(Req, all, Opts)) =:= true, 403,
                 <<"a commitment does not verify">>),
             case [ {S, P} || S <- signers(Req, Opts), {P, _} <- [policy(S, Opts)], P =/= none ] of
+                [] when Mode =:= judge ->
+                    % An input of a schedule we verify, delivered by a
+                    % scheduler outside our graph: verified the way any
+                    % untrusted scheduler is, by re-executing its schedule
+                    % (reached through its location record), never believed
+                    % and never `none' -- the sender's scheduler admitted it,
+                    % so `none' stopped the follower for good. It waits while
+                    % the stranger cannot be located (fail closed).
+                    case signers(Req, Opts) of
+                        [] -> none;
+                        Strangers -> admit_from(ProcID, Req, [{S, verified} || S <- Strangers], Opts, Mode)
+                    end;
                 [] -> none;
                 Candidates -> admit_from(ProcID, Req, Candidates, Opts, Mode)
             end
@@ -243,6 +255,7 @@ schedules(S, Sender, Opts) ->
         || N <- (catch dev_scheduler:parse_schedulers(Named)), is_binary(N) ]).
 
 definition(Sender, S, Opts) ->
+    Known = peer(S, Opts) =/= #{},
     SchedulerStore = hb_opts:get(scheduler_store, hb_opts:get(store, no_viable_store, Opts), Opts),
     Here = [ fun() -> hb_cache:read(Sender, O) end
            || O <- [Opts, Opts#{ <<"store">> => SchedulerStore }] ],
@@ -250,8 +263,9 @@ definition(Sender, S, Opts) ->
         {ok, Def} -> Def;
         none ->
             Url =
-                case hb_maps:get(<<"location">>, peer(S, Opts), undefined, Opts) of
-                    undefined -> throw({refused, 400, <<"the sender is unknown here">>});
+                case location(S, Opts) of
+                    undefined when Known -> throw({refused, 400, <<"the sender is unknown here">>});
+                    undefined -> throw({refused, 503, <<"the input's scheduler cannot be located yet">>});
                     U -> U
                 end,
             case vouched([ fun() -> hb_http:get(Url, <<"/", Sender/binary>>, Opts) end ],
@@ -261,6 +275,60 @@ definition(Sender, S, Opts) ->
                     Def;
                 none -> throw({refused, 503, <<"the sender's definition is not available yet">>})
             end
+    end.
+
+%% @doc Where scheduler `S' is reached: its `scheduler-admission' peer entry's
+%% `location', else the URL of its own signed location record
+%% (`location@1.0', from this node's cache or a gateway); `undefined' when
+%% neither is known. Transport only: nothing read from it is believed
+%% unverified.
+location(S, Opts) ->
+    case hb_maps:get(<<"location">>, peer(S, Opts), undefined, Opts) of
+        undefined -> record_location(hb_util:committer_address(S), Opts);
+        U -> U
+    end.
+
+%% A stranger's location record, looked up at most once an hour when found
+%% and once a minute when not: every push of a stranger's sender asks, and
+%% a lookup can go to a gateway.
+-define(LOCATIONS, dev_scheduler_admission_locations).
+-define(LOCATION_FOUND_MS, 3600000).
+-define(LOCATION_MISSING_MS, 60000).
+record_location(Address, Opts) ->
+    Now = erlang:monotonic_time(millisecond),
+    ensure_locations(),
+    case ets:lookup(?LOCATIONS, Address) of
+        [{_, URL, Until}] when Until > Now -> URL;
+        _ ->
+            URL =
+                try hb_ao:resolve(#{ <<"device">> => <<"location@1.0">> }, Address, Opts) of
+                    {ok, Record} when is_map(Record) ->
+                        case hb_maps:get(<<"url">>, Record, undefined, Opts) of
+                            U when is_binary(U) -> U;
+                            _ -> undefined
+                        end;
+                    _ -> undefined
+                catch _:_ -> undefined
+                end,
+            TTL = case URL of undefined -> ?LOCATION_MISSING_MS; _ -> ?LOCATION_FOUND_MS end,
+            ets:insert(?LOCATIONS, {Address, URL, Now + TTL}),
+            URL
+    end.
+
+%% Owned by a process that never exits: a table dies with its owner.
+ensure_locations() ->
+    case ets:whereis(?LOCATIONS) of
+        undefined ->
+            Parent = self(),
+            Ref = make_ref(),
+            spawn(fun() ->
+                try ets:new(?LOCATIONS, [named_table, public, set]) of
+                    _ -> Parent ! {Ref, ok}, receive after infinity -> ok end
+                catch error:badarg -> Parent ! {Ref, ok}
+                end
+            end),
+            receive {Ref, ok} -> ok after 5000 -> ok end;
+        _ -> ok
     end.
 
 %% The first candidate that is `Sender''s definition: its ID is `Sender' and

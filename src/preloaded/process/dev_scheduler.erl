@@ -22,7 +22,7 @@
 %%% Local scheduling functions:
 -export([schedule/3, router/4, direct/3]).
 %%% CU-flow functions:
--export([slot/3, status/3, next/3, assigned/3, fingerprints/3, fingerprint_join/3]).
+-export([slot/3, status/3, next/3, assigned/3, fingerprints/3, fingerprint_join/3, followers/3, quarantine/3]).
 -export([start/0, checkpoint/1]).
 %%% Utility functions:
 -export([parse_schedulers/1]).
@@ -60,7 +60,9 @@ device_info() ->
                 <<"checkpoint">>,
                 <<"direct">>,
                 <<"fingerprints">>,
-                <<"fingerprint-join">>
+                <<"fingerprint-join">>,
+                <<"followers">>,
+                <<"quarantine">>
             ],
         excludes => [committers, set, keys],
         default => fun router/4
@@ -89,6 +91,22 @@ fingerprints(_Base, _Req, Opts) ->
             _ -> 0
         end,
     {ok, #{ <<"started">> => Started }}.
+
+%% @doc `GET /~scheduler@1.0/followers': every process this node follows
+%% (a sender scheduled by a `verified' peer, `dev_scheduler_follower'), with
+%% its progress, what it waits on, and why it stopped if it did. Read only;
+%% what operators need without the node's logs.
+followers(_Base, _Req, Opts) ->
+    {ok, #{ <<"content-type">> => <<"application/json">>,
+        <<"body">> => hb_json:encode(#{ <<"followers">> => dev_scheduler_follower:status(Opts) }) }}.
+
+%% @doc `GET /~scheduler@1.0/quarantine': every outbox entry this node
+%% finished without delivering it (a target that is a process refused it for
+%% good), and every slot an operator recorded lost on every tier. Nothing is
+%% dropped silently; this is where it shows.
+quarantine(_Base, _Req, Opts) ->
+    {ok, #{ <<"content-type">> => <<"application/json">>,
+        <<"body">> => hb_json:encode(lib_process_delivery:quarantined(Opts)) }}.
 
 %% @doc The deliverer calls this with `scheduler-fingerprint-join' set to a
 %% process this node schedules whose outbox is posted to another node's

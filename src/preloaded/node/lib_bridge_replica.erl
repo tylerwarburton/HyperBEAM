@@ -69,8 +69,21 @@
 -export([spawned/3, schedulers/2]).
 -export([compute_key/1, compute_modules/1]).
 -ifdef(TEST).
--export([compute/2, compute_path/2, off_compute_modules/1]).
+-export([compute/2, compute_path/2, off_compute_modules/1, execution_opts/3]).
 -endif.
+%% Node-local policy that must never change what a replica computes: a
+%% replica computes the process as its own scheduler does, whatever this node
+%% decided for its own users. `wasm-patch-fuel-*' is this node's fuel floor
+%% (`dev_wasm_patch:fuel/5'): a slot that traps under the sender's budget
+%% completed in a replica under Paralith's 2e12 floor, so its outbox differed
+%% and the follower refused the sender's real entries. `process-compute-deny'
+%% retires a process for this node's users, never for verification. Both
+%% spellings, as a node message may carry either.
+-define(NODE_POLICY_OPTS, [
+    <<"wasm-patch-fuel-per-slot">>, wasm_patch_fuel_per_slot,
+    <<"wasm-patch-fuel-init">>, wasm_patch_fuel_init,
+    <<"process-compute-deny">>, process_compute_deny
+]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -572,7 +585,8 @@ at_low_priority(Fun) ->
 %% Computing writes to the computed store; what was verified is read beneath
 %% it. An Arweave schedule is read from this node's own index (`index_stores/2').
 execution_opts(NodeOpts, Verified, Computed) ->
-    (maps:without(?NODE_KEY_OPTS ++ [<<"hashpath">>, <<"lua-device-preload">>], NodeOpts))#{
+    (maps:without(?NODE_KEY_OPTS ++ ?NODE_POLICY_OPTS ++ [<<"hashpath">>, <<"lua-device-preload">>],
+        NodeOpts))#{
         <<"store">> => [Computed, Verified],
         <<"scheduler-store">> => [Verified],
         <<"arweave-scheduler-store">> => index_stores(NodeOpts, Verified),
@@ -1566,4 +1580,21 @@ ours(M) ->
     hb_device_name:is_generated(M)
         orelse lists:prefix("luerl", atom_to_list(M))
         orelse application:get_application(M) =:= {ok, hb}.
+-endif.
+
+-ifdef(TEST).
+%% @doc A replica computes what its process's scheduler computes, whatever
+%% this node's own fuel floor or retired list: two nodes that differ only in
+%% those get the same execution options, and a wasm-patch budget in them is the
+%% process's own.
+replica_ignores_node_policy_test() ->
+    V = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => <<"cache-TEST/replica-policy-v">> },
+    C = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => <<"cache-TEST/replica-policy-c">> },
+    Base = #{ <<"store">> => [V] },
+    Paralith = Base#{ <<"wasm-patch-fuel-per-slot">> => 2000000000000,
+        wasm_patch_fuel_init => 1, <<"process-compute-deny">> => [<<"x">>] },
+    ?assertEqual(execution_opts(Base, V, C), execution_opts(Paralith, V, C)),
+    ROpts = execution_opts(Paralith, V, C),
+    ?assertEqual(not_found, hb_opts:get(<<"wasm-patch-fuel-per-slot">>, not_found, ROpts)),
+    ?assertEqual([], hb_opts:get(<<"process-compute-deny">>, [], ROpts)).
 -endif.

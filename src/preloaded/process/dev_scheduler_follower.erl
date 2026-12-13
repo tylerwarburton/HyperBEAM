@@ -69,6 +69,7 @@
     lib_arweave_scheduler_blocks]).
 -export([check/5, ensure/3]).
 -export([archived_ids/1, window_confirmed/4]).
+-export([status/1]).
 -include("include/hb.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
@@ -85,6 +86,10 @@
 %% The deliverer's longest backoff (`lib_process_delivery').
 -define(MAX_RETRY_AFTER_MS, 600000).
 -define(PROGRESS, dev_scheduler_follower_progress).
+%% Each follower's state for operators (`status/1'): `{P, Row}'.
+-define(STATUS, dev_scheduler_follower_status).
+%% How long a deliverer is told to wait before asking a stopped follower again.
+-define(STOPPED_RETRY_S, 600).
 %% How far past its index a follower's replica verifies: well inside what the
 %% cold tier keeps of a process locally (`hot-slots-floor', 2,000 slots).
 -define(AHEAD_SLOTS, 1000).
@@ -124,6 +129,19 @@ check(Signer, Stamps, Req, ProcID, Opts) ->
                     {process, P}, {slot, Slot}, {key, Key}, {scheduler, S}}),
                 throw({refused, 403, <<"sender's verified outbox has no such entry">>})
             end,
+            % A follower stopped on a refusal of its own never indexes it:
+            % the push waits, and says why, until the cause is fixed and the
+            % node restarted.
+            case stopped_reason(P) of
+                undefined -> ok;
+                Why ->
+                    throw({refused, 503, <<"the sender's follower stopped at ", Why/binary>>,
+                        #{ <<"retry-after">> => ?STOPPED_RETRY_S }})
+            end,
+            % A scheduler that cannot be reached cannot be followed: the push
+            % waits (fail closed), and no follower starts with nowhere to read.
+            dev_scheduler_admission:location(S, Opts) =:= undefined andalso
+                throw({refused, 503, <<"the sender's scheduler cannot be located yet">>}),
             % A push is waiting for this slot: the follower polls fast until
             % it is indexed, and the deliverer is told when to ask again.
             want(ensure(P, S, Opts), P, hb_util:int(Slot)),
@@ -223,7 +241,9 @@ ensure(P, S, Opts) ->
 
 follow(P, S, Opts) ->
     Cfg = hb_opts:get(<<"scheduler-admission">>, #{}, Opts),
-    Url = hb_maps:get(<<"location">>, dev_scheduler_admission:peer(S, Opts), undefined, Opts),
+    % A peer's configured location, else the scheduler's own location
+    % record: a stranger is followed by re-execution like any verified peer.
+    Url = dev_scheduler_admission:location(S, Opts),
     Dir = hb_util:bin(hb_maps:get(<<"replica-dir">>, Cfg, replica_dir(Opts), Opts)),
     Ms = fun(Key, Default) -> hb_util:int(hb_maps:get(Key, Cfg, Default, Opts)) end,
     Indexed = indexed(P, Opts),
@@ -269,17 +289,34 @@ gateways(Opts) ->
     [ #{ url => URL, not_before => now_ms(), backoff => 0 } || URL <- URLs ].
 
 loop(F) ->
-    F2 =
-        try pass(F)
+    F2 = attempt(F),
+    publish_status(F2),
+    case maps:get(stopped, F2, false) of
+        true -> stopped(F2);
+        false -> wait(F2#{ next_at => now_ms() + interval(F2) })
+    end.
+
+%% One pass, or the follower as it was with the pass's error and since when.
+attempt(F) ->
+        try maps:without([last_error, failing_since], pass(F))
         catch Class:Reason:Stack ->
             ?event(warning, {foreign_follower_pass_failed,
                 {p, maps:get(p, F)}, {class, Class}, {reason, Reason}, {trace, Stack}}),
-            F
-        end,
-    case maps:get(stopped, F2, false) of
-        true -> ok;
-        false -> wait(F2#{ next_at => now_ms() + interval(F2) })
-    end.
+            % A pass that fails every time neither stops nor waits: say so,
+            % with when it started failing (Paralith, 2026-12-13: 99 failed
+            % passes no operator could see).
+            F#{ last_error => pass_error(Class, Reason, Stack),
+                failing_since => maps:get(failing_since, F, erlang:system_time(millisecond)) }
+        end.
+
+%% A follower stopped on a refusal of its own keeps its name and its reason:
+%% the refusal is deterministic, so following again from the same index only
+%% stops again (RNG and Paralith, 2026-12-13: hundreds of stops a day, each
+%% restart the next push of the same stuck process). The door answers every
+%% push of the process with the reason (`check/5'); a node restart, after the
+%% cause is fixed, follows it again.
+stopped(F) ->
+    receive _ -> stopped(F) end.
 
 %% Sleep until the next pass. A push refused for a slot not yet indexed
 %% brings it forward to `poll-ms' from now, if it was further off.
@@ -304,6 +341,69 @@ interval(#{ idle_poll := Idle }) -> Idle.
 
 %% Monotonic, and possibly negative: every deadline starts at `now_ms()', never 0.
 now_ms() -> erlang:monotonic_time(millisecond).
+
+%%% Status --------------------------------------------------------------------
+
+%% @doc Every follower this node runs, for operators (`/~scheduler@1.0/followers'):
+%% the process and the scheduler it is verified under, the slot indexed, the
+%% slot its replica verified, the highest slot a push waits for, the indexing
+%% rate, what it waits on (an archive window over a slot, or another process's
+%% slot an input of it came from), and why it stopped, if it did.
+status(_Opts) ->
+    Rows = try ets:tab2list(?STATUS) catch error:badarg -> [] end,
+    [Row || {_, Row} <- lists:keysort(1, Rows)].
+
+publish_status(F = #{ p := P }) ->
+    ensure_progress_table(),
+    Rate = case maps:get(progress, F, undefined) of {_, _, R} when is_number(R) -> R; _ -> null end,
+    Row = #{
+        <<"process">> => P,
+        <<"scheduler">> => hb_util:bin(maps:get(s, F)),
+        <<"indexed">> => maps:get(indexed, F, -1),
+        <<"verified">> => maps:get(verified, F, -1),
+        <<"wanted">> => maps:get(wanted, F, -1),
+        <<"rate">> => Rate,
+        <<"state">> => case maps:get(stopped, F, false) of true -> <<"stopped">>; false -> <<"running">> end,
+        <<"waiting">> => case maps:get(waiting, F, none) of none -> null; W -> W end,
+        <<"stopped">> => maps:get(stop, F, null),
+        <<"last-error">> => maps:get(last_error, F, null),
+        <<"failing-since">> => maps:get(failing_since, F, null),
+        <<"updated">> => erlang:system_time(millisecond)
+    },
+    ets:insert(?STATUS, {P, Row}),
+    ok.
+
+%% A failed pass as operators read it: class, reason and the top frame.
+pass_error(Class, Reason, Stack) ->
+    Frame =
+        case Stack of
+            [{M, Fn, A, Loc} | _] ->
+                iolist_to_binary(io_lib:format("~p:~p/~p ~s:~p", [M, Fn,
+                    case A of N when is_integer(N) -> N; L when is_list(L) -> length(L) end,
+                    proplists:get_value(file, Loc, "?"), proplists:get_value(line, Loc, 0)]));
+            _ -> null
+        end,
+    Text = iolist_to_binary(io_lib:format("~0p", [Reason])),
+    #{ <<"class">> => hb_util:bin(Class),
+       <<"reason">> => binary:part(Text, 0, min(byte_size(Text), 300)),
+       <<"at">> => Frame }.
+
+%% Why the follower of `P' stopped, or `undefined' while it runs.
+stopped_reason(P) ->
+    try ets:lookup(?STATUS, hb_util:human_id(P)) of
+        [{_, #{ <<"state">> := <<"stopped">>, <<"stopped">> := #{ <<"slot">> := N, <<"reason">> := Why } }}] ->
+            <<"slot ", (hb_util:bin(N))/binary, ": ", Why/binary>>;
+        _ -> undefined
+    catch error:badarg -> undefined
+    end.
+
+%% What an input that is not admissible yet waits on: the process it came
+%% from and that process's slot (`admit-process', `admit-slot'), when it says.
+dependency(N, A, ROpts) ->
+    Body = try hb_cache:ensure_all_loaded(hb_maps:get(<<"body">>, A, #{}, ROpts), ROpts) catch _:_ -> #{} end,
+    Get = fun(K) -> try hb_maps:get(K, Body, hb_maps:get(K, A, null, ROpts), ROpts) catch _:_ -> null end end,
+    #{ <<"slot">> => N, <<"on">> => <<"input">>,
+       <<"process">> => Get(<<"admit-process">>), <<"process-slot">> => Get(<<"admit-slot">>) }.
 
 %%% Progress ------------------------------------------------------------------
 
@@ -356,12 +456,15 @@ progress_of(P) ->
 
 %% Owned by a process that never exits: a table dies with its owner.
 ensure_progress_table() ->
-    case ets:whereis(?PROGRESS) of
+    lists:foreach(fun ensure_table/1, [?PROGRESS, ?STATUS]).
+
+ensure_table(Name) ->
+    case ets:whereis(Name) of
         undefined ->
             Parent = self(),
             Ref = make_ref(),
             spawn(fun() ->
-                try ets:new(?PROGRESS, [named_table, public, set]) of
+                try ets:new(Name, [named_table, public, set]) of
                     _ -> Parent ! {Ref, ok}, receive after infinity -> ok end
                 catch error:badarg -> Parent ! {Ref, ok}
                 end
@@ -411,8 +514,9 @@ index(From, Top, R, F) ->
     {Ready, Halt} = judge(lists:seq(From, Last), R, F, []),
     F2 = index_batch(lists:reverse(Ready), R, F),
     case Halt of
-        none -> index(Last + 1, Top, R, F2);
+        none -> index(Last + 1, Top, R, F2#{ waiting => none });
         not_yet -> F2;
+        {not_yet, Waiting} -> F2#{ waiting => Waiting };
         {fork, N, Archived, A} -> freeze(F2, N, Archived, A);
         {refused, N, Why} -> stop(F2, N, Why);
         {gone, N} -> reverify(F2, R, N)
@@ -449,12 +553,12 @@ judge_slot(N, Rest, R, F, Ready, Top, P, ROpts, Opts) ->
            (S) -> hb_message:id(replica_assignment(P, S, ROpts), signed, ROpts)
         end,
     case archived(N, IdAt, F) of
-        not_yet -> {Ready, not_yet};
+        not_yet -> {Ready, {not_yet, #{ <<"slot">> => N, <<"on">> => <<"archive-window">> }}};
         {fork, Archived} -> {Ready, {fork, N, Archived, A}};
         ok ->
             TakenHere = lists:append([ T || {_, T} <- Ready ]),
             case readmit(A, P, ROpts, Opts, TakenHere) of
-                not_yet -> {Ready, not_yet};
+                not_yet -> {Ready, {not_yet, dependency(N, A, ROpts)}};
                 {refused, Why} -> {Ready, {refused, N, Why}};
                 {ok, Taken} -> judge(Rest, R, F, [{N, Taken} | Ready])
             end
@@ -848,11 +952,13 @@ freeze(F = #{ s := S, p := P, opts := Opts }, N, Archived, Served) ->
     ok = hb_store:write(store(Opts), #{ fork_path(S) => Evidence }, Opts),
     ok = hb_store:flush(store(Opts), Opts),
     ?event(error, {foreign_scheduler_forked, {scheduler, S}, {process, P}, {slot, N}}),
-    F#{ stopped => true }.
+    F#{ stopped => true, stop => #{ <<"slot">> => N, <<"reason">> => <<"the scheduler forked its schedule">>,
+        <<"at">> => erlang:system_time(millisecond) } }.
 
 stop(F = #{ p := P }, N, Why) ->
     ?event(error, {foreign_follower_stopped, {process, P}, {slot, N}, {why, Why}}),
-    F#{ stopped => true }.
+    F#{ stopped => true, stop => #{ <<"slot">> => N, <<"reason">> => hb_util:bin(Why),
+        <<"at">> => erlang:system_time(millisecond) } }.
 
 store(Opts) ->
     hb_opts:get(scheduler_store, hb_opts:get(store, no_viable_store, Opts), Opts).
@@ -912,6 +1018,36 @@ input_is_judged_by_our_door_test() ->
         <<"admit-scheduler">> => <<"x">>, <<"admit-policy">> => <<"trusted">> }, P, Opts, Opts)),
     ?assertEqual({ok, []}, readmit(#{ <<"body">> => #{ <<"action">> => <<"x">> } }, P, Opts, Opts)).
 
+%% @doc An input delivered by a scheduler outside this node's graph (a
+%% stranger's node pushing into a process we verify) is verified by
+%% re-execution like any untrusted scheduler: never `none', which stopped the
+%% follower for good once the sender's scheduler had admitted it. While the
+%% stranger cannot be located (no peer entry, no location record) it waits.
+stranger_input_waits_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Stranger = ar_wallet:new(),
+    StrangerAddr = hb_util:human_id(ar_wallet:to_address(Stranger)),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => [Store],
+        <<"gateway">> => <<"http://127.0.0.1:1">>,
+        <<"routes">> => [#{ <<"template">> => <<"/graphql">>,
+            <<"nodes">> => [#{ <<"prefix">> => <<"http://127.0.0.1:1">> }] }],
+        <<"scheduler-admission">> => #{ <<"peers">> => [] } },
+    Sender = hb_message:commit(#{ <<"type">> => <<"Process">>, <<"scheduler">> => StrangerAddr },
+        #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>),
+    {ok, _} = hb_cache:write(Sender, Opts),
+    SenderID = hb_util:human_id(hb_message:id(Sender, all, Opts)),
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Body = hb_message:commit(#{ <<"target">> => P, <<"action">> => <<"Credit-Notice">>,
+        <<"from-process">> => SenderID, <<"from-slot">> => 3, <<"from-outbox-key">> => <<"1">>,
+        <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)),
+        <<"from-scheduler">> => StrangerAddr }, #{ <<"priv-wallet">> => Stranger }, <<"httpsig@1.0">>),
+    ?assertEqual(undefined, dev_scheduler_admission:location(StrangerAddr, Opts)),
+    ?assertEqual(not_yet, readmit(#{ <<"body">> => Body, <<"admit-process">> => SenderID }, P, Opts, Opts)),
+    % As a push to our own door (not a schedule we verify) it admits nothing.
+    {ok, Admitted} = dev_scheduler_admission:admit(P, Body, Opts),
+    ?assertEqual(#{}, dev_scheduler_admission:keys(Admitted, Opts)).
+
 %% A genuine input names its outbox entry once: the same entry in a later
 %% slot of P stops the follower.
 entry_taken_once_test() ->
@@ -965,6 +1101,67 @@ unarchived_sender_waits_test() ->
     ?assertEqual(not_yet, readmit(#{ <<"body">> => Body }, P, Opts, Opts)),
     Follower ! stop,
     hb_name:unregister({?MODULE, SenderID}).
+
+%% @doc A follower that stops says where and why, at `status/1' (served at
+%% `/~scheduler@1.0/followers'), keeps its name rather than restarting at the
+%% next push, and its process's pushes are told the reason (503, retried ten
+%% minutes on); what a running follower waits on is shown too.
+stopped_follower_is_reported_test() ->
+    Store = hb_test_utils:test_store(),
+    ok = hb_store:start([Store]),
+    Peer = ar_wallet:new(),
+    PeerAddr = hb_util:human_id(ar_wallet:to_address(Peer)),
+    Opts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => [Store],
+        <<"scheduler-admission">> => #{ <<"peers">> =>
+            [#{ <<"address">> => PeerAddr, <<"policy">> => <<"verified">> }] } },
+    Sender = hb_message:commit(#{ <<"type">> => <<"Process">>, <<"scheduler">> => PeerAddr },
+        #{ <<"priv-wallet">> => ar_wallet:new() }, <<"httpsig@1.0">>),
+    {ok, _} = hb_cache:write(Sender, Opts),
+    SenderID = hb_util:human_id(hb_message:id(Sender, all, Opts)),
+    F = #{ p => SenderID, s => PeerAddr, indexed => 41, verified => 50, wanted => 60,
+        progress => {0, 41, 2.5} },
+    ok = publish_status(F#{ waiting => #{ <<"slot">> => 42, <<"on">> => <<"input">>,
+        <<"process">> => <<"VBK">>, <<"process-slot">> => <<"273981">> } }),
+    Row = fun() -> hd([R || R = #{ <<"process">> := X } <- status(Opts), X == SenderID]) end,
+    ?assertMatch(#{ <<"state">> := <<"running">>, <<"indexed">> := 41, <<"rate">> := 2.5,
+        <<"waiting">> := #{ <<"on">> := <<"input">>, <<"process-slot">> := <<"273981">> } }, Row()),
+    ok = publish_status(stop(F, 42, <<"S admitted an input our door does not">>)),
+    ?assertMatch(#{ <<"state">> := <<"stopped">>,
+        <<"stopped">> := #{ <<"slot">> := 42, <<"reason">> := <<"S admitted an input our door does not">> } },
+        Row()),
+    % Its pushes are told why, not sent back to wait for a follower that never moves.
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Body = hb_message:commit(#{ <<"target">> => P, <<"action">> => <<"Credit-Notice">>,
+        <<"from-process">> => SenderID, <<"from-slot">> => 45, <<"from-outbox-key">> => <<"1">>,
+        <<"from-entry">> => hb_util:human_id(crypto:strong_rand_bytes(32)),
+        <<"from-scheduler">> => PeerAddr }, #{ <<"priv-wallet">> => Peer }, <<"httpsig@1.0">>),
+    ?assertThrow({refused, 503, <<"the sender's follower stopped at slot 42: ", _/binary>>,
+        #{ <<"retry-after">> := ?STOPPED_RETRY_S }},
+        dev_scheduler_admission:check(P, Body, Opts)),
+    % A stopped follower keeps its name.
+    Pid = spawn(fun() -> stopped(F) end),
+    Pid ! {wanted, 99},
+    timer:sleep(50),
+    ?assert(is_process_alive(Pid)),
+    exit(Pid, kill),
+    ets:delete(?STATUS, SenderID).
+
+%% @doc A pass that fails every time is shown with its error and since when,
+%% not only logged: a follower neither stopped nor waiting is otherwise
+%% invisible. A pass that succeeds clears it.
+failing_pass_is_reported_test() ->
+    P = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    % No replica directory: every pass crashes.
+    Broken = #{ p => P, s => <<"S">>, indexed => -1, wanted => -1 },
+    F1 = attempt(Broken),
+    ok = publish_status(F1),
+    [Row] = [R || R = #{ <<"process">> := X } <- status(#{}), X == P],
+    ?assertMatch(#{ <<"state">> := <<"running">>,
+        <<"last-error">> := #{ <<"class">> := <<"error">>, <<"reason">> := _ },
+        <<"failing-since">> := Since } when is_integer(Since), Row),
+    % The first failure is kept as `failing-since' across later failures.
+    ?assertEqual(maps:get(failing_since, F1), maps:get(failing_since, attempt(F1))),
+    ets:delete(?STATUS, P).
 
 %% A push naming an entry of a slot the sender's follower has already
 %% verified and indexed, whose outbox holds no such entry, is refused for good
@@ -1489,12 +1686,16 @@ wanted_is_sent_once_per_higher_slot_test() ->
     Opts = #{ <<"store">> => [Store] },
     P = hb_util:human_id(crypto:strong_rand_bytes(32)),
     S = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    % A verified peer, reached somewhere: a scheduler nobody can locate is
+    % never followed (`stranger_input_waits_test').
+    Opts2 = Opts#{ <<"scheduler-admission">> => #{ <<"peers">> => [#{ <<"address">> => S,
+        <<"policy">> => <<"verified">>, <<"location">> => <<"http://127.0.0.1:1">> }] } },
     Busy = fun() -> receive stop -> ok end end,
     Follower = hb_name:singleton({?MODULE, P}, Busy),
     Refuse = fun(Slot) ->
         Stamps = #{ <<"admit-process">> => P, <<"admit-slot">> => Slot,
             <<"admit-outbox-key">> => <<"1">>, <<"admit-entry">> => <<"e">> },
-        ?assertThrow({refused, 503, _}, check(S, Stamps, #{}, P, Opts))
+        ?assertThrow({refused, 503, _}, check(S, Stamps, #{}, P, Opts2))
     end,
     lists:foreach(fun(N) -> Refuse(5 + N rem 3) end, lists:seq(1, 800)),
     {message_queue_len, Queued} = erlang:process_info(Follower, message_queue_len),
