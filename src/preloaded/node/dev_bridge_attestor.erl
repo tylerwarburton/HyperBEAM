@@ -267,21 +267,35 @@ ledger_spawns(Message, Opts) ->
 %% fails: a seal is then refused.
 %%
 %% `bridge.genesis-plan' (the operator's own, never the request's):
-%% `{"root": {"pid", "slot"}, "lanes": [{"pid", "slot", "successor"}],
-%% "funder"}'. Lists, not maps keyed by process ID: config keys arrive
-%% lowercased.
+%% `{"root": {"pid", "slot", "node"}, "lanes": [{"pid", "slot", "successor",
+%% "node", "old-node"}], "funder"}'. Lists, not maps keyed by process ID:
+%% config keys arrive lowercased. Each frozen process is computed by this
+%% node from its scheduler's verified assignments (`lib_bridge_replica', as
+%% any remote process is), reached at its `old-node' (a lane's), else its
+%% `node', else `scheduler-url': transport only, nothing it serves is used
+%% unverified.
 genesis_read(Message, Opts) ->
     try
         Payload = hb_private:reset(hb_message:uncommitted(Message)),
         <<"Genesis-Seal">> = root_field(<<"action">>, Payload),
         {_, Cfg} = root_config(maps:get(<<"target">>, Message, undefined), Opts),
         Plan = #{} = maps:get(<<"genesis-plan">>, Cfg),
-        maps:get(root, genesis_of(Plan, fun(E) -> frozen(E, Opts) end))
+        maps:get(root, genesis_of(Plan, fun(E) -> frozen(E, Cfg, Opts) end))
     catch _:_ -> none
     end.
 
-frozen(#{ <<"pid">> := Pid, <<"slot">> := Slot }, Opts) ->
-    #{ pid => Pid, state => frozen_state(Pid, hb_util:int(Slot), Opts) }.
+frozen(E = #{ <<"pid">> := Pid, <<"slot">> := Slot }, Cfg, Opts) ->
+    Url = maps:get(<<"old-node">>, E, maps:get(<<"node">>, E, maps:get(<<"scheduler-url">>, Cfg, undefined))),
+    #{ pid => Pid, state => frozen_state(Pid, hb_util:int(Slot), Url, frozen_args(Cfg, Opts)) }.
+
+%% Where and how long the frozen processes are computed: their replicas in
+%% `<replica-dir>/genesis', brought forward within the pass's budget, so a
+%% process far behind takes several passes, never a whole one.
+frozen_args(Cfg, Opts) ->
+    Dir = hb_util:bin(maps:get(<<"replica-dir">>, Cfg, <<"bridge-replica">>)),
+    Budget = hb_util:int(maps:get(<<"replica-budget-ms">>, Cfg, 20000)),
+    #{ opts => Opts, dir => <<Dir/binary, "/genesis">>,
+        deadline => erlang:monotonic_time(millisecond) + Budget }.
 
 %% The genesis a plan names, read through `Frozen': the new root's, and each
 %% successor ledger's by its ID.
@@ -376,26 +390,36 @@ genesis_int(V) when is_binary(V) ->
     true = N >= 0,
     N.
 
-%% @doc The keys a genesis reads of `Pid', computed by this node, at exactly
-%% `Slot': its state must be at that slot before and after the read, or the
-%% process is not frozen there and nothing is read.
-frozen_state(Pid, Slot, Opts) ->
-    {ok, Proc} = hb_cache:read(Pid, Opts),
+%% @doc The keys a genesis reads of `Pid', as this node computes it from the
+%% assignments its scheduler signed (reached at `Url'), at exactly `Slot':
+%% the replica must be caught up and at that slot, the schedule's head, or
+%% the process is not frozen there and nothing is read. Not computable yet
+%% (catching up, unreachable) or not frozen there throws `{genesis, Why}'.
+frozen_state(Pid, Slot, Url, Args) ->
+    is_binary(Url) orelse throw({genesis, <<"no node to read ", Pid/binary, " from">>}),
+    {State, ROpts} =
+        case lib_bridge_replica:view(Pid, Url, Args) of
+            {ok, S, R, #{ slot := Slot, stopped := null }} -> {S, R};
+            {ok, _, _, #{ slot := At, stopped := null }} ->
+                throw({genesis, iolist_to_binary(io_lib:format(
+                    "~s is at slot ~p, not frozen at ~p", [Pid, At, Slot]))});
+            {ok, _, _, #{ stopped := Why }} -> throw({genesis, frozen_why(Pid, Why)});
+            {not_yet, Why} -> throw({genesis, frozen_why(Pid, Why)})
+        end,
     Read = fun(K) ->
-        case hb_ao:resolve(Proc, <<"now/", K/binary>>, Opts) of
-            {ok, V} when is_binary(V); is_integer(V); is_map(V) -> {K, V};
+        case hb_ao:get(K, State, not_found, ROpts) of
+            V when is_binary(V); is_integer(V); is_map(V) -> {K, V};
             _ -> {K, absent}
         end
     end,
-    {_, AtSlot} = Read(<<"at-slot">>),
-    Slot = hb_util:int(AtSlot),
     Head = maps:from_list([ Read(K) || K <- [<<"totalsupply">>, <<"bridgeinfo">>,
         <<"laneinfo">>, <<"buckets">>] ]),
     Buckets = maps:from_list([ Read(<<"balances-", (integer_to_binary(N))/binary>>)
         || N <- lists:seq(0, genesis_width(maps:get(<<"buckets">>, Head)) - 1) ]),
-    {_, After} = Read(<<"at-slot">>),
-    Slot = hb_util:int(After),
     maps:filter(fun(_, V) -> V =/= absent end, maps:merge(Head, Buckets)).
+
+frozen_why(Pid, Why) ->
+    <<Pid/binary, " not computed to its final slot yet: ", (hb_util:bin(Why))/binary>>.
 
 genesis_width(absent) -> 256;
 genesis_width(Buckets) ->
@@ -433,10 +457,12 @@ plan_geneses(Plan, St = #{ opts := Opts }) ->
     case maps:get(genesis_plan, St, undefined) of
         {Plan, Geneses} -> {Geneses, maps:remove(genesis_error, St)};
         _ ->
-            try genesis_of(Plan, fun(E) -> frozen(E, Opts) end) of
+            try genesis_of(Plan, fun(E) -> frozen(E, maps:get(cfg, St), Opts) end) of
                 Geneses -> {Geneses, maps:remove(genesis_error,
                     St#{ genesis_plan => {Plan, Geneses} })}
-            catch Class:Reason ->
+            catch throw:{genesis, Why} ->
+                {#{}, St#{ genesis_error => <<"bridge.genesis-plan: ", Why/binary>> }};
+            Class:Reason ->
                 {#{}, St#{ genesis_error => iolist_to_binary(io_lib:format(
                     "bridge.genesis-plan cannot be computed: ~0p", [{Class, Reason}])) }}
             end
@@ -996,7 +1022,7 @@ genesis_plan_survives_the_follow_file_test() ->
     ?assertEqual(<<"bridge.genesis-plan is not a map">>,
         maps:get(genesis_error, seal_root_genesis(Staged, St#{ cfg => Cfg#{ <<"genesis-plan">> => Old } }))),
     Unreadable = seal_ledger_geneses(maps:remove(genesis_plan, St#{ opts => #{ <<"store">> => [] } })),
-    ?assertMatch(<<"bridge.genesis-plan cannot be computed", _/binary>>, maps:get(genesis_error, Unreadable)).
+    ?assertMatch(<<"bridge.genesis-plan", _/binary>>, maps:get(genesis_error, Unreadable)).
 
 genesis_matches_the_migration_plan_test() ->
     Id = fun(C) -> binary:copy(<<C>>, 43) end,
@@ -4708,6 +4734,37 @@ true_signature(St = #{ cfg := Cfg, keys := Keys }) ->
     withdrawal_signature(#{ <<"id">> => <<"1">>, <<"chain">> => <<"base">>,
         <<"token">> => <<?TEST_TOKEN>>, <<"to">> => ?TEST_TO, <<"amount">> => <<"5">> },
         2, Cfg, Keys, maps:get(namespace, St)).
+
+%% @doc The frozen processes a genesis is built from are computed by this node
+%% from their scheduler's verified assignments, wherever they are scheduled
+%% (bench, 2026-12-13: the old root and lanes were all on paralith, and rng
+%% and public, resolving them in-process, crashed with function_clause and
+%% never voted). Here the old process is on another node and this one's store
+%% has never held it: it is computed at its final slot; asked for any other
+%% slot, or from a node it cannot reach, the plan says why and nothing is read.
+frozen_state_of_a_process_on_another_node_test_() ->
+    {timeout, 120, fun() ->
+        #{ cfg := Cfg, opts := NodeOpts } = replica_setup(<<"frozen-remote">>, fun honest/1),
+        Pusd = maps:get(<<"pusd">>, Cfg),
+        Url = maps:get(<<"scheduler-url">>, Cfg),
+        Mine = NodeOpts#{ <<"store">> => [hb_test_utils:test_store()] },
+        ?assertMatch({error, _}, hb_cache:read(Pusd, Mine#{ <<"store">> => [hb_test_utils:test_store()] })),
+        Args = fun(D) -> #{ opts => Mine, dir => <<"/tmp/bridge-replica-frozen-remote/", D/binary>>,
+            deadline => infinity } end,
+        {ok, _, _, #{ slot := Head }} = lib_bridge_replica:view(Pusd, Url, Args(<<"probe">>)),
+        State = frozen_state(Pusd, Head, Url, Args(<<"a">>)),
+        ?assert(is_map(State)),
+        ?assert(maps:size(State) > 0),
+        ?assertThrow({genesis, <<_/binary>>}, frozen_state(Pusd, Head - 1, Url, Args(<<"a">>))),
+        ?assertThrow({genesis, <<_/binary>>}, frozen_state(Pusd, Head, <<"http://127.0.0.1:1">>, Args(<<"b">>))),
+        % Through the plan: not computable is the pass's error, never a crash.
+        Plan = #{ <<"root">> => #{ <<"pid">> => Pusd, <<"slot">> => Head - 1 }, <<"lanes">> => [],
+            <<"funder">> => Pusd },
+        St = #{ cfg => Cfg#{ <<"genesis-plan">> => Plan,
+            <<"replica-dir">> => <<"/tmp/bridge-replica-frozen-remote/c">> }, opts => Mine },
+        ?assertMatch(#{ genesis_error := <<"bridge.genesis-plan: ", _/binary>> },
+            element(2, plan_geneses(Plan, St)))
+    end}.
 
 replica_signs_its_own_withdrawal_test_() ->
     {timeout, 120, fun() ->
