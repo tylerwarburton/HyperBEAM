@@ -63,7 +63,7 @@
 -module(lib_bridge_replica).
 -export([view/3]).
 %% For `dev_scheduler_follower', which follows any process this way.
--export([load/4, load/5, forward/1, slot_path/3, prune/1]).
+-export([load/4, load/5, forward/1, forward/2, slot_path/3, prune/1]).
 %% For `dev_bridge_attestor', which reads a ledger's spawn before it endorses
 %% that ledger's registration.
 -export([spawned/3, schedulers/2]).
@@ -901,9 +901,12 @@ resume(R = #{ cursor := File, pusd := Pusd, opts := ROpts,
 
 %% Accept assignments until one fails, the scheduler has no more, or this
 %% call's share is used.
-forward(R = #{ proc := undefined }) -> R;
-forward(R) ->
-    case advance(R, ?MAX_SLOTS) of
+forward(R) -> forward(R, ?MAX_SLOTS).
+
+%% @doc `forward/1', at most `Max' assignments.
+forward(R = #{ proc := undefined }, _Max) -> R;
+forward(R, Max) ->
+    case advance(R, Max) of
         {R1, 0} -> R1#{ stopped := catching_up(R1#{ computed := maps:get(slot, R1) }) };
         {R1, _} -> R1
     end.

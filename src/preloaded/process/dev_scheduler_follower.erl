@@ -98,6 +98,8 @@
 %% How far past its index a follower's replica verifies: well inside what the
 %% cold tier keeps of a process locally (`hot-slots-floor', 2,000 slots).
 -define(AHEAD_SLOTS, 1000).
+%% Slots a pass verifies, at most, before it indexes.
+-define(FORWARD_SLOTS, 500).
 %% How soon a follower whose replica is verifying below its index passes again.
 -define(CATCHUP_MS, 1000).
 %% A listing of the archive asks only for windows mined at most this many
@@ -381,6 +383,10 @@ wake(P, Indexed) ->
 %% indexed, and waiting `poll-ms' between slices of it (ten minutes on
 %% Paralith) made a 188,000-slot catch-up take six hours.
 interval(#{ verified := Verified, indexed := Indexed }) when Verified < Indexed -> ?CATCHUP_MS;
+%% Wanted past what is verified, with the replica behind its schedule: the
+%% next page at once.
+interval(#{ wanted := Wanted, verified := Verified, indexed := Indexed, behind := true })
+        when Wanted > Indexed, Wanted > Verified -> ?CATCHUP_MS;
 interval(#{ wanted := Wanted, indexed := Indexed, poll := Poll })
         when Wanted > Indexed -> Poll;
 interval(#{ idle_poll := Idle }) -> Idle.
@@ -542,10 +548,20 @@ pass(F0) ->
     % the slots it needed next were pruned).
     R =
         case maps:get(slot, R0, -1) - Indexed < ?AHEAD_SLOTS of
-            true -> lib_bridge_replica:forward(R0);
+            % A page at a time: the pass indexes what is verified, and a
+            % follower another one waits on is not shut in a 5,000-slot
+            % verify for minutes (RNG, 2026-12-13: Nacurl's pass ran 8
+            % minutes, indexing nothing, while its tables waited on it).
+            true -> lib_bridge_replica:forward(R0, ?FORWARD_SLOTS);
             false -> R0
         end,
-    pass_indexed(F#{ verified => maps:get(slot, R, -1) }, R, Indexed).
+    pass_indexed(F#{ verified => maps:get(slot, R, -1),
+        behind => catching_up(maps:get(stopped, R, null)) }, R, Indexed).
+
+%% Whether the replica stopped only because its page was used up (more of
+%% the schedule is there to verify), not on a failure, which waits.
+catching_up(<<"catching up", _/binary>>) -> true;
+catching_up(_) -> false.
 
 pass_indexed(F, R, Indexed) ->
     case R of
@@ -1559,6 +1575,15 @@ dependency_wakes_its_waiter_test() ->
     % Already indexed: woken at once.
     ok = await_index(P, 8),
     ?assertEqual(woken, receive {dependency, P} -> woken after 500 -> none end).
+
+%% A follower wanted past what its replica verified, with more of the
+%% schedule to verify, passes again at once; one whose source failed waits.
+behind_passes_at_once_test() ->
+    F = #{ indexed => 10, verified => 500, wanted => 9000, poll => 5000, idle_poll => 300000 },
+    ?assertEqual(?CATCHUP_MS, interval(F#{ behind => true })),
+    ?assertEqual(5000, interval(F#{ behind => false })),
+    ?assert(catching_up(<<"catching up to the schedule: slot 5 of 9">>)),
+    ?assertNot(catching_up(<<"PUSD's schedule is unavailable: timeout">>)).
 
 %% A push for a slot not yet indexed brings the next pass within
 %% `?WANT_MS', whatever `poll-ms' is.
