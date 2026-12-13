@@ -518,7 +518,9 @@ as_of_head(Target, T, R = #{ slot := Slot }, Dir) ->
         true -> Slot;
         false when AtHead -> Slot;
         false ->
-            R1 = #{ slot := Slot1 } = forward(R),
+            % A page at a time: the slot read is usually near the start of
+            % what is left (a market read at its listing, slot 1 of 9,000).
+            {R1 = #{ slot := Slot1 }, _} = advance(R, ?PAGE_SLOTS),
             put({?MODULE, as_of, Dir, Target}, R1),
             case Slot1 > Slot of
                 true -> as_of_head(Target, T, R1, Dir);
