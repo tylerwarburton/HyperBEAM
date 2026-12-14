@@ -96,6 +96,8 @@
 %% Assignments asked of a peer scheduler per request: a busy node builds a
 %% page of this size well inside the 300 s a request may wait.
 -define(PAGE_SLOTS, 500).
+%% Pages of a schedule fetched at once ahead of the one being verified.
+-define(FETCH_DEPTH, 4).
 %% Slots the scheduler did not sign held at once, waiting on a later slot it
 %% did sign (`advance_each/3'); past this the replica stops there. The longest
 %% such run on 2026-12-02 was 3,489 slots (WIN on public).
@@ -939,28 +941,26 @@ advance_pages(R = #{ slot := Slot }, Left) ->
             R1 = R0#{ head := Head },
             {R1#{ stopped := catching_up(R1#{ computed := Slot }) }, Left};
         {Head, As} ->
-            % The next page is on its way while this one is verified: the
-            % fetch, not the verify, was 70% of a catch-up (VBK2x, 3,000
-            % slots: 136 s of 198 waiting on the scheduler).
-            Next = Pos + 1 + length(As),
-            R1 = case Next =< Head of
-                true -> prefetch(R0#{ head := Head }, Next, ?PAGE_SLOTS);
-                false -> R0#{ head := Head }
-            end,
+            % The next pages are on their way while this one is verified,
+            % `?FETCH_DEPTH' at once: a scheduler answers a page in its own
+            % time (public: 60-120 s for 500 of Nacurl's slots, 2026-12-13),
+            % and verifying is a small part of it. Only pages this call will
+            % verify are fetched.
+            R1 = prefetch(R0#{ head := Head }, Pos + 1 + length(As), Left - length(As)),
             advance_each(As, R1, Left)
     end.
 
-%% The page from `From', at most `Max' slots: the prefetched one when it
-%% starts there, else fetched now. `{Page, R}', with no fetch in flight.
+%% The page from `From', at most `Max' slots: the first prefetched one when
+%% it starts there, else (every prefetch dropped) fetched now. `{Page, R}'.
 page(R, From, Max) ->
-    case maps:get(prefetch, R, none) of
-        {From, Pid, Ref} ->
+    case maps:get(prefetch, R, []) of
+        [{From, Pid, Ref} | Rest] ->
             Page =
                 receive
                     {Ref, Fetched} -> erlang:demonitor(Ref, [flush]), Fetched;
                     {'DOWN', Ref, process, Pid, Why} -> unavailable(maps:get(pusd, R), From, Max, Why)
                 end,
-            {first(Page, Max), maps:remove(prefetch, R)};
+            {first(Page, Max), R#{ prefetch => Rest }};
         _ ->
             R1 = cancel_prefetch(R),
             {fetch(R1, From, Max), R1}
@@ -969,21 +969,37 @@ page(R, From, Max) ->
 first({Head, As}, Max) when is_list(As), length(As) > Max -> {Head, lists:sublist(As, Max)};
 first(Page, _Max) -> Page.
 
-prefetch(R, From, Max) ->
+%% Keep pages `From' on in flight, `?PAGE_SLOTS' each, as many as `Left'
+%% still needs and at most `?FETCH_DEPTH', within the schedule's head.
+prefetch(R = #{ head := Head }, From, Left) ->
+    Queued = maps:get(prefetch, R, []),
+    Next = case Queued of [] -> From; _ -> element(1, lists:last(Queued)) + ?PAGE_SLOTS end,
+    Want = min(?FETCH_DEPTH, (max(0, Left) + ?PAGE_SLOTS - 1) div ?PAGE_SLOTS),
+    case length(Queued) < Want andalso Next =< Head of
+        false -> R;
+        true -> prefetch(R#{ prefetch => Queued ++ [spawn_fetch(R, Next)] }, From, Left)
+    end;
+prefetch(R, _From, _Left) -> R.
+
+spawn_fetch(R, From) ->
     Owner = self(),
     Fetch = maps:without([prefetch], R),
     {Pid, Ref} = spawn_monitor(fun() ->
-        Page = fetch(Fetch, From, Max),
+        Page = fetch(Fetch, From, ?PAGE_SLOTS),
         receive {go, Ref} -> Owner ! {Ref, Page} end
     end),
     Pid ! {go, Ref},
-    R#{ prefetch => {From, Pid, Ref} }.
+    {From, Pid, Ref}.
 
-%% A fetch no page will use: stopped, and nothing of it left in the mailbox.
-cancel_prefetch(R = #{ prefetch := {_, Pid, Ref} }) ->
-    erlang:demonitor(Ref, [flush]),
-    exit(Pid, kill),
-    receive {Ref, _} -> ok after 0 -> ok end,
+%% Fetches no page will use: stopped, and nothing of them left in the mailbox.
+cancel_prefetch(R = #{ prefetch := Queued }) ->
+    lists:foreach(
+        fun({_, Pid, Ref}) ->
+            erlang:demonitor(Ref, [flush]),
+            exit(Pid, kill),
+            receive {Ref, _} -> ok after 0 -> ok end
+        end,
+        Queued),
     maps:remove(prefetch, R);
 cancel_prefetch(R) -> R.
 

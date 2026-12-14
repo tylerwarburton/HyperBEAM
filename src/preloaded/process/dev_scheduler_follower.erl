@@ -99,7 +99,7 @@
 %% cold tier keeps of a process locally (`hot-slots-floor', 2,000 slots).
 -define(AHEAD_SLOTS, 1000).
 %% Slots a pass verifies, at most, before it indexes.
--define(FORWARD_SLOTS, 500).
+-define(VERIFY_SLOTS, 2000).
 %% How soon a follower whose replica is verifying below its index passes again.
 -define(CATCHUP_MS, 1000).
 %% A listing of the archive asks only for windows mined at most this many
@@ -268,7 +268,7 @@ follow(P, S, Opts) ->
         archive_poll => Ms(<<"archive-poll-ms">>, ?DEFAULT_ARCHIVE_POLL_MS),
         depth => Ms(<<"confirmations">>, ?DEFAULT_DEPTH),
         gateways => gateways(Opts), archive_at => now_ms(),
-        indexed => Indexed, wanted => Indexed, windows => [],
+        indexed => Indexed, wanted => Indexed, windows => [], verifier => undefined,
         progress => {now_ms(), Indexed, undefined} },
     % Seen from the moment it starts, not after its first pass: a first pass
     % can verify and index for an hour (RNG, 2026-12-13).
@@ -308,12 +308,66 @@ gateways(Opts) ->
     [ #{ url => URL, not_before => now_ms(), backoff => 0 } || URL <- URLs ].
 
 loop(F) ->
-    F2 = attempt(F),
+    F2 = attempt(ensure_verifier(F)),
     publish_status(F2),
     case maps:get(stopped, F2, false) of
-        true -> stopped(F2);
+        true -> stopped(stop_verifier(F2));
         false -> wait(F2#{ next_at => now_ms() + interval(F2) })
     end.
+
+%%% The verifier ---------------------------------------------------------------
+%%%
+%%% Each follower has one: a process of its own that verifies the sender's
+%%% schedule into the replica, a page set at a time (`lib_bridge_replica:
+%%% forward/2', several pages fetched at once), while the replica is less
+%%% than `?AHEAD_SLOTS' ahead of the index. The passes only index what it
+%%% verified, and it wakes the follower when it verified more. Linked to the
+%%% follower; stopped before the follower resets its unit.
+
+ensure_verifier(F = #{ verifier := Pid }) when is_pid(Pid) ->
+    case is_process_alive(Pid) of
+        true -> F;
+        false -> ensure_verifier(F#{ verifier => undefined })
+    end;
+ensure_verifier(F = #{ p := P, url := Url, dir := Dir, opts := Opts }) ->
+    Owner = self(),
+    Pid = spawn_link(fun() ->
+        process_flag(priority, low),
+        verifier(P, Url, Opts, Dir, Owner)
+    end),
+    F#{ verifier => Pid }.
+
+stop_verifier(F = #{ verifier := Pid }) when is_pid(Pid) ->
+    unlink(Pid),
+    exit(Pid, kill),
+    F#{ verifier => undefined };
+stop_verifier(F) -> F.
+
+verifier(P, Url, Opts, Dir, Owner) ->
+    R = lib_bridge_replica:load(P, Url, Opts#{ <<"replica-restore">> => false }, Dir, keep),
+    verifier_loop(R, P, Opts, Owner).
+
+verifier_loop(R, P, Opts, Owner) ->
+    Slot = maps:get(slot, R, -1),
+    case Slot - indexed(P, Opts) < ?AHEAD_SLOTS of
+        false ->
+            timer:sleep(?CATCHUP_MS),
+            verifier_loop(R, P, Opts, Owner);
+        true ->
+            R1 = lib_bridge_replica:forward(R, ?VERIFY_SLOTS),
+            Slot1 = maps:get(slot, R1, -1),
+            Slot1 > Slot andalso (Owner ! {verified, Slot1}),
+            case Slot1 > Slot of
+                true -> ok;
+                % At the head, or the source failed: ask again later.
+                false -> timer:sleep(verifier_poll(Opts))
+            end,
+            verifier_loop(R1, P, Opts, Owner)
+    end.
+
+verifier_poll(Opts) ->
+    hb_util:int(hb_maps:get(<<"poll-ms">>,
+        hb_opts:get(<<"scheduler-admission">>, #{}, Opts), ?DEFAULT_POLL_MS, Opts)).
 
 %% One pass, or the follower as it was with the pass's error and since when.
 attempt(F) ->
@@ -346,7 +400,8 @@ stopped(F) ->
 wait(F = #{ next_at := At }) ->
     receive
         {wanted, Slot} -> wait(wanted(F, Slot, now_ms()));
-        {dependency, _P} -> loop(F)
+        {dependency, _P} -> loop(F);
+        {verified, _Slot} -> loop(F)
     after max(0, At - now_ms()) -> loop(F)
     end.
 
@@ -540,23 +595,13 @@ pass(F0) ->
     % every slot after its own: computing below a snapshot is what crashed
     % every pass of a follower whose index was fresh (`one_unit/1').
     R0 = lib_bridge_replica:load(P, Url, Opts#{ <<"replica-restore">> => false }, Dir, keep),
-    % Verify further only while the replica is not far ahead of the index:
-    % what it verified and the follower has not indexed must still be held
-    % locally when the follower comes to it, and the cold tier keeps only
-    % each process's newest slots (WIN, 2026-12-10: a follower stopped for
-    % three days at 188,593 while its replica verified on to 208,123, and
-    % the slots it needed next were pruned).
-    R =
-        case maps:get(slot, R0, -1) - Indexed < ?AHEAD_SLOTS of
-            % A page at a time: the pass indexes what is verified, and a
-            % follower another one waits on is not shut in a 5,000-slot
-            % verify for minutes (RNG, 2026-12-13: Nacurl's pass ran 8
-            % minutes, indexing nothing, while its tables waited on it).
-            true -> lib_bridge_replica:forward(R0, ?FORWARD_SLOTS);
-            false -> R0
-        end,
-    pass_indexed(F#{ verified => maps:get(slot, R, -1),
-        behind => catching_up(maps:get(stopped, R, null)) }, R, Indexed).
+    % Index what is verified. Verifying is the follower's verifier's
+    % (`verifier/5'), beside the passes: a page off the scheduler (60-120 s
+    % off public for 500 of Nacurl's slots) never stands between a wake and
+    % the index it lets go on (RNG, 2026-12-13: Nacurl and its tables waited
+    % a page fetch per hop, 4-8 slots a second).
+    pass_indexed(F#{ verified => maps:get(slot, R0, -1),
+        behind => catching_up(maps:get(stopped, R0, null)) }, R0, Indexed).
 
 %% Whether the replica stopped only because its page was used up (more of
 %% the schedule is there to verify), not on a failure, which waits.
@@ -654,7 +699,8 @@ adopt_unit(F = #{ p := P, dir := Dir, opts := Opts }, U) ->
 
 %% Reset the index and the replica of P together: in an order where a crash
 %% at any point leaves them different, so the next pass resets both again.
-reset_unit(F = #{ p := P, dir := Dir, opts := Opts }, Why, Tag) ->
+reset_unit(F0 = #{ p := P, dir := Dir, opts := Opts }, Why, Tag) ->
+    F = stop_verifier(F0),
     ?event(warning, {foreign_follower_resets, {process, P}, {why, Why},
         {indexed, maps:get(indexed, F, -1)}}),
     _ = file:delete(replica_unit_file(Dir, P)),
