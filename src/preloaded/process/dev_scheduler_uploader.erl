@@ -113,6 +113,9 @@
 -define(SCAN_RETRY_MS, 60000).
 %% Posted windows confirmed in one look at the gateway, at most.
 -define(CONFIRM_WINDOWS, 200).
+%% Seconds a block takes, about (`scheduler-upload-block-seconds'): a window
+%% younger than `confirmations' of them is not asked about.
+-define(BLOCK_SECONDS, 120).
 
 %% @doc Start the uploader of `ProcID', linked to the caller, or `undefined'
 %% for a process in no upload mode. `Opts' sign its windows; `NodeOpts' are
@@ -1160,30 +1163,74 @@ confirm_window(State = #{check_at := At}) ->
 check_window(State = #{id := ProcID, opts := Opts, confirmed := C, cursor := P}) ->
     Next = State#{check_at => erlang:system_time(millisecond) +
         hb_opts:get(scheduler_upload_poll_ms, 30000, Opts)},
+    {Confirmed, Pending} =
+        try confirm_windows(ProcID, posted_windows(ProcID, C + 1, P, ?CONFIRM_WINDOWS, Opts), C, Opts)
+        catch Class:Reason ->
+            ?event(warning, {schedule_confirmation_retrying, ProcID, Class, Reason}),
+            {C, []}
+        end,
     try
-        Windows = posted_windows(ProcID, C + 1, P, ?CONFIRM_WINDOWS, Opts),
-        Mined = mined(lists:append([ IDs || {_, _, IDs, _} <- Windows ]), Opts),
-        {Done, Pending} =
-            lists:splitwith(
-                fun({_, _, IDs, _}) -> lists:all(fun(ID) -> lists:member(ID, Mined) end, IDs) end,
-                Windows),
         case Pending of
             [{First, _, _, Bytes} | _] -> retry_pending(ProcID, First, Bytes, Opts);
             [] -> ok
-        end,
-        case Done of
-            [] -> Next;
-            _ ->
-                {_, Last, _, _} = lists:last(Done),
-                ok = hb_store:write(store(Opts),
-                    #{progress_path(ProcID, <<"confirmed">>) => hb_util:bin(Last)}, Opts),
-                ok = hb_store:flush(store(Opts), Opts),
-                answer(Next#{confirmed => Last, check_at =>
-                    case Pending of [] -> 0; _ -> maps:get(check_at, Next) end})
         end
-    catch Class:Reason ->
-        ?event(warning, {schedule_confirmation_retrying, ProcID, Class, Reason}),
-        Next
+    catch RClass:RReason ->
+        ?event(warning, {schedule_repost_retrying, ProcID, RClass, RReason})
+    end,
+    case Confirmed of
+        C -> Next;
+        Last ->
+            ok = hb_store:write(store(Opts),
+                #{progress_path(ProcID, <<"confirmed">>) => hb_util:bin(Last)}, Opts),
+            ok = hb_store:flush(store(Opts), Opts),
+            answer(Next#{confirmed => Last, check_at =>
+                case Pending of [] -> 0; _ -> maps:get(check_at, Next) end})
+    end.
+
+%% `{Confirmed, Pending}': the last slot of the windows of `Windows' mined to
+%% depth, in order, from `C', and the windows from the first that is not on.
+%% One window is asked about at a time, and what was confirmed before a
+%% window whose lookup fails is kept: every window's IDs used to go in one
+%% look, so a batch with IDs the gateway had not indexed yet (arweave.net
+%% answers those in 30 s and more, with a 504) failed the whole look, and no
+%% window was confirmed, however long mined (Paralith and public, 2026-12-13:
+%% `confirmed' at -1, and every slot held on local disk). A window posted too
+%% recently to be mined to depth is not asked about.
+confirm_windows(ProcID, Windows, C, Opts) ->
+    Depth = hb_opts:get(scheduler_upload_confirmations, 3, Opts),
+    true = is_integer(Depth) andalso Depth >= 1,
+    confirm_windows(ProcID, Windows, C, Depth, undefined, Opts).
+
+confirm_windows(_ProcID, [], Confirmed, _Depth, _Height, _Opts) -> {Confirmed, []};
+confirm_windows(ProcID, All = [{First, Last, IDs, _} | Rest], Confirmed, Depth, Height, Opts) ->
+    case young(ProcID, First, Depth, Opts) of
+        true -> {Confirmed, All};
+        false ->
+            Looked =
+                try
+                    H = case Height of undefined -> height(Opts); _ -> Height end,
+                    Mined = mined(IDs, H, Depth, Opts),
+                    {H, lists:all(fun(ID) -> lists:member(ID, Mined) end, IDs)}
+                catch Class:Reason ->
+                    ?event(warning, {schedule_confirmation_retrying, ProcID, First, Class, Reason}),
+                    failed
+                end,
+            case Looked of
+                {H1, true} -> confirm_windows(ProcID, Rest, Last, Depth, H1, Opts);
+                _ -> {Confirmed, All}
+            end
+    end.
+
+%% Whether the window from `First' was posted less than `Depth' blocks ago:
+%% it cannot be mined to depth yet. One with no record of its post is old.
+young(ProcID, First, Depth, Opts) ->
+    case hb_store:read(store(Opts),
+            #{<<"read">> => posted_at_path(ProcID, First), <<"exact">> => true}, Opts) of
+        {ok, At} ->
+            erlang:system_time(second) - hb_util:int(At) <
+                Depth * hb_util:int(hb_opts:get(<<"scheduler-upload-block-seconds">>,
+                    ?BLOCK_SECONDS, Opts));
+        _ -> false
     end.
 
 %% The persisted windows from slot `First' on, in order, up to `Posted' and
@@ -1234,17 +1281,19 @@ retry_pending(ProcID, First, Bytes, Opts) ->
 %% @doc The IDs of `IDs' mined to the configured depth: every top-level item
 %% of a window must be, the archive and separately published payloads alike.
 %% Inclusion is confirmation one.
-mined([], _Opts) -> [];
-mined(IDs, Opts) ->
-    Gateway = hb_util:list(hb_opts:get(scheduler_upload_gateway,
-        <<"https://arweave.net">>, Opts)),
+mined([], _Height, _Depth, _Opts) -> [];
+mined(IDs, Height, Depth, Opts) ->
+    mined_batches(IDs, Height, Depth, gateway(Opts), Opts).
+
+%% The gateway's height, asked once per check.
+height(Opts) ->
     {ok, {{_, 200, _}, _, HeightBody}} = hb_http_gate:httpc_request(get,
-        {Gateway ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}],
+        {gateway(Opts) ++ "/height", []}, [{timeout, 15000}], [{body_format, binary}],
         Opts),
-    Height = binary_to_integer(string:trim(HeightBody)),
-    Depth = hb_opts:get(scheduler_upload_confirmations, 3, Opts),
-    true = is_integer(Depth) andalso Depth >= 1,
-    mined_batches(IDs, Height, Depth, Gateway, Opts).
+    binary_to_integer(string:trim(HeightBody)).
+
+gateway(Opts) ->
+    hb_util:list(hb_opts:get(scheduler_upload_gateway, <<"https://arweave.net">>, Opts)).
 
 mined_batches([], _Height, _Depth, _Gateway, _Opts) -> [];
 mined_batches(IDs, Height, Depth, Gateway, Opts) ->
@@ -1286,42 +1335,105 @@ confirmation_coverage_test() ->
     ?assertNot(WindowConfirmed(IDs,
         [A, Edge(<<"body">>, #{<<"height">> => 101})], 100, 3)).
 
-%% @doc One look at the gateway (its height, one query) confirms every posted
-%% window that is mined, in order, and stops at the first that is not: a
-%% backlog confirms as fast as Arweave mines it, not a window per poll.
+%% @doc A check confirms every posted window that is mined, in order, one
+%% window's IDs at a time, with one look at the gateway's height, and stops
+%% at the first that is not: a backlog confirms as fast as Arweave mines it.
 batched_confirmation_test_() ->
     {timeout, 60, fun() ->
-        {Gateway, _} = stub_gateway(self()),
-        ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
-        Opts = #{ <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => hb:wallet(),
-            <<"scheduler-upload-gateway">> => Gateway },
-        Windows = [{0, 9}, {10, 19}, {20, 29}],
-        IDs =
-            [ begin
-                  Msg = hb_message:commit(#{ <<"data">> => hb_util:bin(First) }, Opts, <<"ans104@1.0">>),
-                  Bytes = ar_bundles:serialize(item(Msg, Opts)),
-                  ok = hb_store:write(store(Opts), #{
-                      window_path(ProcID, First) => term_to_binary({?FORMAT, Last, Bytes}),
-                      posted_at_path(ProcID, First) => integer_to_binary(erlang:system_time(second))
-                  }, Opts),
-                  hd(posted_ids({?FORMAT, Last, Bytes}))
-              end
-            || {First, Last} <- Windows ],
+        {Gateway, GatewayPID} = stub_gateway(self()),
+        {ProcID, Opts, IDs} = confirm_fixture(Gateway, [{0, 9}, {10, 19}, {20, 29}], 3600),
         Self = self(),
-        spawn_link(fun() ->
-            Self ! {checked, check_window(#{ id => ProcID, opts => Opts, confirmed => -1,
-                cursor => 29, waiting => [], check_at => 0 })}
-        end),
-        Mined = fun(ID) -> #{ <<"node">> => #{ <<"id">> => ID, <<"block">> => #{ <<"height">> => 98 } } } end,
+        spawn_link(fun() -> Self ! {checked, check(ProcID, Opts, -1, 29)} end),
         gateway_reply(<<"100">>),
-        gateway_reply(hb_json:encode(#{ <<"data">> => #{ <<"transactions">> => #{
-            <<"edges">> => [ Mined(ID) || ID <- lists:sublist(IDs, 2) ] } } })),
+        gateway_reply(edges(lists:sublist(IDs, 1, 1), 98)),
+        gateway_reply(edges(lists:sublist(IDs, 2, 1), 98)),
+        gateway_reply(edges([], 98)),
         State = receive {checked, S} -> S after 10000 -> error(no_check) end,
         ?assertEqual(19, maps:get(confirmed, State)),
         ?assertEqual(19, cursor(ProcID, Opts)),
-        % One look: no third request to the gateway.
-        receive {gateway_request, _} -> error(extra_gateway_request) after 300 -> ok end
+        receive {gateway_request, _} -> error(extra_gateway_request) after 300 -> ok end,
+        stop_stub(GatewayPID)
     end}.
+
+%% @doc A lookup that fails (an absent ID's batch: arweave.net answers it
+%% with a 504 after 30 s; here, an error body) keeps every window confirmed before it, and the
+%% next check resumes from there, from the persisted point.
+failed_lookup_keeps_progress_test_() ->
+    {timeout, 60, fun() ->
+        {Gateway, GatewayPID} = stub_gateway(self()),
+        {ProcID, Opts, IDs} = confirm_fixture(Gateway, [{0, 9}, {10, 19}, {20, 29}], 3600),
+        Self = self(),
+        spawn_link(fun() -> Self ! {checked, check(ProcID, Opts, -1, 29)} end),
+        gateway_reply(<<"100">>),
+        gateway_reply(edges(lists:sublist(IDs, 1, 1), 98)),
+        gateway_reply(edges(lists:sublist(IDs, 2, 1), 98)),
+        % The lookup fails. (A 504, as arweave.net gives, would also put this
+        % test host in the HTTP gate's backoff for the tests after it.)
+        gateway_reply(<<"{\"errors\":[{\"message\":\"timeout\"}]}">>),
+        State = receive {checked, S} -> S after 10000 -> error(no_check) end,
+        ?assertEqual(19, maps:get(confirmed, State)),
+        ?assertEqual(19, hb_archive:confirmed(ProcID, Opts)),
+        stop_stub(GatewayPID),
+        % Resumed from the persisted point, as a restarted server would be:
+        % only the third window is asked about.
+        {Gateway2, GatewayPID2} = stub_gateway(self()),
+        Opts2 = Opts#{ <<"scheduler-upload-gateway">> => Gateway2 },
+        From = hb_archive:confirmed(ProcID, Opts2),
+        spawn_link(fun() -> Self ! {checked, check(ProcID, Opts2, From, 29)} end),
+        gateway_reply(<<"100">>),
+        gateway_reply(edges(lists:sublist(IDs, 3, 1), 98)),
+        State2 = receive {checked, S2} -> S2 after 10000 -> error(no_check) end,
+        ?assertEqual(29, maps:get(confirmed, State2)),
+        ?assertEqual(29, hb_archive:confirmed(ProcID, Opts2)),
+        receive {gateway_request, _} -> error(extra_gateway_request) after 300 -> ok end,
+        stop_stub(GatewayPID2)
+    end}.
+
+%% @doc A window posted too recently to be mined to depth is not asked
+%% about: a check with only such windows asks the gateway nothing.
+young_window_is_not_queried_test_() ->
+    {timeout, 60, fun() ->
+        {Gateway, GatewayPID} = stub_gateway(self()),
+        {ProcID, Opts, _IDs} = confirm_fixture(Gateway, [{0, 9}], 0),
+        State = check(ProcID, Opts, -1, 9),
+        ?assertEqual(-1, maps:get(confirmed, State)),
+        receive {gateway_request, _} -> error(young_window_queried) after 300 -> ok end,
+        stop_stub(GatewayPID)
+    end}.
+
+%% Windows of a fresh process, each one item, posted `Age' seconds ago.
+confirm_fixture(Gateway, Windows, Age) ->
+    ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    % Never re-posted here: a re-post marks the window posted now.
+    Opts = #{ <<"store">> => [hb_test_utils:test_store()], <<"priv-wallet">> => hb:wallet(),
+        <<"scheduler-upload-gateway">> => Gateway,
+        <<"scheduler-upload-retry-seconds">> => 86400 },
+    IDs =
+        [ begin
+              Msg = hb_message:commit(#{ <<"data">> => hb_util:bin(First) }, Opts, <<"ans104@1.0">>),
+              Bytes = ar_bundles:serialize(item(Msg, Opts)),
+              ok = hb_store:write(store(Opts), #{
+                  window_path(ProcID, First) => term_to_binary({?FORMAT, Last, Bytes}),
+                  posted_at_path(ProcID, First) =>
+                      integer_to_binary(erlang:system_time(second) - Age)
+              }, Opts),
+              hd(posted_ids({?FORMAT, Last, Bytes}))
+          end
+        || {First, Last} <- Windows ],
+    {ProcID, Opts, IDs}.
+
+check(ProcID, Opts, Confirmed, Cursor) ->
+    check_window(#{ id => ProcID, opts => Opts, confirmed => Confirmed,
+        cursor => Cursor, waiting => [], check_at => 0 }).
+
+edges(IDs, Height) ->
+    hb_json:encode(#{ <<"data">> => #{ <<"transactions">> => #{ <<"edges">> =>
+        [ #{ <<"node">> => #{ <<"id">> => ID, <<"block">> => #{ <<"height">> => Height } } }
+        || ID <- IDs ] } } }).
+
+stop_stub(Pid) ->
+    unlink(Pid),
+    exit(Pid, kill).
 
 %% @doc With no bundler the cursor stays where it is, and a bundler that
 %% refuses (429) is asked again. Once one takes it, the window goes up as one
@@ -1342,6 +1454,7 @@ retries_until_bundler_answers() ->
         <<"store">> => [hb_test_utils:test_store()],
         <<"priv-wallet">> => hb:wallet(),
         <<"scheduler-upload-gateway">> => Gateway,
+        <<"scheduler-upload-block-seconds">> => 0,
         <<"scheduler-upload-poll-ms">> => 10,
         <<"scheduler-upload-retry-seconds">> => 0,
         <<"scheduler-upload-processes">> => [ProcID],
