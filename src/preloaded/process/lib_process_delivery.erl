@@ -24,9 +24,9 @@
 %%%
 %%%   - a 200 with an assignment, or a 409 `Message already scheduled.' -- each
 %%%     with the integer slot it was given;
-%%%   - a proven terminal: the target does not exist (a gateway said so), or
-%%%     this node's own scheduler refused these exact bytes for good (400,
-%%%     413).
+%%%   - a proven terminal: the target does not exist (every gateway agrees,
+%%%     `prove_miss/3'), or this node's own scheduler refused these exact
+%%%     bytes for good (400, 413).
 %%%
 %%% Anything else -- any other answer of a remote scheduler, a 404, a throttle,
 %%% a timeout, a network error, an unreachable gateway, a signing, lookup or
@@ -129,7 +129,7 @@
 %% Outbox targets that recently failed to resolve, e.g. wallet addresses. A
 %% target the node does not hold is looked up in the gateway; this cache saves
 %% repeating that round trip. One rule: the cache only ever saves the remote
-%% lookup of an id the gateway said does not exist. Only IDs and only a
+%% lookup of an id proven not to exist. Only IDs and only a
 %% definitive `{error, not_found}' are remembered; a remembered target is still
 %% read from the local stores; and each target is looked up remotely again
 %% once its entry is `push-missing-target-ttl' seconds old (0 disables). At
@@ -1260,7 +1260,7 @@ commit_store(State = #{ proc_id := ProcID, store := Store, opts := Opts, unpurge
 %%% Targets.
 
 %% @doc The process message of a target. A target this node holds is read at
-%% once; one the gateway said does not exist is a terminal at once; any other
+%% once; one proven not to exist is a terminal at once; any other
 %% is looked up by a monitored helper, one at a time per target and at most
 %% `?LOOKUPS' at once, so a slow or unreachable gateway holds back only the
 %% entries of the targets it is asked about.
@@ -1379,7 +1379,7 @@ resolve(Target, Result, State = #{ targets := Targets, opts := Opts }) ->
                             {process, hb_cache:ensure_all_loaded(Process, Opts)} } });
                     {error, Miss} when Miss == not_found; Miss == recently_not_found ->
                         % Two misses at least `push-missing-confirm-ms' apart
-                        % (`read_target/2'): a proven terminal for every entry.
+                        % (`read_target/2'), every gateway agreeing: a proven terminal.
                         touch(Target, State#{ targets := Targets#{ Target := missing } });
                     {error, {soft_miss, RetryMs}} ->
                         % A first miss: a process spawned moments ago, or a
@@ -2167,28 +2167,59 @@ peer_says_missing(Peer, Target, Opts) ->
 
 %% A miss is proven only by a second one at least `push-missing-confirm-ms'
 %% after the first (every store in the chain asked both times: this node's
-%% own, its peers', then two gateways). Until then it is a soft miss: the
-%% target's entries wait and are looked up again, so a process spawned
-%% moments ago, or a gateway wrongly empty, never loses a notice. Only a
-%% proven miss is remembered (and durably): a wallet never becomes a process.
+%% own, its peers', then its gateway stores), on which every gateway agrees
+%% (`every_gateway/3'). Until then it is a soft miss: the target's entries
+%% wait and are looked up again, so a process spawned moments ago, or a
+%% gateway wrongly empty, never loses a notice. Only a proven miss is
+%% remembered (and durably): a wallet never becomes a process.
 confirm_miss(Target, TTL, Opts) ->
     Confirm = hb_util:int(hb_opts:get(<<"push-missing-confirm-ms">>, ?DEFAULT_MISS_CONFIRM_MS, Opts)),
     Now = now_ms(),
     case soft_miss_since(Target) of
         _ when Confirm =< 0 ->
             % One miss proves it (`push-missing-confirm-ms' 0).
-            forget_soft_miss(Target),
-            remember_missing(Target, TTL, Opts),
-            {error, not_found};
+            prove_miss(Target, TTL, Opts);
         undefined ->
             note_soft_miss(Target, Now),
             {error, {soft_miss, max(?FIRST_BACKOFF_MS, Confirm)}};
         At when Now - At >= Confirm ->
+            prove_miss(Target, TTL, Opts);
+        At ->
+            {error, {soft_miss, max(?FIRST_BACKOFF_MS, At + Confirm - Now)}}
+    end.
+
+%% The miss that would prove it is put to every gateway the node reads
+%% Arweave from (`scheduler-follower-gateways'), each asked on its own. One
+%% gateway's empty answer is no proof that an item does not exist: public,
+%% 2026-12-13, finished 202 payouts to the RNG token `no_process' while
+%% arweave.net, the only gateway its store chain asks, answered GraphQL
+%% wrongly, and ar-io.dev answers no edges for that token to this day. So the
+%% answer is that of all of them: a gateway that has the item gives it (it
+%% verifies against the requested ID, `hb_client_gateway:result_to_message/3'),
+%% one that cannot answer leaves the miss unproven, and only every gateway
+%% answering that it has no such item proves it.
+prove_miss(Target, TTL, Opts) ->
+    Gateways = hb_util:list_option(hb_opts:get(<<"scheduler-follower-gateways">>, [], Opts), Opts),
+    case every_gateway(Target, Gateways, Opts) of
+        missing ->
             forget_soft_miss(Target),
             remember_missing(Target, TTL, Opts),
             {error, not_found};
-        At ->
-            {error, {soft_miss, max(?FIRST_BACKOFF_MS, At + Confirm - Now)}}
+        {ok, _} = Found ->
+            forget_soft_miss(Target),
+            Found;
+        unavailable ->
+            {error, gateway_unavailable}
+    end.
+
+every_gateway(_Target, [], _Opts) -> missing;
+every_gateway(Target, [Gateway | Rest], Opts) ->
+    Store = #{ <<"store-module">> => hb_store_gateway, <<"node">> => Gateway },
+    case hb_cache:read(Target, Opts#{ <<"store">> => [Store], <<"gateway-report-unavailable">> => true }) of
+        {error, not_found} -> every_gateway(Target, Rest, Opts);
+        not_found -> every_gateway(Target, Rest, Opts);
+        {ok, _} = Found -> Found;
+        _ -> unavailable
     end.
 
 soft_miss_since(Target) ->

@@ -457,6 +457,62 @@ read_target_remembers_only_real_miss_test() ->
     ?assertNotMatch({ok, _}, read_target(Err, ErrOpts)),
     ?assertNot(recently_missing(Err, 60)).
 
+%% @doc A miss is proven only when every gateway the node reads Arweave from
+%% (`scheduler-follower-gateways') answers that it has no such item. Public,
+%% 2026-12-13: 202 Loan Wolf payouts to the RNG token finished `no_process'
+%% while arweave.net, the one gateway its store chain asks, answered GraphQL
+%% wrongly; the token was on Arweave all along, and ar-io.dev still answers no
+%% edges for it. Here the chain's gateway is empty too: the item is found at
+%% another gateway, a gateway that cannot answer leaves it unproven, and only
+%% every gateway answering empty proves it.
+read_target_miss_needs_every_gateway_test() ->
+    Opts0 = #{ <<"priv-wallet">> => ar_wallet:new() },
+    Item = hb_message:convert(
+        hb_message:commit(#{ <<"type">> => <<"Process">>, <<"data">> => <<"token">> },
+            Opts0, <<"ans104@1.0">>),
+        <<"ans104@1.0">>, <<"structured@1.0">>, Opts0),
+    ID = hb_util:human_id(Item#tx.id),
+    Node = #{
+        <<"id">> => ID,
+        <<"bundledIn">> => #{ <<"id">> => hb_util:human_id(crypto:strong_rand_bytes(32)) },
+        <<"anchor">> => null,
+        <<"signature">> => hb_util:encode(Item#tx.signature),
+        <<"recipient">> => null,
+        <<"owner">> => #{ <<"key">> => hb_util:encode(Item#tx.owner) },
+        <<"fee">> => #{ <<"winston">> => <<"0">> },
+        <<"quantity">> => #{ <<"winston">> => <<"0">> },
+        <<"tags">> => [ #{ <<"name">> => N, <<"value">> => V } || {N, V} <- Item#tx.tags ],
+        <<"data">> => Item#tx.data
+    },
+    Edges = fun(Es) ->
+        {200, hb_json:encode(#{ <<"data">> => #{ <<"transactions">> => #{ <<"edges">> => Es } } })}
+    end,
+    {ok, Empty, EmptyServer} = hb_mock_server:start([{"/graphql", graphql, Edges([])}]),
+    {ok, Has, HasServer} =
+        hb_mock_server:start([{"/graphql", graphql, Edges([#{ <<"node">> => Node }])}]),
+    Down = <<"http://127.0.0.1:1">>,
+    try
+        Local = hb_test_utils:test_store(),
+        hb_store:start(Local),
+        % The store chain's own gateway answers that it has no such item.
+        Opts = #{ <<"store">> => [Local,
+                    #{ <<"store-module">> => hb_store_gateway, <<"node">> => Empty }],
+                  <<"scheduler-follower-gateways">> => [Empty, Has] },
+        ?assertMatch({ok, _}, read_target(ID, Opts)),
+        ?assertNot(recently_missing(ID, 60)),
+        Unknown = hb_util:human_id(crypto:strong_rand_bytes(32)),
+        Unproven = read_target(Unknown, Opts#{ <<"scheduler-follower-gateways">> => [Empty, Down] }),
+        ?assertNotMatch({ok, _}, Unproven),
+        ?assertNotEqual({error, not_found}, Unproven),
+        ?assertNot(recently_missing(Unknown, 60)),
+        ?assertEqual({error, not_found},
+            read_target(Unknown, Opts#{ <<"scheduler-follower-gateways">> => [Empty, Empty] })),
+        ?assert(recently_missing(Unknown, 60))
+    after
+        hb_mock_server:stop(EmptyServer),
+        hb_mock_server:stop(HasServer)
+    end.
+
 %% @doc Only IDs are remembered: a target can be any binary.
 non_id_target_not_remembered_test() ->
     Path = <<"not/an/id">>,
