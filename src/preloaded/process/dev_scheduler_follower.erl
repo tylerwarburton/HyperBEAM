@@ -506,11 +506,30 @@ pass(F0) ->
     % three days at 188,593 while its replica verified on to 208,123, and
     % the slots it needed next were pruned).
     R =
-        case maps:get(slot, R0, -1) - Indexed < ?AHEAD_SLOTS of
+        case maps:get(slot, R0, -1) < verify_to(Indexed, maps:get(windows, F, [])) of
             true -> lib_bridge_replica:forward(R0);
             false -> R0
         end,
     pass_indexed(F#{ verified => maps:get(slot, R, -1) }, R, Indexed).
+
+%% The slot the replica may verify to: `?AHEAD_SLOTS' past the index, and on
+%% to the last slot of the window that vouches for the next slot to index when
+%% no window covers it (`beyond/3'). That window agrees only once the replica
+%% holds its last slot, so a cap below it waited for ever (yApFM on RNG,
+%% 2026-12-17: indexed 236, no window over 237..11,621, the vouching window
+%% 11,622..13,312, the replica held at 7,543; YAP, an RNG market and Loan
+%% Wolf's payouts waited behind it for days).
+verify_to(Indexed, Windows) ->
+    N = Indexed + 1,
+    Ahead = Indexed + ?AHEAD_SLOTS,
+    case [ W || W = #{ from := From, to := To } <- Windows, From =< N, N =< To ] of
+        [] ->
+            case lists:keysort(1, [ {From, To} || #{ from := From, to := To, last := _ } <- Windows, From > N ]) of
+                [{_, To} | _] -> max(Ahead, To);
+                [] -> Ahead
+            end;
+        _ -> Ahead
+    end.
 
 pass_indexed(F, R, Indexed) ->
     case R of
@@ -2072,6 +2091,22 @@ uncovered_slot_vouched_from_above_test() ->
     ?assertEqual(not_yet, archived(30, At(29), F)),
     Legacy = #{ windows => [W(0, 9), #{ id => <<"l">>, from => 20, to => 29, ids => IDs }] },
     ?assertEqual(not_yet, archived(15, At(29), Legacy)).
+
+%% The replica verifies on to the window that vouches for the next slot to
+%% index, however far past `?AHEAD_SLOTS' it is: short of its last slot that
+%% window never agrees, and the follower waited on it for ever. A covered
+%% slot, or one no window vouches for yet, keeps the cap.
+replica_verifies_to_the_vouching_window_test() ->
+    W = fun(From, To) -> #{ id => integer_to_binary(From), from => From, to => To, last => <<"x">> } end,
+    Gap = [W(0, 236), W(13311, 13312), W(11622, 13310)],
+    ?assertEqual(13310, verify_to(236, Gap)),
+    ?assertEqual(13310, verify_to(5000, Gap)),
+    ?assertEqual(13311 + ?AHEAD_SLOTS, verify_to(13311, Gap)),
+    ?assertEqual(100 + ?AHEAD_SLOTS, verify_to(100, Gap)),
+    ?assertEqual(13312 + ?AHEAD_SLOTS, verify_to(13312, Gap)),
+    ?assertEqual(236 + ?AHEAD_SLOTS,
+        verify_to(236, [W(0, 236), #{ id => <<"l">>, from => 11622, to => 13310, ids => [] }])),
+    ?assertEqual(236 + ?AHEAD_SLOTS, verify_to(236, [W(0, 236), W(300, 400)])).
 
 %% @doc A format 2 window, full or fingerprint, as the uploader signs it: read
 %% from its listing's tags alone (the gateway is never asked for its data)
