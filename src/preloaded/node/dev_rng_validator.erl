@@ -136,7 +136,20 @@ initial_state(Cfg, Opts) ->
     _ = file:change_mode(Dir, 8#700),
     SignOpts = Opts#{ <<"priv-wallet">> => Wallet },
     Pusher = spawn_link(fun() -> pusher(Cfg, SignOpts) end),
-    #{ cfg => Cfg, opts => SignOpts, me => Me, dir => Dir, pusher => Pusher,
+    % A pass's reads and sends are bounded well inside the 5 s commit window,
+    % and never retried inside the pass: the next pass, 100 ms on, asks again
+    % on a new connection. With the node's defaults (a 300 s send timeout,
+    % retries) one stuck request held a pass for 4-30 s every ~95 s on
+    % Paralith, and every commit due meanwhile landed late: a fault, a 1,000
+    % RNG slash and a halted beacon (2026-12-17). The pusher keeps the
+    % node's: a push is never retried.
+    CallOpts = SignOpts#{
+        <<"http-client-connect-timeout">> =>
+            hb_util:int(maps:get(<<"connect-timeout-ms">>, Cfg, 1500)),
+        <<"http-client-send-timeout">> =>
+            hb_util:int(maps:get(<<"call-timeout-ms">>, Cfg, 2500)),
+        <<"http-retry">> => 0 },
+    #{ cfg => Cfg, opts => CallOpts, me => Me, dir => Dir, pusher => Pusher, worst => 0,
         beacon => followed(Dir, maps:get(<<"beacon">>, Cfg)),
         token => pinned(Dir, maps:get(<<"beacon">>, Cfg)), registry => {undefined, #{}},
         sent => #{}, status => #{ <<"address">> => Me }, last_error => null, last_pass => 0,
@@ -173,7 +186,7 @@ pass(StIn = #{ me := Me, sent := Sent0, dir := Dir, probe := Probe0 }) ->
     T0 = os:system_time(millisecond),
     spawn_link(fun() -> Self ! {Ref, catch read(<<"now/at-slot">>, StIn)} end),
     Info = hb_json:decode(read(<<"now/beaconinfo">>, StIn)),
-    AtSlot = receive {Ref, AtBin} -> to_int(AtBin, 0) after 30000 -> 0 end,
+    AtSlot = receive {Ref, AtBin} -> to_int(AtBin, 0) after 3000 -> 0 end,
     Now = os:system_time(millisecond),
     Open = obj(<<"open">>, Info),
     Cfg = maps:get(cfg, StIn),
@@ -210,8 +223,11 @@ pass(StIn = #{ me := Me, sent := Sent0, dir := Dir, probe := Probe0 }) ->
     St1 = follow(Successor, Owed,
         St#{ sent => Sent, probe => Probe1#{ pending := Pending }, health => Health }),
     % What was sent is only remembered for ten minutes.
+    % The longest pass since the node started: a pass is the gap between two
+    % chances to commit, so this is what the commit window must cover.
+    Worst = max(maps:get(worst, StIn, 0), os:system_time(millisecond) - T0),
     St1#{ sent => maps:filter(fun(_, {At, _}) -> Now - At < 600000 end, maps:get(sent, St1)),
-         last_pass => Now, last_error => null,
+         last_pass => Now, last_error => null, worst => Worst,
          status => #{ <<"address">> => Me, <<"round">> => maps:get(<<"round">>, Info, null),
             <<"open">> => maps:get(<<"round">>, Open, null), <<"phase">> => maps:get(<<"phase">>, Open, null),
             <<"suspended">> => maps:get(<<"suspended">>, Mine, null),
@@ -225,7 +241,7 @@ pass(StIn = #{ me := Me, sent := Sent0, dir := Dir, probe := Probe0 }) ->
             <<"owed">> => Owed, <<"pause-file">> => Paused,
             <<"drained">> => Paused andalso not truthy(<<"ready">>, Mine) andalso Owed =:= [],
             <<"round-trip">> => case RoundTrip of infinity -> null; _ -> RoundTrip end,
-            <<"clock-offset">> => Offset,
+            <<"clock-offset">> => Offset, <<"worst-pass-ms">> => Worst,
             <<"stake-short">> => stake_short(Mine, Info, stake_required(Info)),
             <<"health">> => maps:get(<<"health">>, Info, null),
             <<"beacon">> => maps:get(beacon, St1) } }.
