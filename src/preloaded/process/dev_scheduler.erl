@@ -1825,29 +1825,38 @@ generate_local_schedule(Format, ProcID, From, To, Opts) ->
     ?event(generating_schedule_from_local_server),
     {Assignments, More} = get_local_assignments(ProcID, From, To, Opts),
     ?event({got_assignments, length(Assignments), {more, More}}),
+    % A slot this node scheduled that cannot be read now (the cold tier is
+    % away, or slow) ends the page there, and the page says the schedule
+    % continues: never a short page that says the schedule ends there. Only a
+    % page with nothing before that slot is a 503. Throwing the slots already
+    % read away cost the whole page again on every retry: public served
+    % 500-slot pages of YAP's old schedule at ~20 ms a slot and dropped them
+    % at the first busy cold read (2026-12-17, ~4 slots/s reached the
+    % follower).
     case unreadable_slot(ProcID, From, To, length(Assignments), Opts) of
-        {unreadable, Slot} ->
-            % A slot this node scheduled that cannot be read now (the cold
-            % tier is away, or slow): never a short page that says the
-            % schedule ends there.
+        {unreadable, Slot} when Assignments =:= [] ->
             ?event(warning, {schedule_slot_unreadable, ProcID, Slot}),
             {error, #{ <<"status">> => 503, <<"retry-after">> => 5,
                        <<"body">> => <<"Slot ", (integer_to_binary(Slot))/binary,
                                        " cannot be read now. Retry.">> }};
-        ok ->
-            % Determine and apply the formatting function to use for
-            % generation of the response, based on the `Accept' header.
-            FormatterFun =
-                case uri_string:percent_decode(Format) of
-                    <<"application/aos-2">> ->
-                        fun lib_scheduler_formats:assignments_to_aos2/4;
-                    _ ->
-                        fun lib_scheduler_formats:assignments_to_bundle/4
-                end,
-            Res = FormatterFun(ProcID, Assignments, More, Opts),
-            ?event({assignments_bundle_outbound, {format, Format}, {res, Res}}),
-            Res
+        {unreadable, Slot} ->
+            ?event(warning, {schedule_slot_unreadable, ProcID, Slot}),
+            format_schedule(Format, ProcID, Assignments, true, Opts);
+        ok -> format_schedule(Format, ProcID, Assignments, More, Opts)
     end.
+
+%% Format a page by the `Accept' header.
+format_schedule(Format, ProcID, Assignments, More, Opts) ->
+    FormatterFun =
+        case uri_string:percent_decode(Format) of
+            <<"application/aos-2">> ->
+                fun lib_scheduler_formats:assignments_to_aos2/4;
+            _ ->
+                fun lib_scheduler_formats:assignments_to_bundle/4
+        end,
+    Res = FormatterFun(ProcID, Assignments, More, Opts),
+    ?event({assignments_bundle_outbound, {format, Format}, {res, Res}}),
+    Res.
 
 %% @doc The first slot a page stopped short of, if it is one this node holds
 %% durably (at or below its head): a slot that exists and could not be read.
@@ -3214,3 +3223,26 @@ undurable_slot_not_computed_or_served_test_() ->
         ?assertEqual([0],
             [ hb_util:int(hb_ao:get(<<"slot">>, A, Opts)) || A <- Served ])
     end}.
+
+%% @doc A page that reaches a slot this node holds but cannot read now ends
+%% there and says the schedule continues; only a page with nothing before that
+%% slot is a 503. The slots already read are never thrown away.
+unreadable_slot_ends_page_test() ->
+    Store = hb_test_utils:test_store(hb_store_fs, <<"unreadable-page">>),
+    Opts = #{ <<"store">> => [Store], <<"scheduler-store">> => [Store] },
+    hb_store:start(Store),
+    ProcID = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    % Slot 2 is gone: held at or below the head, and unreadable.
+    [ ok = dev_scheduler_cache:write(ProcID,
+            #{ <<"variant">> => <<"ao.N.1">>, <<"process">> => ProcID,
+               <<"slot">> => S, <<"hash-chain">> => integer_to_binary(S) }, Opts)
+      || S <- [0, 1, 3, 4] ],
+    {ok, Page} = generate_local_schedule(<<"application/http">>, ProcID, 0, 4, Opts),
+    ?assertEqual(true, hb_util:atom(hb_ao:get(<<"continues">>, Page, Opts))),
+    ?assertEqual([0, 1], lists:sort([ hb_util:int(K) ||
+        K <- hb_maps:keys(hb_private:reset(hb_ao:get(<<"assignments">>, Page, Opts))) ])),
+    ?assertMatch({error, #{ <<"status">> := 503 }},
+        generate_local_schedule(<<"application/http">>, ProcID, 2, 4, Opts)),
+    % Past the gap, a page is whole again.
+    {ok, Tail} = generate_local_schedule(<<"application/http">>, ProcID, 3, 4, Opts),
+    ?assertEqual(false, hb_util:atom(hb_ao:get(<<"continues">>, Tail, Opts))).
