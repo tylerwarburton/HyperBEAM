@@ -303,6 +303,7 @@ gateways(Opts) ->
 loop(F) ->
     F2 = attempt(F),
     publish_status(F2),
+    want_dependency(F2),
     case maps:get(stopped, F2, false) of
         true -> stopped(F2);
         false -> wait(F2#{ next_at => now_ms() + interval(maps:get(indexed, F), F2) })
@@ -331,11 +332,55 @@ stopped(F) ->
     receive _ -> stopped(F) end.
 
 %% Sleep until the next pass. A push refused for a slot not yet indexed
-%% brings it forward to `poll-ms' from now, if it was further off.
+%% brings it forward to `poll-ms' from now, if it was further off; so does
+%% the other process's slot an input is halted on being indexed.
 wait(F = #{ next_at := At }) ->
+    Step = case waits_on(F) of
+        none -> At - now_ms();
+        _ -> min(At - now_ms(), ?CATCHUP_MS)
+    end,
     receive
         {wanted, Slot} -> wait(wanted(F, Slot, now_ms()))
-    after max(0, At - now_ms()) -> loop(F)
+    after max(0, Step) ->
+        case now_ms() >= At orelse dependency_indexed(F) of
+            true -> loop(F);
+            false -> wait(F)
+        end
+    end.
+
+%% A follower halted on an input from another process waits on that
+%% process's slot, and that slot is wanted from the other process's follower
+%% exactly as a push's slot is: nothing else asks for it, so a dependency
+%% with no push of its own advanced only at `idle-poll-ms'. The waiter then
+%% runs as soon as the slot is indexed, not at its own `poll-ms'. A chain of
+%% them (Loan Wolf payouts behind VBK2 behind the YAP token behind a YAP DAO,
+%% on RNG, 2026-12-18) moved one idle poll per hop.
+want_dependency(F) ->
+    case waits_on(F) of
+        none -> ok;
+        {D, M} ->
+            case hb_name:lookup({?MODULE, D}) of
+                Pid when is_pid(Pid), Pid =/= self() -> want(Pid, D, M);
+                _ -> ok
+            end
+    end.
+
+%% `{Process, Slot}' that the input this follower is halted on came from, or `none'.
+waits_on(#{ waiting := #{ <<"on">> := <<"input">>, <<"process">> := D,
+        <<"process-slot">> := M } }) when is_binary(D), M =/= null ->
+    try {hb_util:human_id(D), hb_util:int(M)} catch _:_ -> none end;
+waits_on(_) -> none.
+
+%% Whether the dependency's follower has indexed the slot waited on.
+dependency_indexed(F) ->
+    case waits_on(F) of
+        none -> false;
+        {D, M} ->
+            try ets:lookup(?STATUS, D) of
+                [{_, #{ <<"indexed">> := I }}] when is_integer(I) -> I >= M;
+                _ -> false
+            catch error:badarg -> false
+            end
     end.
 
 wanted(F = #{ wanted := Wanted, next_at := At, poll := Poll }, Slot, Now) ->
@@ -1540,6 +1585,31 @@ catch_up_passes_at_once_test() ->
     ?assertEqual(?CATCHUP_MS, interval(4, F#{ verified => 10, wanted => 11 })),
     ?assertEqual(900000, interval(4, F#{ verified => 10, wanted => 10 })),
     ?assertEqual(900000, interval(10, F)).
+
+%% A follower halted on another process's input wants that slot from the
+%% other process's follower, and is ready the moment that follower indexed it.
+input_wait_wants_the_dependency_slot_test() ->
+    ensure_progress_table(),
+    D = hb_util:human_id(crypto:strong_rand_bytes(32)),
+    Dep = hb_name:singleton({?MODULE, D}, fun() -> receive stop -> ok end end),
+    F = #{ p => hb_util:human_id(crypto:strong_rand_bytes(32)),
+        waiting => #{ <<"slot">> => 22, <<"on">> => <<"input">>,
+            <<"process">> => D, <<"process-slot">> => 3249 } },
+    ?assertEqual({D, 3249}, waits_on(F)),
+    ?assertEqual(none, waits_on(F#{ waiting => none })),
+    ?assertEqual(none, waits_on(F#{ waiting => #{ <<"on">> => <<"input">>,
+        <<"process">> => null, <<"process-slot">> => null } })),
+    ok = want_dependency(F),
+    {messages, Msgs} = erlang:process_info(Dep, messages),
+    ?assertEqual([{wanted, 3249}], Msgs),
+    ?assertNot(dependency_indexed(F)),
+    ok = publish_status(#{ p => D, s => <<"S">>, indexed => 3248 }),
+    ?assertNot(dependency_indexed(F)),
+    ok = publish_status(#{ p => D, s => <<"S">>, indexed => 3249 }),
+    ?assert(dependency_indexed(F)),
+    Dep ! stop,
+    hb_name:unregister({?MODULE, D}),
+    ets:delete(?STATUS, D).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
