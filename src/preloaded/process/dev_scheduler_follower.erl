@@ -305,7 +305,7 @@ loop(F) ->
     publish_status(F2),
     case maps:get(stopped, F2, false) of
         true -> stopped(F2);
-        false -> wait(F2#{ next_at => now_ms() + interval(F2) })
+        false -> wait(F2#{ next_at => now_ms() + interval(maps:get(indexed, F), F2) })
     end.
 
 %% One pass, or the follower as it was with the pass's error and since when.
@@ -342,14 +342,20 @@ wanted(F = #{ wanted := Wanted, next_at := At, poll := Poll }, Slot, Now) ->
     F#{ wanted := max(Wanted, Slot), next_at := min(At, Now + Poll) }.
 
 %% Fast while a push waits for a slot not yet indexed; slow otherwise.
-%% A replica still verifying below the index (catching up after a
-%% re-verify, `reverify/3') goes on at once: it fetches what it already
-%% indexed, and waiting `poll-ms' between slices of it (ten minutes on
-%% Paralith) made a 188,000-slot catch-up take six hours.
-interval(#{ verified := Verified, indexed := Indexed }) when Verified < Indexed -> ?CATCHUP_MS;
-interval(#{ wanted := Wanted, indexed := Indexed, poll := Poll })
+%% A follower that is catching up goes on at once: a replica still verifying
+%% below the index (after a re-verify, `reverify/3'), or a pass that indexed
+%% further (from `Before') and still owes a wanted slot. Waiting `poll-ms'
+%% between slices (ten minutes on Paralith) made a 188,000-slot catch-up take
+%% six hours, and a wanted slot 185,000 past a re-verified index (VBK2,
+%% 2026-12-18) most of a day. `poll-ms' paces only a pass that made no
+%% progress, which is waiting on something else.
+interval(_Before, #{ verified := Verified, indexed := Indexed })
+        when Verified < Indexed -> ?CATCHUP_MS;
+interval(Before, #{ wanted := Wanted, indexed := Indexed })
+        when Wanted > Indexed, Indexed > Before -> ?CATCHUP_MS;
+interval(_Before, #{ wanted := Wanted, indexed := Indexed, poll := Poll })
         when Wanted > Indexed -> Poll;
-interval(#{ idle_poll := Idle }) -> Idle.
+interval(_Before, #{ idle_poll := Idle }) -> Idle.
 
 %% Monotonic, and possibly negative: every deadline starts at `now_ms()', never 0.
 now_ms() -> erlang:monotonic_time(millisecond).
@@ -1524,13 +1530,16 @@ unit_fixture() ->
     {F, Verified, Cursor}.
 
 %% A replica verifying below the index (after a re-verify) passes again at
-%% once; one at or past it waits `poll-ms' or `idle-poll-ms' as before.
+%% once, and so does a pass that indexed further while a wanted slot is still
+%% ahead; one that made no progress waits `poll-ms' or `idle-poll-ms'.
 catch_up_passes_at_once_test() ->
     F = #{ indexed => 10, wanted => 0, poll => 600000, idle_poll => 900000 },
-    ?assertEqual(?CATCHUP_MS, interval(F#{ verified => 5 })),
-    ?assertEqual(900000, interval(F#{ verified => 10 })),
-    ?assertEqual(600000, interval(F#{ verified => 10, wanted => 11 })),
-    ?assertEqual(900000, interval(F)).
+    ?assertEqual(?CATCHUP_MS, interval(10, F#{ verified => 5 })),
+    ?assertEqual(900000, interval(10, F#{ verified => 10 })),
+    ?assertEqual(600000, interval(10, F#{ verified => 10, wanted => 11 })),
+    ?assertEqual(?CATCHUP_MS, interval(4, F#{ verified => 10, wanted => 11 })),
+    ?assertEqual(900000, interval(4, F#{ verified => 10, wanted => 10 })),
+    ?assertEqual(900000, interval(10, F)).
 
 %% A follower state for the archive tests, reading through `Gateways'.
 archive_state(Gateways) ->
@@ -1798,14 +1807,14 @@ partial_read_is_kept() ->
 %% between archive polls.
 no_polling_when_nothing_pending_test() ->
     F = (archive_state([<<"http://localhost:1">>]))#{ indexed => 4, wanted => 4 },
-    ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(F)),
+    ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(4, F)),
     Now = now_ms(),
     Waiting = wanted(F#{ next_at => Now + ?DEFAULT_IDLE_POLL_MS }, 6, Now),
     ?assertEqual(Now + 5000, maps:get(next_at, Waiting)),
-    ?assertEqual(5000, interval(Waiting)),
+    ?assertEqual(5000, interval(4, Waiting)),
     % A push for a slot already indexed is not a reason to poll fast.
-    ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(wanted(F#{ next_at => Now }, 3, Now))),
-    ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(Waiting#{ indexed := 6 })),
+    ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(4, wanted(F#{ next_at => Now }, 3, Now))),
+    ?assertEqual(?DEFAULT_IDLE_POLL_MS, interval(4, Waiting#{ indexed := 6 })),
     Read = Waiting#{ archive_at := Now + 1000 },
     ?assertEqual(Read, with_windows(Read, Now)).
 
