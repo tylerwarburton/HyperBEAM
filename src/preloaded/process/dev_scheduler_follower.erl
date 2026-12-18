@@ -1898,6 +1898,52 @@ batch_outboxes_read_from_stored_results() ->
     compute(Process, 8, Opts),
     ?assertEqual(9, executions() - Before).
 
+%% Paralith, 2026-12-14..18: the node had once computed VBK2 and shipped its
+%% checkpoints at slots 0, 2 and 3 to the cold tier. The follower's replica,
+%% empty after every reset, asked for slot 499, found no state of its own,
+%% and `dev_process' put the node's slot-3 checkpoint back and computed on
+%% from it: slots 0..3 never computed in the replica, their results never
+%% stored, and every pass failed reading slot 0's (`results/3', badmatch
+%% not_found). A replica computes every slot from its own states: never from
+%% a checkpoint the node, or a peer, shipped.
+replica_never_starts_from_a_shipped_checkpoint_test_() ->
+    {timeout, 120, fun replica_never_starts_from_a_shipped_checkpoint/0}.
+replica_never_starts_from_a_shipped_checkpoint() ->
+    application:ensure_all_started(hb),
+    Dir = "/tmp/hb-follower-cold-" ++ integer_to_list(erlang:unique_integer([positive])),
+    Opts = (replica_like_opts(true))#{
+        <<"process-hot-cache-slots">> => 0,
+        <<"cold-tier">> => #{
+            <<"path">> => list_to_binary(Dir ++ "/share/me"),
+            <<"checkpoint-every-seconds">> => 0,
+            <<"prune-local-slots">> => false,
+            <<"hot-slots">> => 1000000,
+            <<"hot-slots-floor">> => 1000000,
+            <<"io-timeout-ms">> => 2000,
+            <<"arweave-gateway">> => false } },
+    Process = counting_sender(Opts),
+    ProcID = lib_process:process_id(Process, #{}, Opts),
+    [ hb_process_test_vectors:schedule_test_message(Process, <<"go">>, #{}, Opts)
+    || _ <- lists:seq(1, 6) ],
+    % The node computes the process to slot 3 and ships its checkpoint.
+    compute(Process, 3, Opts),
+    ok = lib_process_cache:await_checkpoint(ProcID),
+    _ = hb_store_cold:tick(Opts),
+    ?assertMatch({ok, S} when S > 0,
+        hb_store_cold:checkpoint_below(ProcID, 5, Opts#{ <<"store">> => [hb_test_utils:test_store(hb_store_lmdb)] })),
+    % A replica of it: the node's store is what it verified, its own computed
+    % store is empty.
+    Node = maps:get(<<"store">>, Opts),
+    ROpts = lib_bridge_replica:execution_opts(Opts, Node, hb_test_utils:test_store(hb_store_lmdb)),
+    compute(Process, 5, ROpts),
+    lists:foreach(
+        fun(N) ->
+            [Entry] = maps:values(outbox(results(ProcID, N, ROpts), ROpts)),
+            ?assertEqual(<<"ping-", (integer_to_binary(N + 1))/binary>>,
+                hb_maps:get(<<"data">>, Entry, undefined, ROpts))
+        end,
+        lists:seq(0, 5)).
+
 %% The deliverer is told to post again when the follower should have indexed
 %% the slot, at its measured rate, between `poll-ms' and ten minutes; told
 %% nothing without a rate or for a slot already indexed.

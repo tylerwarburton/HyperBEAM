@@ -1921,7 +1921,7 @@ checkpoint_below(P0, Target, Opts) ->
     case [ S || S <- pstate_slots(hb_store_retention:store(Opts), P, <<"s">>), S =< Target ] of
         [_ | _] = Local -> {ok, lists:max(Local)};
         [] ->
-            case fg(config(Opts)) of
+            case fg(checkpoint_config(Opts)) of
                 undefined -> none;
                 Cfg ->
                     try shipped(Cfg, P, -1, Target) of
@@ -1946,7 +1946,7 @@ checkpoint_below(P0, Target, Opts) ->
 %% can take longer than that to bring.
 restore_checkpoint(P0, Target, Opts) ->
     P = hb_util:human_id(P0),
-    case config(Opts) of
+    case checkpoint_config(Opts) of
         undefined -> not_found;
         Cfg0 ->
             Cfg = fg(Cfg0),
@@ -1964,6 +1964,20 @@ restore_checkpoint(P0, Target, Opts) ->
                 throw:{cold_io, Why} -> {error, {cold_io, Why}};
                 _:_ -> not_found
             end
+    end.
+
+%% The cold tier's settings for a state rebuilt from a shipped checkpoint:
+%% `undefined' under `process-cold-checkpoints' false. A replica computes
+%% every slot from its own states (`lib_bridge_replica:execution_opts/3'): a
+%% checkpoint the node or a peer shipped is that node's computation, and a
+%% replica that started from one never computed, nor stored the results of,
+%% the slots below it (Paralith, 2026-12-14: the follower of VBK2 failed
+%% every pass reading slot 0's results, its replica put back the node's
+%% slot-3 checkpoint).
+checkpoint_config(Opts) ->
+    case hb_util:atom(hb_opts:get(<<"process-cold-checkpoints">>, true, Opts)) of
+        false -> undefined;
+        _ -> config(Opts)
     end.
 
 %% The checkpoints of `P' shipped above `Floor' and at or below `Target',

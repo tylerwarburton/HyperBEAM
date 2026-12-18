@@ -732,6 +732,11 @@ execution_opts(NodeOpts, Verified, Computed) ->
         % snapshot it resumes from.
         <<"process-delta-cache">> => true,
         <<"process-hot-cache-slots">> => 0,
+        % Nor does it start from a checkpoint the node (or a peer) shipped to
+        % the cold tier: that is their computation, and the slots below it
+        % would never be computed, or their results stored, here
+        % (`hb_store_cold:restore_checkpoint/3').
+        <<"process-cold-checkpoints">> => false,
         <<"process-now-view">> => false,
         <<"process-async-checkpoints">> => false,
         <<"process-now-from-cache">> => false,
