@@ -623,8 +623,7 @@ reset_unit(F = #{ p := P, dir := Dir, opts := Opts }, Why, Tag) ->
         {indexed, maps:get(indexed, F, -1)}}),
     _ = file:delete(replica_unit_file(Dir, P)),
     Base = <<Dir/binary, "/", P/binary>>,
-    Stores = [ #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Name }
-        || Name <- [Base, <<Base/binary, ".computed">>] ],
+    Stores = [ lib_bridge_replica:lmdb(Name) || Name <- [Base, <<Base/binary, ".computed">>] ],
     ok = hb_store:start(Stores),
     ok = hb_store:reset(Stores),
     _ = file:delete(<<Base/binary, ".cursor.json">>),
@@ -1514,7 +1513,7 @@ unit_fixture() ->
     Dir = <<"cache-mainnet/test-follower-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
     P = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Base = <<Dir/binary, "/", P/binary>>,
-    Verified = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Base },
+    Verified = lib_bridge_replica:lmdb(Base),
     ok = filelib:ensure_dir(binary_to_list(<<Base/binary, "/">>)),
     ok = hb_store:start([Verified]),
     ok = hb_store:write(Verified, #{ <<"kept">> => <<"1">> }, #{}),

@@ -63,7 +63,7 @@
 -module(lib_bridge_replica).
 -export([view/3]).
 %% For `dev_scheduler_follower', which follows any process this way.
--export([load/4, load/5, forward/1, slot_path/3, prune/1]).
+-export([load/4, load/5, forward/1, slot_path/3, prune/1, lmdb/1]).
 %% For `dev_bridge_attestor', which reads a ledger's spawn before it endorses
 %% that ledger's registration.
 -export([spawned/3, schedulers/2]).
@@ -435,7 +435,16 @@ load(Pusd, Url, NodeOpts, Dir, OnOtherBuild) ->
     R1 = #{ slot := Slot } = resume(process(R)),
     R1#{ computed := min(Slot, ComputedTo) }.
 
-lmdb(Name) -> #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Name }.
+%% A replica's store maps 64 GiB, not LMDB's default 2 TiB: every followed
+%% process opens two, and each reserves its whole map in the node's address
+%% space, which x86-64 caps at 128 TiB. The RNG node reached 126 TiB at 69
+%% stores and the next follower failed every pass (`io_error' at env_open),
+%% holding the YAP token behind it (2026-12-17). The largest replica store
+%% then was 5.5 GiB. A store that has grown past its map keeps its file's size.
+-define(REPLICA_CAPACITY, 64 * 1024 * 1024 * 1024).
+lmdb(Name) ->
+    #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Name,
+       <<"capacity">> => ?REPLICA_CAPACITY }.
 
 %%% Reading other processes as of a slot -------------------------------------
 
@@ -1261,7 +1270,7 @@ other_build_kept_only_when_asked() ->
     Dir = <<"/tmp/replica-build-", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
     Pusd = hb_util:human_id(crypto:strong_rand_bytes(32)),
     Base = <<Dir/binary, "/", Pusd/binary>>,
-    Store = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => Base },
+    Store = lmdb(Base),
     Unreachable = <<"http://127.0.0.1:1">>,
     Seed =
         fun() ->
@@ -1281,7 +1290,7 @@ other_build_kept_only_when_asked() ->
     ?assertNotEqual({ok, <<"kept">>}, Marker()),
     % This layout, another build: `keep' leaves the computed store alone,
     % `drop' resets it and only it.
-    Computed = #{ <<"store-module">> => hb_store_lmdb, <<"name">> => <<Base/binary, ".computed">> },
+    Computed = lmdb(<<Base/binary, ".computed">>),
     Mark =
         fun(S, V) ->
             ok = hb_store:write([S], #{ <<"marker">> => V }, #{}),
